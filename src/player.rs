@@ -259,6 +259,19 @@ impl Player {
         self.api.check("set pause state", status)
     }
 
+    pub fn set_volume(&self, percent: u8) -> Result<(), PlayerError> {
+        let mut volume = f64::from(percent.min(100));
+        let status = unsafe {
+            (self.api.set_property)(
+                self.handle.as_ptr(),
+                c"volume".as_ptr(),
+                FORMAT_DOUBLE,
+                (&mut volume as *mut f64).cast(),
+            )
+        };
+        self.api.check("set playback volume", status)
+    }
+
     pub fn stop(&mut self) {
         let args = [c"stop".as_ptr(), null()];
         unsafe { (self.api.command)(self.handle.as_ptr(), args.as_ptr()) };
@@ -692,6 +705,61 @@ impl Api {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires YOURANDY_LIBMPV_DIR with a compatible x64 libmpv-2.dll"]
+    fn volume_changes_reach_libmpv_before_and_after_loading_audio() {
+        let directory = std::env::var_os("YOURANDY_LIBMPV_DIR").unwrap();
+        let mut player = Player::open_from(Path::new(&directory), AudioOutput::Null).unwrap();
+        let read_volume = |player: &Player| {
+            let mut volume = 0.0;
+            let status = unsafe {
+                (player.api.get_property)(
+                    player.handle.as_ptr(),
+                    c"volume".as_ptr(),
+                    FORMAT_DOUBLE,
+                    (&mut volume as *mut f64).cast(),
+                )
+            };
+            player.api.check("read volume", status).unwrap();
+            volume
+        };
+        player.set_volume(37).unwrap();
+        assert_eq!(read_volume(&player), 37.0);
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("silence.au");
+        // Sun AU header followed by one second of signed 8-bit mono PCM.
+        let mut audio = b".snd".to_vec();
+        for field in [24_u32, 8000, 2, 8000, 1] {
+            audio.extend_from_slice(&field.to_be_bytes());
+        }
+        audio.resize(24 + 8000, 0);
+        std::fs::write(&path, audio).unwrap();
+        let stream = ResolvedStream {
+            url: path.to_str().unwrap().into(),
+            headers: Default::default(),
+            format_id: "silence".into(),
+        };
+        player.load(1, stream, 0, false).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "audio failed to start"
+            );
+            if matches!(
+                player.wait_event(Duration::from_millis(50)),
+                Some(PlayerEvent::Ready { .. })
+            ) {
+                break;
+            }
+        }
+        assert_eq!(read_volume(&player), 37.0);
+        for percent in [0, 100, 21] {
+            player.set_volume(percent).unwrap();
+            assert_eq!(read_volume(&player), f64::from(percent));
+        }
+    }
 
     #[test]
     fn only_stream_loading_or_generic_errors_are_eligible_for_refresh() {

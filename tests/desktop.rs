@@ -18,6 +18,23 @@ fn video(letter: char) -> VideoId {
     VideoId(letter.to_string().repeat(11))
 }
 
+#[test]
+fn volume_can_be_changed_before_playback_and_restored_after_reopen() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("volume.sqlite3");
+    let open = || Desktop::new(Store::open(&database).unwrap(), Recordings::default()).unwrap();
+    let mut desktop = open();
+    assert_eq!(desktop.view().volume, 100);
+    for percent in [0, 100, 38] {
+        let effects = action(&mut desktop, UiAction::SetVolume(percent), Instant::now());
+        assert!(matches!(effects.as_slice(), [DesktopEffect::SetVolume(n)] if *n == percent));
+        assert_eq!(desktop.view().volume, percent);
+        assert!(desktop.snapshot().is_none());
+    }
+    drop(desktop);
+    assert_eq!(open().view().volume, 38);
+}
+
 fn youtube(letter: char) -> TrackId {
     TrackId::YouTube(video(letter))
 }
@@ -81,6 +98,32 @@ fn stream() -> ResolvedStream {
         headers: Default::default(),
         format_id: "fixture".into(),
     }
+}
+
+#[test]
+fn saved_links_survive_restart_and_recall_without_importing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite3");
+    let now = Instant::now();
+    let key = "1234567890123456789012";
+    let youtube = PlaylistId::YouTube(key.into());
+    let spotify = PlaylistId::Spotify(key.into());
+    let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
+    let input = format!(
+        "{key}\n{}\n{}\nhttps://invalid.example",
+        youtube.provider_link(),
+        spotify.provider_link()
+    );
+    action(&mut desktop, UiAction::Import(input), now);
+    drop(desktop);
+
+    let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
+    assert!(desktop.view().playlists.is_empty());
+    let effects = action(&mut desktop, UiAction::RecallLinks, now);
+    assert!(
+        matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.iter().map(|link| &link.id).eq([&youtube, &spotify]) && links.iter().all(|link| link.details.is_none()))
+    );
+    assert!(desktop.view().playlists.is_empty());
 }
 
 fn resolving(effects: Vec<DesktopEffect>, expected: VideoId) -> u64 {
@@ -206,17 +249,167 @@ fn loading(effects: &[DesktopEffect]) -> Option<u64> {
     })
 }
 
-fn prefetching(effects: &[DesktopEffect]) -> Option<VideoId> {
-    effects.iter().find_map(|effect| match effect {
-        DesktopEffect::Prefetch(video) => Some(video.clone()),
-        _ => None,
-    })
+fn prefetch_attempt(effects: &[DesktopEffect], expected: VideoId) -> u64 {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::Prefetch { attempt, video } if *video == expected => Some(*attempt),
+            _ => None,
+        })
+        .expect("a look-ahead for the expected video")
 }
 
 fn resolves(effects: &[DesktopEffect]) -> bool {
     effects
         .iter()
         .any(|effect| matches!(effect, DesktopEffect::Resolve { .. }))
+}
+
+#[test]
+fn queue_click_reopens_finished_order_and_preserves_each_entries_heard_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("jump.sqlite3");
+    let mut store = Store::open(&database).unwrap();
+    let playlist = PlaylistId::YouTube("PLjump".into());
+    let order = [youtube('A'), youtube('B')];
+    store
+        .save_listing(&listing(
+            playlist.clone(),
+            vec![
+                track(order[0].clone(), "First"),
+                track(order[1].clone(), "Second"),
+            ],
+        ))
+        .unwrap();
+    let saved = store
+        .replace_session(&[playlist.clone()], &order, 1)
+        .unwrap();
+    store
+        .checkpoint(&Checkpoint {
+            session_id: saved.session_id,
+            entry_index: 0,
+            heard_ms: 4_000,
+            cursor: 1,
+            offset_ms: 14_000,
+            video_id: Some(video('B')),
+            finished: true,
+        })
+        .unwrap();
+    let now = Instant::now();
+    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
+    let a = resolving(
+        action(&mut desktop, UiAction::PlayQueueRow(0), now),
+        video('A'),
+    );
+    desktop.dispatch(
+        DesktopEvent::Stream {
+            generation: a,
+            result: Ok(stream()),
+        },
+        now,
+    );
+    let effects = desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
+        now,
+    );
+    let fetch_b = prefetch_attempt(&effects, video('B'));
+    let later = now + Duration::from_secs(1);
+    desktop.dispatch(DesktopEvent::Media(MediaCommand::Pause), later);
+    let a2 = resolving(
+        action(&mut desktop, UiAction::PlayQueueRow(0), later),
+        video('A'),
+    );
+    assert!(desktop
+        .dispatch(
+            DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
+            later
+        )
+        .is_empty());
+    assert!(desktop
+        .dispatch(
+            DesktopEvent::Player(PlayerEvent::Eof { generation: a }),
+            later
+        )
+        .is_empty());
+    assert!(desktop
+        .dispatch(
+            DesktopEvent::Stream {
+                generation: a,
+                result: Ok(stream())
+            },
+            later
+        )
+        .is_empty());
+    let effects = desktop.dispatch(
+        DesktopEvent::Stream {
+            generation: a2,
+            result: Ok(stream()),
+        },
+        later,
+    );
+    assert!(matches!(
+        effects.as_slice(),
+        [DesktopEffect::Load {
+            offset_ms: 0,
+            paused: false,
+            ..
+        }]
+    ));
+    let effects = desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a2 }),
+        later,
+    );
+    let fetch_b2 = prefetch_attempt(&effects, video('B'));
+    let end = later + Duration::from_secs(6);
+    action(&mut desktop, UiAction::PlayQueueRow(1), end);
+    assert!(desktop
+        .dispatch(
+            DesktopEvent::Prefetched {
+                attempt: fetch_b,
+                result: Ok(stream())
+            },
+            end
+        )
+        .is_empty());
+    let effects = desktop.dispatch(
+        DesktopEvent::Prefetched {
+            attempt: fetch_b2,
+            result: Ok(stream()),
+        },
+        end,
+    );
+    let b = loading(&effects).unwrap();
+
+    let store = Store::open(&database).unwrap();
+    let resumed = store.resume().unwrap().unwrap();
+    assert_eq!(resumed.session_id, saved.session_id);
+    assert_eq!(resumed.cursor, 1);
+    assert_eq!(resumed.offset_ms, 0);
+    assert!(!resumed.finished);
+    assert_eq!(
+        resumed
+            .entries
+            .iter()
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>(),
+        order
+    );
+    assert!(resumed.entries[0].pinned && resumed.entries[0].counted);
+    assert_eq!(resumed.entries[0].heard_ms, 11_000);
+    assert_eq!(
+        store.weighted_tracks(&[playlist]).unwrap()[0].heard_count,
+        1
+    );
+
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Eof { generation: b }),
+        end,
+    );
+    resolving(
+        action(&mut desktop, UiAction::PlayQueueRow(0), end),
+        video('A'),
+    );
+    assert_eq!(desktop.snapshot().unwrap().session_id, saved.session_id);
 }
 
 #[test]
@@ -248,10 +441,10 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
-    assert_eq!(prefetching(&effects), Some(video('B')));
+    let fetch_b = prefetch_attempt(&effects, video('B'));
     desktop.dispatch(
         DesktopEvent::Prefetched {
-            video: video('B'),
+            attempt: fetch_b,
             result: Ok(stream()),
         },
         now,
@@ -268,12 +461,12 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: b }),
         now,
     );
-    assert_eq!(prefetching(&effects), Some(video('C')));
+    let fetch_c = prefetch_attempt(&effects, video('C'));
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
     assert!(!resolves(&effects) && loading(&effects).is_none());
     let effects = desktop.dispatch(
         DesktopEvent::Prefetched {
-            video: video('C'),
+            attempt: fetch_c,
             result: Ok(stream()),
         },
         now,
@@ -285,7 +478,7 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: c }),
         now,
     );
-    assert_eq!(prefetching(&effects), Some(video('D')));
+    prefetch_attempt(&effects, video('D'));
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), now);
     assert!(effects
         .iter()
@@ -312,13 +505,14 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
         },
         now,
     );
-    desktop.dispatch(
+    let effects = desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
+    let fetch_c = prefetch_attempt(&effects, video('C'));
     desktop.dispatch(
         DesktopEvent::Prefetched {
-            video: video('C'),
+            attempt: fetch_c,
             result: Ok(stream()),
         },
         now,
@@ -367,15 +561,16 @@ fn removed_videos_are_listed_and_skipped_without_waiting() {
         },
         now,
     );
-    desktop.dispatch(
+    let effects = desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
+    let fetch_b = prefetch_attempt(&effects, video('B'));
 
     // The look-ahead finds B removed: list it now, and Next skips straight to C.
     desktop.dispatch(
         DesktopEvent::Prefetched {
-            video: video('B'),
+            attempt: fetch_b,
             result: Err(SourceError::Removed("gone".into())),
         },
         now,
@@ -472,6 +667,12 @@ fn search_filters_tracks_and_queue_by_every_word_ignoring_case_and_accents() {
     let view = desktop.view();
     assert_eq!(titles(&view.queue), ["Other song"]);
     assert_eq!(view.queue_cursor, None, "the playing track is filtered out");
+    resolving(
+        action(&mut desktop, UiAction::PlayQueueRow(0), now),
+        video('B'),
+    );
+    assert_eq!(desktop.view().queue_cursor, Some(0));
+    assert!(action(&mut desktop, UiAction::PlayQueueRow(1), now).is_empty());
 }
 
 #[test]

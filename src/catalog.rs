@@ -6,6 +6,14 @@ pub enum PlaylistId {
     YouTube(String),
     Spotify(String),
 }
+impl PlaylistId {
+    pub fn provider_link(&self) -> String {
+        match self {
+            Self::YouTube(id) => format!("https://www.youtube.com/playlist?list={id}"),
+            Self::Spotify(id) => format!("https://open.spotify.com/playlist/{id}"),
+        }
+    }
+}
 #[derive(
     Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]

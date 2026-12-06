@@ -238,6 +238,12 @@ impl Source {
             ) || matches!(title, "[Deleted video]" | "[Private video]")
             {
                 unavailable += 1;
+            } else if title.is_empty() {
+                // YouTube lists some private videos with only their ID; a malformed row still fails.
+                if !VideoId(v["id"].as_str().unwrap_or_default().to_owned()).is_valid() {
+                    return Err(bad());
+                }
+                unavailable += 1;
             } else {
                 let video = VideoId(v["id"].as_str().ok_or_else(bad)?.to_owned());
                 if !video.is_valid() || title.is_empty() {

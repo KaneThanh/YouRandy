@@ -37,7 +37,8 @@ fn pinning_boundaries_and_permutation() {
 }
 #[test]
 fn first_place_rates_are_independent_of_source_order() {
-    for (count, range) in [(0, 0.48..=0.52), (3, 0.64..=0.69)] {
+    // Weight 1/sqrt(1 + count/5): 5 listens -> 0.71 (first 58.6%), 15 listens -> 0.5 (first 66.7%).
+    for (count, range) in [(0, 0.48..=0.52), (5, 0.56..=0.61), (15, 0.64..=0.69)] {
         let a = t(0, 0);
         let b = t(1, count);
         for input in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {

@@ -2,6 +2,10 @@
 
 YouRandy is a Windows 11 x64 music player. Paste one YouTube playlist link or ID per line and import the selected playlists. Choose and order any opening tracks, then select **New Shuffle**. The remaining tracks are shuffled with a preference for songs heard less often.
 
+Select **Saved links** to see names and track counts from the last successful import. Choose a playlist to add its link to the input box. Edit the list and select **Import playlists** when ready.
+
+Click a track in **Play queue** to play it from the beginning. This also works in filtered search results. The volume slider controls YouRandy from 0% to 100% and remembers your setting across launches.
+
 Close the window to listen in the background. Use the tray icon or launch YouRandy again to reopen the player. **Exit** saves the session and quits. On the next launch, **Resume** restores the saved queue and position. The local database lives under `%LOCALAPPDATA%\YouRandy`.
 
 YouTube playlists must be accessible while signed out. Source availability and format access can vary by recording. Embedded sponsorships remain audible.

@@ -22,6 +22,31 @@ fn listing() -> Listing {
 }
 
 #[test]
+fn saved_playlist_shows_the_last_imported_name_and_total_after_restart() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let mut list = listing();
+    let mut db = Store::open(&path).unwrap();
+    db.remember_playlists(std::slice::from_ref(&list.id))
+        .unwrap();
+    list.unavailable = 1;
+    db.save_listing(&list).unwrap();
+    assert_eq!(
+        db.playlist_history().unwrap()[0].details,
+        Some(("My playlist".into(), 3))
+    );
+    list.title = "Renamed".into();
+    list.tracks.pop();
+    db.save_listing(&list).unwrap();
+    drop(db);
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(
+        reopened.playlist_history().unwrap()[0].details,
+        Some(("Renamed".into(), 2))
+    );
+}
+
+#[test]
 fn resume_retains_order_and_counts_each_entry_once_in_each_session() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("session.sqlite");
@@ -205,13 +230,13 @@ fn opening_a_future_schema_leaves_the_version_untouched() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 4).unwrap();
+    connection.pragma_update(None, "user_version", 5).unwrap();
     assert!(Store::open(&path).is_err());
     assert_eq!(
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        4
+        5
     );
 }
 
@@ -280,6 +305,14 @@ fn opens_version_one_with_its_recording_choices_and_legacy_catalog() {
 
     let mut db = Store::open(&path).unwrap();
     assert_eq!(db.spotify_account().unwrap(), None);
+    assert_eq!(db.volume().unwrap(), 100);
+    assert_eq!(
+        db.playlist_history().unwrap(),
+        [yourandy::store::SavedPlaylist {
+            id: PlaylistId::Spotify("oldPlaylist".into()),
+            details: Some(("Old".into(), 0))
+        }]
+    );
     assert_eq!(
         db.recording_match("owner", &TrackId::Spotify("song".into()))
             .unwrap(),
@@ -290,6 +323,7 @@ fn opens_version_one_with_its_recording_choices_and_legacy_catalog() {
         .unwrap()
         .is_empty());
     db.disconnect_saved_spotify().unwrap();
+    assert!(db.playlist_history().unwrap().is_empty());
     assert_eq!(
         db.recording_match("owner", &TrackId::Spotify("song".into()))
             .unwrap(),

@@ -129,6 +129,21 @@ fn staged_worker_output_requires_valid_completion_and_supports_retry() {
         .is_empty());
 }
 #[test]
+fn an_untitled_row_counts_as_unavailable_but_a_bad_id_still_fails() {
+    // YouTube lists some private videos with only an ID (seen in a real playlist, 2026-12-06).
+    let untitled = r#"'{"id":"aaaaaaaaaaa","title":"one","duration":5,"playlist_count":2}'
+'{"id":"ldQpXSarG68","playlist_count":2}'"#;
+    let (_dir, src) = fixture(&format!("{untitled}\n{END}"));
+    let got = src.list(&p(), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!((got.tracks.len(), got.unavailable), (1, 1));
+
+    let bad_id = r#"'{"id":"aaaaaaaaaaa","title":"one","duration":5,"playlist_count":2}'
+'{"id":"short","playlist_count":2}'"#;
+    let (_dir, src) = fixture(&format!("{bad_id}\n{END}"));
+    assert!(src.list(&p(), &AtomicBool::new(false), |_| {}).is_err());
+}
+
+#[test]
 fn cancellation_reaps_a_worker_with_live_descendants() {
     let (dir,src)=fixture("$child = Start-Process -FilePath powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -PassThru\n[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'pid'),[string]$child.Id)\nStart-Sleep 60");
     let cancel = AtomicBool::new(false);

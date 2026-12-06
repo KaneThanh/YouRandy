@@ -29,7 +29,7 @@ use crate::{
     source::{Source, SourceError},
     spotify::SpotifyCatalog,
     spotify_auth::SpotifyAuth,
-    store::{SessionSnapshot, Store, StoreError},
+    store::{SavedPlaylist, SessionSnapshot, Store, StoreError},
     ui::{Rows, Ui, UiAction, ViewState},
     windows_host::{MediaCommand, SingleInstance, TrayCommand, WindowsHost},
 };
@@ -57,7 +57,7 @@ pub enum DesktopEvent {
         result: Result<ResolvedStream, SourceError>,
     },
     Prefetched {
-        video: VideoId,
+        attempt: u64,
         result: Result<ResolvedStream, SourceError>,
     },
     Connected {
@@ -74,6 +74,7 @@ pub enum DesktopEvent {
 }
 
 pub enum DesktopEffect {
+    ShowSavedLinks(Vec<SavedPlaylist>),
     Import {
         attempt: u64,
         row: usize,
@@ -91,7 +92,10 @@ pub enum DesktopEffect {
         video: VideoId,
     },
     Cancel(u64),
-    Prefetch(VideoId),
+    Prefetch {
+        attempt: u64,
+        video: VideoId,
+    },
     CancelPrefetch,
     Load {
         generation: u64,
@@ -100,6 +104,7 @@ pub enum DesktopEffect {
         paused: bool,
     },
     SetPaused(bool),
+    SetVolume(u8),
     Close,
     Shutdown,
 }
@@ -129,6 +134,7 @@ struct Replacement {
 
 /// The next YouTube entry's link, fetched while the current entry plays so Next skips the extractor wait.
 struct Prefetch {
+    attempt: u64,
     video: VideoId,
     /// A playable link, or a removal so Next skips the entry without asking YouTube again.
     stream: Option<(Instant, Result<ResolvedStream, SourceError>)>,
@@ -208,6 +214,7 @@ struct LoadTiming {
 }
 
 pub struct Desktop {
+    volume: u8,
     store: Titles,
     session: Session,
     recordings: Recordings,
@@ -238,6 +245,7 @@ impl Desktop {
     pub fn new(store: Store, recordings: Recordings) -> Result<Self, StoreError> {
         let saved = store.resume()?;
         Ok(Self {
+            volume: store.volume()?,
             store: Rc::new(RefCell::new(store)),
             session: Session::default(),
             recordings,
@@ -332,8 +340,8 @@ impl Desktop {
             DesktopEvent::Stream { generation, result } => {
                 self.complete_stream(generation, result, now, &mut effects);
             }
-            DesktopEvent::Prefetched { video, result } => {
-                if let Some(prefetch) = self.prefetch.take_if(|p| p.video == video) {
+            DesktopEvent::Prefetched { attempt, result } => {
+                if let Some(prefetch) = self.prefetch.take_if(|p| p.attempt == attempt) {
                     match prefetch.waiting {
                         Some(generation) => {
                             self.complete_stream(generation, result, now, &mut effects)
@@ -341,12 +349,14 @@ impl Desktop {
                         // Other failures are retried by the normal load path.
                         None if matches!(result, Ok(_) | Err(SourceError::Removed(_))) => {
                             if result.is_err() {
-                                self.note_unavailable(&TrackId::YouTube(video.clone()), true);
+                                self.note_unavailable(
+                                    &TrackId::YouTube(prefetch.video.clone()),
+                                    true,
+                                );
                             }
                             self.prefetch = Some(Prefetch {
-                                video,
                                 stream: Some((now, result)),
-                                waiting: None,
+                                ..prefetch
                             });
                         }
                         None => {}
@@ -370,7 +380,8 @@ impl Desktop {
             }
             DesktopEvent::Player(event) => {
                 self.measure_audio(&event, now);
-                let started = matches!(event, PlayerEvent::PlaybackRestarted { .. });
+                let started = matches!(event, PlayerEvent::PlaybackRestarted { generation }
+                    if self.session.loaded_generation() == Some(generation));
                 let input = match event {
                     PlayerEvent::Failed {
                         generation,
@@ -400,13 +411,32 @@ impl Desktop {
 
     fn action(&mut self, action: UiAction, now: Instant, effects: &mut Vec<DesktopEffect>) {
         match action {
+            UiAction::SetVolume(percent) => {
+                let percent = percent.min(100);
+                if percent != self.volume {
+                    self.volume = percent;
+                    effects.push(DesktopEffect::SetVolume(percent));
+                    if let Err(error) = self.store.borrow().set_volume(percent) {
+                        self.status = format!("Could not save volume. {error}");
+                    }
+                }
+            }
+            UiAction::RecallLinks => match self.store.borrow().playlist_history() {
+                Ok(links) if links.is_empty() => {
+                    self.status = "No saved playlist links yet.".into()
+                }
+                Ok(links) => effects.push(DesktopEffect::ShowSavedLinks(links)),
+                Err(error) => self.status = format!("Could not read saved playlist links. {error}"),
+            },
             UiAction::Import(input) => {
+                let mut submitted = Vec::new();
                 for (line, input) in input.lines().enumerate() {
                     if input.trim().is_empty() {
                         continue;
                     }
                     match parse_playlist(input) {
                         Ok(id) => {
+                            submitted.push(id.clone());
                             if let Some(row) = self
                                 .playlists
                                 .iter_mut()
@@ -435,6 +465,9 @@ impl Desktop {
                             state: ImportState::Failed(error.to_string()),
                         }),
                     }
+                }
+                if let Err(error) = self.store.borrow_mut().remember_playlists(&submitted) {
+                    self.status = format!("Could not save playlist links. {error}");
                 }
                 self.refresh_selection(now, effects);
                 self.start_import(now, effects);
@@ -505,14 +538,22 @@ impl Desktop {
                 });
                 self.update_session(Input::PrepareReplacement, now, effects);
             }
-            UiAction::Resume if self.snapshot().is_none() => {
-                let saved = self.store.borrow().resume();
-                match saved {
-                    Ok(Some(saved)) => self.update_session(Input::Resume(saved), now, effects),
-                    Ok(None) => self.status = "No saved queue".into(),
-                    Err(error) => self.status = format!("Could not restore the queue. {error}"),
+            UiAction::PlayQueueRow(row) => {
+                if let Some(index) = self
+                    .queue_filter
+                    .source_index(row)
+                    .filter(|i| *i < self.queue.len())
+                {
+                    self.cancel_replacement(now, effects);
+                    self.status.clear();
+                    if self.snapshot().is_some() {
+                        self.update_session(Input::PlayAt(index), now, effects);
+                    } else {
+                        self.resume(Some(index), now, effects);
+                    }
                 }
             }
+            UiAction::Resume if self.snapshot().is_none() => self.resume(None, now, effects),
             UiAction::PlayPause => {
                 let command = if self.session.play_requested() {
                     Input::Pause
@@ -694,6 +735,21 @@ impl Desktop {
         self.start_import(now, effects);
     }
 
+    fn resume(&mut self, index: Option<usize>, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        let saved = self.store.borrow().resume();
+        match saved {
+            Ok(Some(saved)) => {
+                let input = match index {
+                    Some(index) => Input::ResumeAt(saved, index),
+                    None => Input::Resume(saved),
+                };
+                self.update_session(input, now, effects);
+            }
+            Ok(None) => self.status = "No saved queue".into(),
+            Err(error) => self.status = format!("Could not restore the queue. {error}"),
+        }
+    }
+
     fn update_session(&mut self, input: Input, now: Instant, output: &mut Vec<DesktopEffect>) {
         let before = self.snapshot().map(|s| (s.session_id, s.cursor));
         let mut pending: VecDeque<_> = self.session.dispatch(input, now).into();
@@ -734,6 +790,7 @@ impl Desktop {
                                 self.finish_stream(generation, result)
                             }
                             Some(Prefetch {
+                                attempt,
                                 video: pending,
                                 stream: None,
                                 ..
@@ -742,6 +799,7 @@ impl Desktop {
                                     timing.resolve_started = Some(now);
                                 }
                                 self.prefetch = Some(Prefetch {
+                                    attempt,
                                     video: pending,
                                     stream: None,
                                     waiting: Some(generation),
@@ -957,12 +1015,15 @@ impl Desktop {
                 })
         });
         if !current {
+            self.last_attempt += 1;
+            let attempt = self.last_attempt;
             self.prefetch = Some(Prefetch {
+                attempt,
                 video: video.clone(),
                 stream: None,
                 waiting: None,
             });
-            effects.push(DesktopEffect::Prefetch(video));
+            effects.push(DesktopEffect::Prefetch { attempt, video });
         }
     }
 
@@ -1086,6 +1147,7 @@ impl Desktop {
         let snapshot = self.snapshot();
         let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
         ViewState {
+            volume: self.volume,
             playlists: Rows::new(labels.len(), move |index| {
                 labels.get(index).cloned().unwrap_or_default()
             }),
@@ -1339,7 +1401,7 @@ struct NativeApp<'a> {
     import: Option<(u64, Worker)>,
     connect: Option<(u64, Worker)>,
     playback: Option<(u64, Worker)>,
-    prefetch: Option<(VideoId, Worker)>,
+    prefetch: Option<(u64, Worker)>,
     published: Option<MediaState>,
     deadline: Option<Instant>,
 }
@@ -1419,14 +1481,17 @@ impl NativeApp<'_> {
                 cancel_worker(&mut self.playback, *generation);
             }
             DesktopEvent::Connected { attempt, .. } => cancel_worker(&mut self.connect, *attempt),
-            DesktopEvent::Prefetched { video, .. } => {
-                self.prefetch.take_if(|(current, _)| current == video);
-            }
+            DesktopEvent::Prefetched { attempt, .. } => cancel_worker(&mut self.prefetch, *attempt),
             _ => {}
         }
         let effects = self.desktop.dispatch(event, Instant::now());
         for effect in effects {
             match effect {
+                DesktopEffect::ShowSavedLinks(links) => {
+                    if let Some(ui) = &self.ui {
+                        ui.show_saved_links(links);
+                    }
+                }
                 DesktopEffect::Import { attempt, row, id } => self.import(attempt, row, id),
                 DesktopEffect::CancelImport(attempt) => cancel_worker(&mut self.import, attempt),
                 DesktopEffect::Connect(attempt) => self.connect(attempt),
@@ -1435,7 +1500,7 @@ impl NativeApp<'_> {
                 }
                 DesktopEffect::Search { generation, track } => self.search(generation, track),
                 DesktopEffect::Resolve { generation, video } => self.resolve(generation, video),
-                DesktopEffect::Prefetch(video) => self.prefetch(video),
+                DesktopEffect::Prefetch { attempt, video } => self.prefetch(attempt, video),
                 DesktopEffect::CancelPrefetch => {
                     self.prefetch.take();
                 }
@@ -1463,6 +1528,13 @@ impl NativeApp<'_> {
                                 generation,
                                 cause: Failure::Network(error.to_string()),
                             });
+                        }
+                    }
+                }
+                DesktopEffect::SetVolume(percent) => {
+                    if let Some(player) = &self.player {
+                        if let Err(error) = player.set_volume(percent) {
+                            self.desktop.status = error.to_string();
                         }
                     }
                 }
@@ -1611,19 +1683,18 @@ impl NativeApp<'_> {
         }
     }
 
-    fn prefetch(&mut self, video: VideoId) {
+    fn prefetch(&mut self, attempt: u64, video: VideoId) {
         // Dropping the previous worker cancels its extractor before the next one starts.
         self.prefetch.take();
         let source = self.source.clone();
         let sender = self.sender.clone();
-        let key = video.clone();
         match Worker::start("stream look-ahead", move |cancel| {
             let result = source.resolve(&video, cancel);
-            sender.event(DesktopEvent::Prefetched { video, result });
+            sender.event(DesktopEvent::Prefetched { attempt, result });
         }) {
-            Ok(worker) => self.prefetch = Some((key, worker)),
+            Ok(worker) => self.prefetch = Some((attempt, worker)),
             Err(error) => self.sender.event(DesktopEvent::Prefetched {
-                video: key,
+                attempt,
                 result: Err(error.into()),
             }),
         }
@@ -1633,6 +1704,7 @@ impl NativeApp<'_> {
         let result = (|| {
             if self.player.is_none() {
                 let mut player = Player::open()?;
+                player.set_volume(self.desktop.volume)?;
                 let wakeup = self.sender.wakeup.clone();
                 player.set_wakeup_callback(move || wakeup());
                 self.player = Some(player);

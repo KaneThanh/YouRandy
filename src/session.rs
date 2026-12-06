@@ -20,6 +20,8 @@ pub enum Input {
     CancelReplacement,
     Committed(SessionSnapshot),
     Resume(SessionSnapshot),
+    ResumeAt(SessionSnapshot, usize),
+    PlayAt(usize),
     ReplayOrder,
     Play,
     Pause,
@@ -145,6 +147,10 @@ impl Session {
         self.audible_since.is_some()
     }
 
+    pub fn loaded_generation(&self) -> Option<u64> {
+        (self.phase == Phase::Loaded).then_some(self.generation)
+    }
+
     pub fn play_requested(&self) -> bool {
         matches!(self.phase, Phase::Resolving | Phase::Loaded) && !self.want_pause
     }
@@ -156,6 +162,12 @@ impl Session {
     pub fn dispatch(&mut self, input: Input, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         self.account(now);
+        let (input, start_at) = match input {
+            Input::ResumeAt(saved, index) if saved.entries.get(index).is_some() => {
+                (Input::Resume(saved), Some(index))
+            }
+            input => (input, None),
+        };
         if matches!(input, Input::Timer) {
             self.timer = None;
             if self.retry_at.is_some_and(|at| now >= at) {
@@ -241,7 +253,9 @@ impl Session {
                     self.fractional_ns = vec![0; s.entries.len()];
                     let finished = s.finished;
                     self.snapshot = Some(s);
-                    if finished {
+                    if let Some(index) = start_at {
+                        self.play_at(index, &mut effects);
+                    } else if finished {
                         effects.push(Effect::Status(
                             "Queue finished. Replay this order to start again.".into(),
                         ));
@@ -249,6 +263,14 @@ impl Session {
                         self.resolve(&mut effects);
                     }
                 }
+            }
+            Input::PlayAt(index)
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| index < s.entries.len()) =>
+            {
+                self.play_at(index, &mut effects);
             }
             Input::Next | Input::Back if self.snapshot.is_some() => {
                 self.failures = 0;
@@ -484,6 +506,29 @@ impl Session {
         });
     }
 
+    fn play_at(&mut self, index: usize, effects: &mut Vec<Effect>) {
+        // A click can supersede a replay that was waiting for a checkpoint retry.
+        if matches!(self.after_save, Some(AfterSave::Replay(_))) {
+            self.after_save = None;
+        }
+        self.want_pause = false;
+        self.backwards = false;
+        self.failures = 0;
+        self.snapshot.as_mut().unwrap().finished = false;
+        self.move_to(index, effects);
+    }
+
+    fn move_to(&mut self, index: usize, effects: &mut Vec<Effect>) {
+        let s = self.snapshot.as_mut().unwrap();
+        let old = s.cursor;
+        s.cursor = index;
+        s.offset_ms = 0;
+        s.video_id = None;
+        self.checkpoint(old);
+        self.refreshed = false;
+        self.resolve(effects);
+    }
+
     fn navigate(&mut self, skipping: bool, effects: &mut Vec<Effect>) {
         let s = self.snapshot.as_mut().unwrap();
         if s.finished {
@@ -496,12 +541,7 @@ impl Session {
             (old + 1 < s.entries.len()).then_some(old + 1)
         };
         if let Some(next) = next {
-            s.cursor = next;
-            s.offset_ms = 0;
-            s.video_id = None;
-            self.checkpoint(old);
-            self.refreshed = false;
-            self.resolve(effects);
+            self.move_to(next, effects);
         } else if skipping {
             self.wait(effects);
         } else if !self.backwards {

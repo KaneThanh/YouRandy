@@ -16,12 +16,15 @@ use windows_sys::{
 };
 
 use crate::{
-    catalog::{TrackId, VideoId},
+    catalog::{parse_playlist, TrackId, VideoId},
     recordings::parse_video,
+    store::SavedPlaylist,
     windows_host::{wide, HostError},
 };
 
 const WINDOW_CLASS: PCWSTR = w!("YouRandy.PlaylistWindow");
+// The Windows SDK defines TBM_GETPOS as WM_USER.
+const TBM_GETPOS: u32 = WM_USER;
 const MIN_WIDTH: i32 = 930;
 const MIN_HEIGHT: i32 = 655;
 const MIN_CLIENT_WIDTH: i32 = 900;
@@ -41,6 +44,7 @@ thread_local! {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiAction {
+    RecallLinks,
     Import(String),
     TogglePlaylist(usize),
     CancelImport(usize),
@@ -51,7 +55,9 @@ pub enum UiAction {
     MoveOpeningDown(usize),
     Shuffle,
     Resume,
+    PlayQueueRow(usize),
     PlayPause,
+    SetVolume(u8),
     Next,
     Back,
     Replay,
@@ -102,6 +108,7 @@ impl Default for Rows {
 
 #[derive(Default)]
 pub struct ViewState {
+    pub volume: u8,
     pub playlists: Rows,
     pub tracks: Rows,
     pub opening: Rows,
@@ -180,6 +187,7 @@ impl Ui {
         let state = Box::new(WindowState {
             window,
             controls,
+            saved_playlists: RefCell::default(),
             rows: RefCell::default(),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
@@ -219,8 +227,32 @@ impl Ui {
         }
     }
 
+    pub fn show_saved_links(&self, links: Vec<SavedPlaylist>) {
+        let combo = self.state[Id::SavedPlaylists];
+        unsafe {
+            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+            for (index, link) in links.iter().enumerate() {
+                let label = match &link.details {
+                    Some((name, 1)) => format!("{name} (1 track)"),
+                    Some((name, count)) => format!("{name} ({count} tracks)"),
+                    None => format!("{} (not imported yet)", link.id.provider_link()),
+                };
+                let row = SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+                if row >= 0 {
+                    SendMessageW(combo, CB_SETITEMDATA, row as usize, index as isize);
+                }
+            }
+            self.state.saved_playlists.replace(links);
+            ShowWindow(combo, SW_SHOW);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(combo);
+            SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
+        }
+    }
+
     pub fn render(&mut self, model: &ViewState) {
         let state = &self.state;
+        unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
+        set_text(state[Id::VolumeLabel], &format!("Volume {}%", model.volume));
         state
             .recording_keys
             .replace(Rc::clone(&model.recording_keys));
@@ -371,6 +403,10 @@ enum Id {
     Unavailable,
     TracksSearch,
     QueueSearch,
+    VolumeLabel,
+    Volume,
+    RecallLinks,
+    SavedPlaylists,
     Count,
 }
 
@@ -378,6 +414,8 @@ type Controls = [HWND; Id::Count as usize];
 
 #[derive(Clone, Copy, PartialEq)]
 enum ControlClass {
+    Combo,
+    Slider,
     Button,
     Text,
     Edit,
@@ -387,6 +425,7 @@ enum ControlClass {
 struct WindowState {
     window: HWND,
     controls: Controls,
+    saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
@@ -432,6 +471,8 @@ impl WindowState {
 
         place(Id::InputLabel, margin, 12, half, 20);
         place(Id::Input, margin, 34, half - 133, 82);
+        place(Id::RecallLinks, margin, 121, 100, 25);
+        place(Id::SavedPlaylists, margin + 106, 121, half - 106, 260);
         for (index, id) in [Id::Import, Id::ConnectSpotify, Id::DisconnectSpotify]
             .into_iter()
             .enumerate()
@@ -498,7 +539,9 @@ impl WindowState {
             38,
         );
 
-        place(Id::Title, margin, height - 93, width - 2 * margin, 20);
+        place(Id::Title, margin, height - 93, width - 2 * margin - 240, 20);
+        place(Id::VolumeLabel, width - margin - 228, height - 93, 82, 20);
+        place(Id::Volume, width - margin - 146, height - 97, 146, 25);
         place(Id::Status, margin, height - 71, width - 2 * margin, 34);
         buttons(
             &[
@@ -568,6 +611,7 @@ impl WindowState {
     fn command(&self, id: u16) -> Option<UiAction> {
         match id {
             id if id == Id::Import as u16 => Some(UiAction::Import(get_text(self[Id::Input]))),
+            id if id == Id::RecallLinks as u16 => Some(UiAction::RecallLinks),
             id if id == Id::TogglePlaylist as u16 => {
                 self.selected(Id::Playlists).map(UiAction::TogglePlaylist)
             }
@@ -686,7 +730,7 @@ impl WindowState {
 fn register_class() -> Result<(), HostError> {
     let common = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
     };
     if unsafe { InitCommonControlsEx(&common) } == 0 {
         return Err(Error::from_win32());
@@ -729,6 +773,13 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL,
         ),
         (Id::Import, BUTTON, "Import playlists", 0),
+        (Id::RecallLinks, BUTTON, "Saved links", 0),
+        (
+            Id::SavedPlaylists,
+            ControlClass::Combo,
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+        ),
         (Id::ConnectSpotify, BUTTON, "Connect Spotify", 0),
         (Id::DisconnectSpotify, BUTTON, "Disconnect Spotify", 0),
         (Id::PlaylistsLabel, TEXT, "Playlists and import status", 0),
@@ -759,6 +810,8 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::RecordingFeedback, TEXT, "", 0),
         (Id::Title, TEXT, "", 0),
         (Id::Status, TEXT, "", 0),
+        (Id::VolumeLabel, TEXT, "Volume", 0),
+        (Id::Volume, ControlClass::Slider, "Volume", TBS_NOTICKS),
         (Id::Shuffle, BUTTON, "New Shuffle", 0),
         (Id::Resume, BUTTON, "Resume", 0),
         (Id::Replay, BUTTON, "Replay this order", 0),
@@ -786,6 +839,8 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
                 WS_TABSTOP
             };
         let class_name = match class {
+            ControlClass::Combo => w!("COMBOBOX"),
+            ControlClass::Slider => TRACKBAR_CLASSW,
             BUTTON => w!("BUTTON"),
             TEXT => w!("STATIC"),
             EDIT => w!("EDIT"),
@@ -811,6 +866,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             return Err(Error::from_win32());
         }
         unsafe { SendMessageW(control, WM_SETFONT, font as usize, 0) };
+        if class == ControlClass::Combo {
+            unsafe { ShowWindow(control, SW_HIDE) };
+        }
+        if class == ControlClass::Slider {
+            unsafe { SendMessageW(control, TBM_SETRANGE, 0, 100 << 16) };
+        }
         if class == LIST {
             let mut column: LVCOLUMNW = unsafe { std::mem::zeroed() };
             column.mask = LVCF_WIDTH;
@@ -859,8 +920,40 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     };
     match message {
+        WM_HSCROLL if lparam as HWND == state[Id::Volume] => {
+            let percent = unsafe { SendMessageW(state[Id::Volume], TBM_GETPOS, 0, 0) };
+            (state.send)(UiAction::SetVolume(percent as u8));
+        }
         WM_CLOSE => (state.send)(UiAction::Close),
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => state.layout(),
+        WM_COMMAND if wparam as u16 == Id::SavedPlaylists as u16 => {
+            let combo = state[Id::SavedPlaylists];
+            match (wparam >> 16) as u32 {
+                CBN_SELENDOK => {
+                    let row = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+                    let index = unsafe { SendMessageW(combo, CB_GETITEMDATA, row as usize, 0) };
+                    if let Some(link) = state.saved_playlists.borrow().get(index as usize) {
+                        let input = state[Id::Input];
+                        let mut draft = get_text(input);
+                        if !draft
+                            .lines()
+                            .filter_map(|line| parse_playlist(line).ok())
+                            .any(|id| id == link.id)
+                        {
+                            if !draft.is_empty() && !draft.ends_with('\n') {
+                                draft.push_str("\r\n");
+                            }
+                            draft.push_str(&link.id.provider_link());
+                            set_text(input, &draft);
+                        }
+                    }
+                }
+                CBN_CLOSEUP => unsafe {
+                    ShowWindow(combo, SW_HIDE);
+                },
+                _ => {}
+            }
+        }
         WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
             if let Some(action) = state.command(wparam as u16) {
                 (state.send)(action);
@@ -879,6 +972,11 @@ unsafe extern "system" fn window_proc(
             if header.code == LVN_GETDISPINFOW {
                 // The list view supplies NMLVDISPINFOW for this notification only.
                 unsafe { state.display_row(&mut *(lparam as *mut NMLVDISPINFOW)) };
+            } else if header.code == NM_CLICK && header.hwndFrom == state[Id::Queue] {
+                let click = unsafe { &*(lparam as *const NMITEMACTIVATE) };
+                if let Ok(row) = usize::try_from(click.iItem) {
+                    (state.send)(UiAction::PlayQueueRow(row));
+                }
             }
         }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -900,6 +998,56 @@ fn get_text(window: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_slider_renders_saved_position_and_sends_user_changes() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+        set_text(ui.state[Id::Input], "PLone\r\nUnfinished draft");
+        unsafe { SendMessageW(ui.state[Id::RecallLinks], BM_CLICK, 0, 0) };
+        assert_eq!(receive.try_recv().unwrap(), UiAction::RecallLinks);
+        ui.show_saved_links(
+            ["PLone", "PLtwo", "PLthree"]
+                .map(|id| SavedPlaylist {
+                    id: crate::catalog::PlaylistId::YouTube(id.into()),
+                    details: Some((id.into(), 5)),
+                })
+                .to_vec(),
+        );
+        let combo = ui.state[Id::SavedPlaylists];
+        assert_eq!(get_text(ui.state[Id::Input]), "PLone\r\nUnfinished draft");
+        unsafe {
+            for row in [0, 1] {
+                SendMessageW(combo, CB_SETCURSEL, row, 0);
+                SendMessageW(
+                    ui.state.window,
+                    WM_COMMAND,
+                    ((CBN_SELENDOK as usize) << 16) | Id::SavedPlaylists as usize,
+                    combo as isize,
+                );
+            }
+            SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
+        }
+        assert_eq!(
+            get_text(ui.state[Id::Input]),
+            "PLone\r\nUnfinished draft\r\nhttps://www.youtube.com/playlist?list=PLtwo"
+        );
+        assert!(receive.try_recv().is_err());
+        ui.render(&ViewState {
+            volume: 36,
+            ..ViewState::default()
+        });
+        let slider = ui.state[Id::Volume];
+        unsafe {
+            assert_eq!(SendMessageW(slider, TBM_GETRANGEMIN, 0, 0), 0);
+            assert_eq!(SendMessageW(slider, TBM_GETRANGEMAX, 0, 0), 100);
+            assert_eq!(SendMessageW(slider, TBM_GETPOS, 0, 0), 36);
+            assert_eq!(get_text(ui.state[Id::VolumeLabel]), "Volume 36%");
+            SendMessageW(slider, TBM_SETPOS, 1, 8);
+            SendMessageW(ui.state.window, WM_HSCROLL, 0, slider as isize);
+        }
+        assert_eq!(receive.try_recv().unwrap(), UiAction::SetVolume(8));
+    }
 
     #[test]
     fn native_window_dispatches_commands_and_can_be_recreated() {
@@ -938,6 +1086,24 @@ mod tests {
             )
         };
         assert_eq!(&label[..11], wide("Track 9999"));
+
+        let mut row: RECT = unsafe { std::mem::zeroed() };
+        row.left = LVIR_LABEL as i32;
+        unsafe {
+            assert_ne!(
+                SendMessageW(queue, LVM_GETITEMRECT, 2, &mut row as *mut _ as isize),
+                0
+            );
+            let point = (((row.top + row.bottom) / 2) << 16 | (row.left + 3)) as isize;
+            // The list view can pump mouse-up itself while checking for a drag.
+            PostMessageW(queue, WM_LBUTTONUP, 0, point);
+            SendMessageW(queue, WM_LBUTTONDOWN, 1, point);
+            let mut message = std::mem::zeroed();
+            if PeekMessageW(&mut message, queue, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            }
+        }
+        assert_eq!(receive.try_recv(), Ok(UiAction::PlayQueueRow(2)));
 
         ui.render(&ViewState {
             unavailable: Rows::new(2, |index| format!("Gone {index}")),

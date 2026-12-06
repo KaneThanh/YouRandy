@@ -4,6 +4,12 @@ use crate::shuffle::WeightedTrack;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::{collections::HashSet, fmt, io, path::Path};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPlaylist {
+    pub id: PlaylistId,
+    pub details: Option<(String, usize)>,
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Database(rusqlite::Error),
@@ -81,6 +87,14 @@ fn playlist_key(id: &PlaylistId) -> (i64, &str) {
         PlaylistId::Spotify(id) => (1, id),
     }
 }
+fn playlist_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistId> {
+    let id = row.get(1)?;
+    Ok(if row.get::<_, i64>(0)? == 0 {
+        PlaylistId::YouTube(id)
+    } else {
+        PlaylistId::Spotify(id)
+    })
+}
 fn track_key(id: &TrackId) -> (i64, &str) {
     match id {
         TrackId::YouTube(id) => (0, &id.0),
@@ -112,7 +126,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=3 => (),
+            1..=4 => (),
             _ => return Err(StoreError::Invalid("Unsupported YouRandy database version")),
         }
         if version < 2 {
@@ -137,8 +151,72 @@ impl Store {
                  PRAGMA user_version = 3;",
             )?;
         }
+        if version < 4 {
+            tx.execute_batch(
+                "CREATE TABLE playlist_history (
+                    provider INTEGER NOT NULL CHECK (provider IN (0,1)),
+                    id TEXT NOT NULL,
+                    PRIMARY KEY (provider,id)
+                 ) WITHOUT ROWID;
+                 INSERT INTO playlist_history SELECT provider,id FROM playlists;
+                 CREATE TABLE player_settings (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+                    volume INTEGER NOT NULL CHECK (volume BETWEEN 0 AND 100)
+                 );
+                 INSERT INTO player_settings VALUES (1,100);
+                 PRAGMA user_version = 4;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { db })
+    }
+
+    pub fn volume(&self) -> Result<u8> {
+        Ok(self.db.query_row(
+            "SELECT volume FROM player_settings WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn set_volume(&self, percent: u8) -> Result<()> {
+        self.db.execute(
+            "UPDATE player_settings SET volume=?1 WHERE singleton=1",
+            [percent],
+        )?;
+        Ok(())
+    }
+
+    pub fn remember_playlists(&mut self, ids: &[PlaylistId]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO playlist_history(provider,id) VALUES (?1,?2)
+                 ON CONFLICT(provider,id) DO NOTHING",
+            )?;
+            for id in ids {
+                insert.execute(playlist_key(id))?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn playlist_history(&self) -> Result<Vec<SavedPlaylist>> {
+        let mut query = self.db.prepare(
+            "SELECT h.provider, h.id, p.title, p.unavailable + (
+                SELECT COUNT(*) FROM membership m
+                WHERE m.playlist_provider=h.provider AND m.playlist_id=h.id)
+             FROM playlist_history h LEFT JOIN playlists p USING(provider,id)
+             ORDER BY p.title IS NULL, p.title COLLATE NOCASE, h.provider, h.id",
+        )?;
+        let ids = query.query_map([], |row| {
+            Ok(SavedPlaylist {
+                id: playlist_id(row)?,
+                details: row.get::<_, Option<String>>(2)?.zip(row.get(3)?),
+            })
+        })?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Remember a track that YouTube reported as removed, private or blocked.
@@ -600,6 +678,7 @@ fn clear_spotify_catalog(db: &Connection) -> Result<()> {
              UNION SELECT session_id FROM entries WHERE provider = 1
          );
          DELETE FROM playlists WHERE provider = 1;
+         DELETE FROM playlist_history WHERE provider = 1;
          DELETE FROM membership WHERE provider = 1;
          DELETE FROM tracks WHERE provider = 1;
          DELETE FROM spotify_account;",
@@ -640,14 +719,7 @@ fn snapshot(db: &Connection) -> Result<Option<SessionSnapshot>> {
          WHERE session_id = ?1 ORDER BY ordinal",
     )?;
     session.playlists = playlists
-        .query_map([session.session_id], |r| {
-            let id = r.get(1)?;
-            Ok(if r.get::<_, i64>(0)? == 0 {
-                PlaylistId::YouTube(id)
-            } else {
-                PlaylistId::Spotify(id)
-            })
-        })?
+        .query_map([session.session_id], playlist_id)?
         .collect::<rusqlite::Result<_>>()?;
     let mut entries = db.prepare(
         "SELECT provider, track_id, pinned, heard_ms, counted FROM entries

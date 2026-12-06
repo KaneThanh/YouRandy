@@ -301,6 +301,38 @@ exit 1
 }
 
 #[test]
+fn batch_spreads_only_fatal_unattributed_issues() {
+    let removed = "[Console]::Error.WriteLine('ERROR: Video unavailable')";
+    let bot = "[Console]::Error.WriteLine('ERROR: [youtube] Sign in to confirm you are not a bot')";
+    for (stderr, network) in [
+        (removed.to_owned(), false),
+        (format!("{bot}\n{removed}"), true),
+    ] {
+        let (_dir, source) = fixture(&format!(
+            "'{{\"id\":\"AAAAAAAAAAA\",\"formats\":[{{\"format_id\":\"251\",\"url\":\"https://media.example/a\",\"acodec\":\"opus\",\"vcodec\":\"none\",\"abr\":128}}]}}'\n{stderr}\nexit 1\n"
+        ));
+        let mut seen = std::collections::BTreeMap::new();
+        let result = source.resolve_batch(
+            &ids(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]),
+            &AtomicBool::new(false),
+            |id, r| assert!(seen.insert(id.0.clone(), r).is_none()),
+        );
+        assert_eq!(result, Ok(()));
+        assert!(seen["AAAAAAAAAAA"].is_ok());
+        for key in ["BBBBBBBBBBB", "CCCCCCCCCCC"] {
+            if network {
+                assert!(matches!(seen[key], Err(SourceError::Network(_))), "{key}");
+            } else {
+                assert!(
+                    matches!(seen[key], Err(SourceError::Incomplete(_))),
+                    "{key}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn batch_cancel_kills_process_tree() {
     let (media, source) = fixture(
         r#"

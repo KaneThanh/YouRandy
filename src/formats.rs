@@ -248,7 +248,9 @@ impl Source {
             },
             |line, issue| match error_video_id(line).and_then(take) {
                 Some(id) => (on_each.borrow_mut())(id, Err(issue)),
-                None => unattributed = Some(issue),
+                // Removed is stored per track, so it must never spread to other IDs.
+                None if !matches!(issue, SourceError::Removed(_)) => unattributed = Some(issue),
+                None => {}
             },
         )?;
         for id in pending.into_inner() {

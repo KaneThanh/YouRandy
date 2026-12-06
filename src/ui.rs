@@ -61,6 +61,10 @@ pub enum UiAction {
     ConnectSpotify,
     DisconnectSpotify,
     ConfirmRecording(TrackId, VideoId),
+    /// Search text for "Tracks in selected playlists".
+    SearchTracks(String),
+    /// Search text for "Play queue".
+    SearchQueue(String),
 }
 
 #[derive(Clone)]
@@ -83,6 +87,10 @@ impl Rows {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub fn get(&self, index: usize) -> Option<String> {
+        (index < self.len).then(|| (self.label)(index))
     }
 }
 
@@ -361,6 +369,8 @@ enum Id {
     RecordingFeedback,
     ToggleUnavailable,
     Unavailable,
+    TracksSearch,
+    QueueSearch,
     Count,
 }
 
@@ -448,7 +458,19 @@ impl WindowState {
             let left = margin + (third + gap) * index as i32;
             let label_width = if index == 2 { third - 176 } else { third };
             place(label, left, 155, label_width, 20);
-            list(rows, left, 177, third, height - 411);
+            // Tracks and the queue get a search box above the list.
+            match index {
+                0 | 2 => {
+                    let search = if index == 0 {
+                        Id::TracksSearch
+                    } else {
+                        Id::QueueSearch
+                    };
+                    place(search, left, 177, third, 24);
+                    list(rows, left, 205, third, height - 439);
+                }
+                _ => list(rows, left, 177, third, height - 411),
+            }
             if index == 2 {
                 place(Id::ToggleUnavailable, left + third - 170, 151, 170, 24);
                 list(Id::Unavailable, left, 177, third, height - 411);
@@ -506,6 +528,11 @@ impl WindowState {
         unsafe {
             ShowWindow(self[hidden], SW_HIDE);
             ShowWindow(self[shown], SW_SHOW);
+            // The queue search filters the queue only, so it steps aside with it.
+            ShowWindow(
+                self[Id::QueueSearch],
+                if expanded { SW_HIDE } else { SW_SHOW },
+            );
         }
         let count = self.unavailable_count.get();
         set_text(
@@ -742,6 +769,8 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Exit, BUTTON, "Exit", 0),
         (Id::ToggleUnavailable, BUTTON, "Show unavailable (0)", 0),
         (Id::Unavailable, LIST, "", OWNER_DATA),
+        (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32),
+        (Id::QueueSearch, EDIT, "", ES_AUTOHSCROLL as u32),
     ] {
         let ex_style = if class == EDIT || class == LIST {
             WS_EX_CLIENTEDGE
@@ -799,6 +828,17 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         }
         controls[id as usize] = control;
     }
+    let hint = wide("Search: all words, accents optional");
+    for id in [Id::TracksSearch, Id::QueueSearch] {
+        unsafe {
+            SendMessageW(
+                controls[id as usize],
+                EM_SETCUEBANNER,
+                1,
+                hint.as_ptr() as isize,
+            )
+        };
+    }
     Ok(controls)
 }
 
@@ -824,6 +864,14 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
             if let Some(action) = state.command(wparam as u16) {
                 (state.send)(action);
+            }
+        }
+        WM_COMMAND if wparam >> 16 == EN_CHANGE as usize => {
+            let id = wparam as u16;
+            if id == Id::TracksSearch as u16 {
+                (state.send)(UiAction::SearchTracks(get_text(state[Id::TracksSearch])));
+            } else if id == Id::QueueSearch as u16 {
+                (state.send)(UiAction::SearchQueue(get_text(state[Id::QueueSearch])));
             }
         }
         WM_NOTIFY if lparam != 0 => {
@@ -909,6 +957,11 @@ mod tests {
         );
         unsafe { SendMessageW(toggle, BM_CLICK, 0, 0) };
         assert!(visible(Id::Queue) && !visible(Id::Unavailable));
+
+        set_text(ui.state[Id::TracksSearch], "hon hop");
+        assert!(matches!(receive.try_recv(), Ok(UiAction::SearchTracks(q)) if q == "hon hop"));
+        set_text(ui.state[Id::QueueSearch], "x");
+        assert!(matches!(receive.try_recv(), Ok(UiAction::SearchQueue(q)) if q == "x"));
 
         unsafe {
             SendMessageW(ui.state.controls[Id::Next as usize], BM_CLICK, 0, 0);

@@ -418,6 +418,63 @@ fn removed_videos_are_listed_and_skipped_without_waiting() {
 }
 
 #[test]
+fn search_filters_tracks_and_queue_by_every_word_ignoring_case_and_accents() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(&directory.path().join("desktop.sqlite3")).unwrap();
+    let now = Instant::now();
+    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
+    let p = import(action(
+        &mut desktop,
+        UiAction::Import("PLsearch".into()),
+        now,
+    ));
+    finish(
+        &mut desktop,
+        p.clone(),
+        Ok(listing(
+            p.2,
+            vec![
+                track(youtube('A'), "Hỗn hợp mùa hè"),
+                track(youtube('B'), "Other song"),
+                track(youtube('C'), "Bản HON HOP đêm"),
+                track(youtube('D'), "Hợp âm"),
+            ],
+        )),
+        now,
+    );
+    let titles = |rows: &yourandy::ui::Rows| {
+        (0..rows.len())
+            .map(|i| rows.get(i).unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    action(&mut desktop, UiAction::SearchTracks("hon  Hợp".into()), now);
+    assert_eq!(
+        titles(&desktop.view().tracks),
+        ["Hỗn hợp mùa hè", "Bản HON HOP đêm"]
+    );
+    // A row picked from the filtered list adds that track, not the unfiltered row at the same index.
+    action(&mut desktop, UiAction::AddOpening(1), now);
+    assert_eq!(titles(&desktop.view().opening), ["Bản HON HOP đêm"]);
+    action(&mut desktop, UiAction::SearchTracks("dem".into()), now);
+    assert_eq!(titles(&desktop.view().tracks), ["Bản HON HOP đêm"]);
+    action(&mut desktop, UiAction::SearchTracks(String::new()), now);
+    assert_eq!(desktop.view().tracks.len(), 4);
+
+    resolving(action(&mut desktop, UiAction::Shuffle, now), video('C'));
+    action(&mut desktop, UiAction::SearchQueue("HOP".into()), now);
+    let view = desktop.view();
+    let queue = titles(&view.queue);
+    assert_eq!(queue.len(), 3, "{queue:?}");
+    assert_eq!(queue[0], "▶ Bản HON HOP đêm");
+    assert_eq!(view.queue_cursor, Some(0));
+    action(&mut desktop, UiAction::SearchQueue("other".into()), now);
+    let view = desktop.view();
+    assert_eq!(titles(&view.queue), ["Other song"]);
+    assert_eq!(view.queue_cursor, None, "the playing track is filtered out");
+}
+
+#[test]
 fn spotify_playback_searches_after_commit_and_remembers_manual_correction() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("desktop.sqlite3");

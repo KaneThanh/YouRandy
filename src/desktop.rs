@@ -139,6 +139,61 @@ struct Prefetch {
 /// Media URLs stay valid for hours; refetch older links instead of loading an expired one.
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
+/// Rows of a list that match its search text, as indices into the full list.
+#[derive(Default)]
+struct Filter {
+    query: String,
+    /// The list the rows were computed for; a new list or query recomputes them.
+    source: Option<Rc<Vec<TrackId>>>,
+    rows: Option<Rc<Vec<usize>>>,
+}
+
+impl Filter {
+    fn search(&mut self, query: String) {
+        self.query = query;
+        self.source = None;
+    }
+
+    fn refresh(&mut self, ids: &Rc<Vec<TrackId>>, store: &Titles) {
+        if self
+            .source
+            .as_ref()
+            .is_some_and(|source| Rc::ptr_eq(source, ids))
+        {
+            return;
+        }
+        self.source = Some(ids.clone());
+        let words: Vec<_> = fold(&self.query)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.rows = (!words.is_empty()).then(|| {
+            let rows = ids.iter().enumerate().filter(|(_, id)| {
+                let title = fold(&track_title(store, id));
+                words.iter().all(|word| title.contains(word.as_str()))
+            });
+            Rc::new(rows.map(|(index, _)| index).collect())
+        });
+    }
+
+    /// The full-list index behind a visible row.
+    fn source_index(&self, row: usize) -> Option<usize> {
+        self.rows
+            .as_ref()
+            .map_or(Some(row), |rows| rows.get(row).copied())
+    }
+}
+
+/// Lowercase without Vietnamese or other accents, so "hon hop" finds "Hỗn hợp".
+fn fold(text: &str) -> String {
+    use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
+    text.nfd()
+        .filter(|c| !is_combining_mark(*c))
+        .flat_map(char::to_lowercase)
+        .map(|c| if c == 'đ' { 'd' } else { c })
+        .collect()
+}
+
 type Titles = Rc<RefCell<Store>>;
 type ReviewRows = Rc<Vec<(TrackId, Option<VideoId>)>>;
 
@@ -175,6 +230,8 @@ pub struct Desktop {
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
     prefetch: Option<Prefetch>,
+    track_filter: Filter,
+    queue_filter: Filter,
 }
 
 impl Desktop {
@@ -208,6 +265,8 @@ impl Desktop {
             timing: None,
             load_timing: None,
             prefetch: None,
+            track_filter: Filter::default(),
+            queue_filter: Filter::default(),
         })
     }
 
@@ -333,6 +392,9 @@ impl Desktop {
             DesktopEvent::Timer => self.update_session(Input::Timer, now, &mut effects),
             _ => {}
         }
+        // Cheap unless the list or the search text changed.
+        self.track_filter.refresh(&self.tracks, &self.store);
+        self.queue_filter.refresh(&self.queue, &self.store);
         effects
     }
 
@@ -406,10 +468,13 @@ impl Desktop {
                     }
                 }
             }
-            UiAction::AddOpening(index) => {
+            UiAction::SearchTracks(query) => self.track_filter.search(query),
+            UiAction::SearchQueue(query) => self.queue_filter.search(query),
+            UiAction::AddOpening(row) => {
                 if let Some(id) = self
-                    .tracks
-                    .get(index)
+                    .track_filter
+                    .source_index(row)
+                    .and_then(|index| self.tracks.get(index))
                     .filter(|id| !self.opening.contains(id))
                 {
                     self.opening.push(id.clone());
@@ -1016,7 +1081,7 @@ impl Desktop {
             .unavailable_tracks()
             .unwrap_or_default()
             .into_iter()
-            .map(|(track, title)| format!("{title} · {} · removed or blocked", track_key(&track)))
+            .map(|(_, title)| title)
             .collect();
         let snapshot = self.snapshot();
         let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
@@ -1024,10 +1089,26 @@ impl Desktop {
             playlists: Rows::new(labels.len(), move |index| {
                 labels.get(index).cloned().unwrap_or_default()
             }),
-            tracks: title_rows(&self.store, self.tracks.clone(), None),
-            opening: title_rows(&self.store, Rc::new(self.opening.clone()), None),
-            queue: title_rows(&self.store, self.queue.clone(), self.queue_cursor),
-            queue_cursor: self.queue_cursor,
+            tracks: title_rows(
+                &self.store,
+                self.tracks.clone(),
+                self.track_filter.rows.clone(),
+                None,
+            ),
+            opening: title_rows(&self.store, Rc::new(self.opening.clone()), None, None),
+            queue: title_rows(
+                &self.store,
+                self.queue.clone(),
+                self.queue_filter.rows.clone(),
+                self.queue_cursor,
+            ),
+            // The visible row of the playing entry, if the search keeps it.
+            queue_cursor: match &self.queue_filter.rows {
+                Some(rows) => self
+                    .queue_cursor
+                    .and_then(|cursor| rows.binary_search(&cursor).ok()),
+                None => self.queue_cursor,
+            },
             recordings,
             recording_keys,
             unavailable: Rows::new(unavailable.len(), move |index| {
@@ -1101,17 +1182,29 @@ fn track_title(store: &Titles, id: &TrackId) -> String {
         .map_or_else(|| track_key(id).into(), |track| track.title)
 }
 
-fn title_rows(store: &Titles, ids: Rc<Vec<TrackId>>, cursor: Option<usize>) -> Rows {
+/// Titles of `ids`, limited to `rows` (full-list indices) when a search is active.
+fn title_rows(
+    store: &Titles,
+    ids: Rc<Vec<TrackId>>,
+    rows: Option<Rc<Vec<usize>>>,
+    cursor: Option<usize>,
+) -> Rows {
     let store = store.clone();
-    Rows::new(ids.len(), move |index| {
-        ids.get(index).map_or_else(String::new, |id| {
-            let title = track_title(&store, id);
-            if cursor == Some(index) {
-                format!("▶ {title}")
-            } else {
-                title
-            }
-        })
+    let len = rows.as_ref().map_or(ids.len(), |rows| rows.len());
+    Rows::new(len, move |row| {
+        let index = rows
+            .as_ref()
+            .map_or(Some(row), |rows| rows.get(row).copied());
+        index
+            .and_then(|index| ids.get(index).map(|id| (index, id)))
+            .map_or_else(String::new, |(index, id)| {
+                let title = track_title(&store, id);
+                if cursor == Some(index) {
+                    format!("▶ {title}")
+                } else {
+                    title
+                }
+            })
     })
 }
 

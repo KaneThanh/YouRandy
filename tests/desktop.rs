@@ -109,6 +109,10 @@ fn saved_links_survive_restart_and_recall_without_importing() {
     let key = "1234567890123456789012";
     let youtube = PlaylistId::YouTube(key.into());
     let spotify = PlaylistId::Spotify(key.into());
+    Store::open(&path)
+        .unwrap()
+        .remember_playlists(std::slice::from_ref(&spotify))
+        .unwrap();
     let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
     let input = format!(
         "{key}\n{}\n{}\nhttps://invalid.example",
@@ -123,9 +127,29 @@ fn saved_links_survive_restart_and_recall_without_importing() {
     assert_eq!(desktop.view().playlists.len(), 1);
     let effects = action(&mut desktop, UiAction::RecallLinks, now);
     assert!(
-        matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.iter().map(|link| &link.id).eq([&youtube, &spotify]) && links.iter().all(|link| link.details.is_none()))
+        matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.iter().map(|link| &link.id).eq([&youtube]) && links.iter().all(|link| link.details.is_none()))
     );
     assert_eq!(desktop.view().playlists.len(), 1);
+}
+
+#[test]
+fn shipping_app_declines_spotify_import_without_saving_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("import.sqlite3");
+    let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
+    let effects = action(
+        &mut desktop,
+        UiAction::Import("https://open.spotify.com/playlist/01AAAAAAAAAAAAAAAAAAAA".into()),
+        Instant::now(),
+    );
+    assert!(effects.is_empty());
+    assert!(!desktop.view().can_shuffle);
+    assert!(desktop.view().playlists.get(1).unwrap().contains("YouTube"));
+    assert!(Store::open(&path)
+        .unwrap()
+        .playlist_history()
+        .unwrap()
+        .is_empty());
 }
 
 fn resolving(effects: Vec<DesktopEffect>, expected: VideoId) -> u64 {
@@ -671,6 +695,12 @@ fn burst_hits_cache_then_waits_on_running_job() {
     let (_directory, mut desktop) = numbered_queue(16);
     let now = Instant::now();
     resume_with_cache(&mut desktop, now, Ok(()));
+    let _pending_import = import(action(
+        &mut desktop,
+        UiAction::Import("PLpending".into()),
+        now,
+    ));
+    assert!(!desktop.view().can_shuffle);
     for index in 1..7 {
         let effects = next(&mut desktop, now);
         assert_eq!(loaded_url(&effects), Some(numbered_stream(index).url));
@@ -1286,6 +1316,41 @@ fn progress_resets_on_track_change() {
     assert_eq!(desktop.view().position_ms, 0);
 }
 
+#[test]
+fn cold_row_switch_clears_progress_through_lookup_and_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, attempt, generation) = loaded_pair(directory.path(), now);
+    progress(&mut desktop, generation, 7_000, now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Duration {
+            generation,
+            duration_ms: Some(90_000),
+        }),
+        now,
+    );
+    action(&mut desktop, UiAction::PlayQueueRow(1), now);
+    assert_eq!(desktop.view().title, "B");
+    assert_eq!(desktop.take_progress(), Some((0, None)));
+    progress(&mut desktop, generation, 20_000, now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Duration {
+            generation,
+            duration_ms: Some(88_000),
+        }),
+        now,
+    );
+    fetched(
+        &mut desktop,
+        attempt,
+        video('B'),
+        Err(SourceError::Network("offline".into())),
+        now,
+    );
+    let view = desktop.view();
+    assert_eq!((view.position_ms, view.duration_ms), (0, None));
+}
+
 /// A desktop with one imported playlist of tracks A to E, its import row, and the database path.
 fn five_tracks(directory: &std::path::Path, now: Instant) -> (Desktop, usize, PlaylistId) {
     let store = Store::open(&directory.join("favourites.sqlite3")).unwrap();
@@ -1441,6 +1506,16 @@ fn open_on_youtube_emits_watch_url() {
     let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
     let now = Instant::now();
     let view = desktop.view();
+    assert!(view.title.is_empty());
+    assert!(!view.can_open_youtube && !view.can_favourite);
+    assert!(action(&mut desktop, UiAction::OpenOnYouTube, now).is_empty());
+    action(&mut desktop, UiAction::ToggleFavourite, now);
+    assert!(!(desktop.view().queue_favourite)(0));
+    action(&mut desktop, UiAction::ToggleFavouriteQueueRow(0), now);
+    assert!((desktop.view().queue_favourite)(0));
+    action(&mut desktop, UiAction::ToggleFavouriteQueueRow(0), now);
+    action(&mut desktop, UiAction::Resume, now);
+    let view = desktop.view();
     assert!(view.can_open_youtube && view.can_favourite && !view.favourite);
     let effects = action(&mut desktop, UiAction::OpenOnYouTube, now);
     assert!(matches!(effects.as_slice(),
@@ -1466,6 +1541,8 @@ fn open_on_youtube_disabled_without_video() {
     store.replace_session(&[playlist], &[id], 0).unwrap();
     let mut desktop =
         Desktop::new(store, Recordings::with_fixture_account(account.into())).unwrap();
+    action(&mut desktop, UiAction::Resume, Instant::now());
+    assert!(desktop.view().can_favourite);
     assert!(!desktop.view().can_open_youtube);
     assert!(action(&mut desktop, UiAction::OpenOnYouTube, Instant::now()).is_empty());
 }

@@ -29,6 +29,10 @@ pub struct Recordings {
 }
 
 impl Recordings {
+    pub(crate) fn fixture_enabled(&self) -> bool {
+        self.fixture_account.is_some()
+    }
+
     pub fn with_fixture_account(account: String) -> Self {
         Self {
             fixture_account: Some(account),

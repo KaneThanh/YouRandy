@@ -33,12 +33,11 @@ const MIN_CLIENT_WIDTH: i32 = 900;
 const MIN_CLIENT_HEIGHT: i32 = 610;
 /// The heart column of the track and queue lists.
 const HEART_WIDTH: i32 = 26;
-const LISTS: [Id; 6] = [
+const LISTS: [Id; 5] = [
     Id::Playlists,
     Id::Tracks,
     Id::Opening,
     Id::Queue,
-    Id::Recordings,
     Id::Unavailable,
 ];
 
@@ -360,7 +359,6 @@ impl Ui {
             &model.tracks,
             &model.opening,
             &model.queue,
-            &model.recordings,
             &model.unavailable,
         ];
         for (index, (id, rows)) in LISTS.into_iter().zip(rows).enumerate() {
@@ -404,14 +402,6 @@ impl Ui {
                 "Play"
             },
         );
-        set_text(
-            state[Id::ConnectSpotify],
-            if model.spotify_configured {
-                "Connect Spotify"
-            } else {
-                "Spotify setup"
-            },
-        );
         for (id, enabled) in [
             (Id::Shuffle, model.can_shuffle),
             (Id::Resume, model.can_resume),
@@ -420,7 +410,6 @@ impl Ui {
             (Id::Back, model.can_back),
             (Id::Next, model.can_next),
             (Id::RetryPlayback, model.can_retry_playback),
-            (Id::DisconnectSpotify, model.can_disconnect_spotify),
             (Id::Favourite, model.can_favourite),
             (Id::OpenYouTube, model.can_open_youtube),
         ] {
@@ -600,12 +589,7 @@ impl WindowState {
         place(Id::Input, margin, 34, half - 133, 82);
         place(Id::RecallLinks, margin, 121, 100, 25);
         place(Id::SavedPlaylists, margin + 106, 121, half - 106, 260);
-        for (index, id) in [Id::Import, Id::ConnectSpotify, Id::DisconnectSpotify]
-            .into_iter()
-            .enumerate()
-        {
-            place(id, margin + half - 125, 34 + 28 * index as i32, 125, 26);
-        }
+        place(Id::Import, margin + half - 125, 34, 125, 26);
         place(Id::PlaylistsLabel, right, 12, half, 20);
         list(Id::Playlists, right, 34, half, 82);
         buttons(
@@ -635,35 +619,22 @@ impl WindowState {
                         Id::QueueSearch
                     };
                     place(search, left, 177, third, 24);
-                    list(rows, left, 205, third, height - 461);
+                    list(rows, left, 205, third, height - 360);
                 }
-                _ => list(rows, left, 177, third, height - 433),
+                _ => list(rows, left, 177, third, height - 332),
             }
             if index == 2 {
                 place(Id::ToggleUnavailable, left + third - 170, 151, 170, 24);
-                list(Id::Unavailable, left, 177, third, height - 433);
+                list(Id::Unavailable, left, 177, third, height - 332);
             }
         }
         self.show_unavailable();
-        buttons(&[Id::AddOpening], margin, height - 251, third);
+        buttons(&[Id::AddOpening], margin, height - 150, third);
         buttons(
             &[Id::RemoveOpening, Id::MoveOpeningUp, Id::MoveOpeningDown],
             margin + third + gap,
-            height - 251,
+            height - 150,
             third,
-        );
-
-        place(Id::RecordingsLabel, margin, height - 216, half, 20);
-        list(Id::Recordings, margin, height - 194, half, 73);
-        place(Id::VideoLabel, right, height - 216, half, 20);
-        place(Id::Video, right, height - 194, half, 25);
-        place(Id::ConfirmRecording, right, height - 162, 139, 25);
-        place(
-            Id::RecordingFeedback,
-            right + 147,
-            height - 162,
-            half - 147,
-            38,
         );
 
         place(
@@ -753,6 +724,9 @@ impl WindowState {
     }
 
     fn command(&self, id: u16) -> Option<UiAction> {
+        if self.controls.get(id as usize)?.is_null() {
+            return None;
+        }
         match id {
             id if id == Id::Import as u16 => Some(UiAction::Import(get_text(self[Id::Input]))),
             id if id == Id::RecallLinks as u16 => Some(UiAction::RecallLinks),
@@ -986,6 +960,20 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Favourite, BUTTON, "♡", 0),
         (Id::OpenYouTube, BUTTON, "Open on YouTube", 0),
     ] {
+        // Keep the Spotify integration dormant; these controls have no HWND or tab stop.
+        if matches!(
+            id,
+            Id::ConnectSpotify
+                | Id::DisconnectSpotify
+                | Id::RecordingsLabel
+                | Id::Recordings
+                | Id::VideoLabel
+                | Id::Video
+                | Id::ConfirmRecording
+                | Id::RecordingFeedback
+        ) {
+            continue;
+        }
         let ex_style = if class == EDIT || class == LIST {
             WS_EX_CLIENTEDGE
         } else {
@@ -1080,8 +1068,8 @@ unsafe extern "system" fn volume_proc(
     _id: usize,
     state: usize,
 ) -> isize {
+    let state = unsafe { &*(state as *const WindowState) };
     if message == WM_LBUTTONDOWN {
-        let state = unsafe { &*(state as *const WindowState) };
         state.dragging.set(true);
         let (mut channel, mut thumb): (RECT, RECT) = unsafe { std::mem::zeroed() };
         unsafe {
@@ -1101,6 +1089,8 @@ unsafe extern "system" fn volume_proc(
             unsafe { SendMessageW(slider, TBM_SETPOS, 1, percent as isize) };
             (state.send)(UiAction::SetVolume(percent as u8));
         }
+    } else if matches!(message, WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE) {
+        state.dragging.set(false);
     }
     unsafe { DefSubclassProc(slider, message, wparam, lparam) }
 }
@@ -1360,6 +1350,41 @@ mod tests {
     }
 
     #[test]
+    fn release_or_capture_loss_allows_volume_to_render_without_endtrack() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        let slider = ui.state[Id::Volume];
+        for message in [WM_CAPTURECHANGED, WM_LBUTTONUP] {
+            // A drag guard with no native drag in progress cannot receive TB_ENDTRACK.
+            ui.state.dragging.set(true);
+            unsafe { SendMessageW(slider, message, 0, 0) };
+            ui.render(&ViewState {
+                volume: 87,
+                ..Default::default()
+            });
+            assert!(!ui.state.dragging.get());
+            assert_eq!(unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) }, 87);
+        }
+    }
+
+    #[test]
+    fn shipping_window_has_no_spotify_controls_or_commands() {
+        let ui = Ui::open(|_| {}).unwrap();
+        for id in [
+            Id::ConnectSpotify,
+            Id::DisconnectSpotify,
+            Id::RecordingsLabel,
+            Id::Recordings,
+            Id::VideoLabel,
+            Id::Video,
+            Id::ConfirmRecording,
+            Id::RecordingFeedback,
+        ] {
+            assert_eq!(unsafe { IsWindowVisible(ui.state[id]) }, 0);
+            assert!(ui.state.command(id as u16).is_none());
+        }
+    }
+
+    #[test]
     fn bottom_controls_do_not_overlap_at_minimum_size_and_status_keeps_two_lines() {
         let ui = Ui::open(|_| {}).unwrap();
         let mut frame = RECT {
@@ -1388,10 +1413,8 @@ mod tests {
         let status = rect(Id::Status);
         assert!(status.bottom - status.top >= 34);
         let ids = [
-            Id::Recordings,
-            Id::Video,
-            Id::ConfirmRecording,
-            Id::RecordingFeedback,
+            Id::AddOpening,
+            Id::MoveOpeningDown,
             Id::Title,
             Id::Favourite,
             Id::OpenYouTube,

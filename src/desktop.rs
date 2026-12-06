@@ -19,7 +19,7 @@ use std::{
 use rand::{rngs::OsRng, SeedableRng};
 
 use crate::{
-    catalog::{parse_playlist, Listing, PlaylistId, Track, TrackId, VideoId},
+    catalog::{parse_playlist_with_spotify, Listing, PlaylistId, Track, TrackId, VideoId},
     formats::ResolvedStream,
     matching::Candidate,
     player::{Player, PlayerEvent},
@@ -521,20 +521,30 @@ impl Desktop {
                     }
                 }
             }
-            UiAction::RecallLinks => match self.store.borrow().playlist_history() {
-                Ok(links) if links.is_empty() => {
-                    self.status = "No saved playlist links yet.".into()
+            UiAction::RecallLinks => {
+                match self.store.borrow().playlist_history().map(|mut links| {
+                    links.retain(|link| {
+                        matches!(link.id, PlaylistId::YouTube(_))
+                            || self.recordings.fixture_enabled()
+                    });
+                    links
+                }) {
+                    Ok(links) if links.is_empty() => {
+                        self.status = "No saved playlist links yet.".into()
+                    }
+                    Ok(links) => effects.push(DesktopEffect::ShowSavedLinks(links)),
+                    Err(error) => {
+                        self.status = format!("Could not read saved playlist links. {error}")
+                    }
                 }
-                Ok(links) => effects.push(DesktopEffect::ShowSavedLinks(links)),
-                Err(error) => self.status = format!("Could not read saved playlist links. {error}"),
-            },
+            }
             UiAction::Import(input) => {
                 let mut submitted = Vec::new();
                 for (line, input) in input.lines().enumerate() {
                     if input.trim().is_empty() {
                         continue;
                     }
-                    match parse_playlist(input) {
+                    match parse_playlist_with_spotify(input, self.recordings.fixture_enabled()) {
                         Ok(id) => {
                             submitted.push(id.clone());
                             if let Some(row) = self
@@ -710,19 +720,16 @@ impl Desktop {
                 }
                 self.update_session(Input::Exit, now, effects);
             }
-            UiAction::ConnectSpotify if self.connecting.is_none() => {
-                if self.spotify.is_some() {
-                    self.last_attempt += 1;
-                    self.connecting = Some(self.last_attempt);
-                    self.status = "Complete Spotify authorization in your browser.".into();
-                    effects.push(DesktopEffect::Connect(self.last_attempt));
-                } else {
-                    self.status =
-                        "Configure the Spotify client ID and loopback callback to connect.".into();
-                }
+            UiAction::ConnectSpotify if self.spotify.is_some() && self.connecting.is_none() => {
+                self.last_attempt += 1;
+                self.connecting = Some(self.last_attempt);
+                self.status = "Complete Spotify authorization in your browser.".into();
+                effects.push(DesktopEffect::Connect(self.last_attempt));
             }
-            UiAction::DisconnectSpotify => self.disconnect_spotify(now, effects),
-            UiAction::ConfirmRecording(track, video) => {
+            UiAction::DisconnectSpotify if self.spotify.is_some() => {
+                self.disconnect_spotify(now, effects)
+            }
+            UiAction::ConfirmRecording(track, video) if self.recordings.fixture_enabled() => {
                 let result = self
                     .recordings
                     .confirm(&track, video, &mut self.store.borrow_mut());
@@ -736,7 +743,8 @@ impl Desktop {
     }
 
     fn current_track(&self) -> Option<&TrackId> {
-        self.queue_cursor.and_then(|index| self.queue.get(index))
+        let session = self.snapshot()?;
+        session.entries.get(session.cursor).map(|entry| &entry.id)
     }
 
     fn current_video(&self) -> Option<VideoId> {
@@ -1071,6 +1079,8 @@ impl Desktop {
             self.resumable = after.is_some();
         }
         if before != after {
+            self.progress = (0, None);
+            self.progress_changed = true;
             self.queue_cursor = after.map(|(_, cursor)| cursor);
             self.active_title = self
                 .queue_cursor
@@ -1566,19 +1576,6 @@ pub fn run_app() -> Result<(), AppError> {
         vec!["--js-runtimes".into(), format!("deno:{deno}")],
     );
     let mut desktop = Desktop::new(Store::open_default()?, Recordings::default())?;
-    if let Ok(client_id) = std::env::var("YOURANDY_SPOTIFY_CLIENT_ID") {
-        let config = std::env::var("YOURANDY_SPOTIFY_CALLBACK_PORT")
-            .map_or(Ok(0), |port| port.parse::<u16>());
-        match config
-            .map_err(|error| error.to_string())
-            .and_then(|port| SpotifyAuth::new(client_id, port).map_err(|error| error.to_string()))
-        {
-            Ok(spotify) => desktop.spotify = Some(spotify),
-            Err(error) => {
-                desktop.status = format!("Spotify configuration could not be read. {error}")
-            }
-        }
-    }
     if let Some(path) = std::env::var_os("YOURANDY_TIMING_CSV") {
         let mut trace = File::create(path)?;
         writeln!(trace, "phase,generation_or_attempt,elapsed_ms")?;
@@ -1617,6 +1614,7 @@ pub fn run_app() -> Result<(), AppError> {
         connect: None,
         playback: None,
         fetch: None,
+        retiring: RetiringWorkers::default(),
         published: None,
         deadline: None,
     };
@@ -1648,6 +1646,7 @@ struct NativeApp<'a> {
     connect: Option<(u64, Worker)>,
     playback: Option<(u64, Worker)>,
     fetch: Option<(u64, Worker)>,
+    retiring: RetiringWorkers,
     published: Option<MediaState>,
     deadline: Option<Instant>,
 }
@@ -1667,6 +1666,7 @@ impl NativeApp<'_> {
     }
 
     fn pump(&mut self, receiver: &mpsc::Receiver<NativeMessage>) -> Result<bool, AppError> {
+        self.retiring.reap_finished();
         while let Some(event) = self
             .player
             .as_mut()
@@ -1721,13 +1721,17 @@ impl NativeApp<'_> {
 
     fn handle(&mut self, event: DesktopEvent) -> Result<bool, AppError> {
         match &event {
-            DesktopEvent::Imported { attempt, .. } => cancel_worker(&mut self.import, *attempt),
+            DesktopEvent::Imported { attempt, .. } => {
+                self.retiring.cancel(&mut self.import, *attempt)
+            }
             DesktopEvent::Candidates { generation, .. }
             | DesktopEvent::Stream { generation, .. } => {
-                cancel_worker(&mut self.playback, *generation);
+                self.retiring.cancel(&mut self.playback, *generation);
             }
-            DesktopEvent::Connected { attempt, .. } => cancel_worker(&mut self.connect, *attempt),
-            DesktopEvent::FetchDone { attempt } => cancel_worker(&mut self.fetch, *attempt),
+            DesktopEvent::Connected { attempt, .. } => {
+                self.retiring.cancel(&mut self.connect, *attempt)
+            }
+            DesktopEvent::FetchDone { attempt } => self.retiring.cancel(&mut self.fetch, *attempt),
             _ => {}
         }
         let effects = self.desktop.dispatch(event, Instant::now());
@@ -1739,19 +1743,21 @@ impl NativeApp<'_> {
                     }
                 }
                 DesktopEffect::Import { attempt, row, id } => self.import(attempt, row, id),
-                DesktopEffect::CancelImport(attempt) => cancel_worker(&mut self.import, attempt),
+                DesktopEffect::CancelImport(attempt) => {
+                    self.retiring.cancel(&mut self.import, attempt)
+                }
                 DesktopEffect::Connect(attempt) => self.connect(attempt),
                 DesktopEffect::CancelConnect => {
-                    self.connect.take();
+                    self.retiring.retire(self.connect.take());
                 }
                 DesktopEffect::Search { generation, track } => self.search(generation, track),
                 DesktopEffect::Resolve { generation, video } => self.resolve(generation, video),
                 DesktopEffect::Fetch { attempt, videos } => self.fetch(attempt, videos),
                 DesktopEffect::CancelFetch => {
-                    self.fetch.take();
+                    self.retiring.retire(self.fetch.take());
                 }
                 DesktopEffect::Cancel(generation) => {
-                    cancel_worker(&mut self.playback, generation);
+                    self.retiring.cancel(&mut self.playback, generation);
                     if self.loaded.is_some_and(|(active, _)| active == generation) {
                         if let Some(player) = &mut self.player {
                             player.stop();
@@ -1808,16 +1814,7 @@ impl NativeApp<'_> {
                     self.ui.take();
                 }
                 DesktopEffect::Shutdown => {
-                    // Cancelled workers end on their own; wait for the live ones so Exit leaves an empty process tree.
-                    let workers = [
-                        self.import.take(),
-                        self.connect.take(),
-                        self.playback.take(),
-                        self.fetch.take(),
-                    ];
-                    for (_, worker) in workers.into_iter().flatten() {
-                        worker.join();
-                    }
+                    self.shutdown_workers();
                     return Ok(true);
                 }
             }
@@ -1869,6 +1866,19 @@ impl NativeApp<'_> {
         Ok(())
     }
 
+    fn shutdown_workers(&mut self) {
+        // Signal every worker before waiting on a shared extractor slot.
+        for worker in [
+            self.import.take(),
+            self.connect.take(),
+            self.playback.take(),
+            self.fetch.take(),
+        ] {
+            self.retiring.retire(worker);
+        }
+        self.retiring.join_all();
+    }
+
     fn import(&mut self, attempt: u64, row: usize, id: PlaylistId) {
         let source = self.source.clone();
         let spotify = self.desktop.spotify.clone();
@@ -1905,7 +1915,7 @@ impl NativeApp<'_> {
                 result,
             });
         }) {
-            Ok(worker) => self.import = Some((attempt, worker)),
+            Ok(worker) => self.retiring.retire(self.import.replace((attempt, worker))),
             Err(error) => self.sender.event(DesktopEvent::Imported {
                 attempt,
                 row,
@@ -1923,7 +1933,9 @@ impl NativeApp<'_> {
                     result: spotify.connect(cancel).map_err(|error| error.to_string()),
                 });
             }) {
-                Ok(worker) => self.connect = Some((attempt, worker)),
+                Ok(worker) => self
+                    .retiring
+                    .retire(self.connect.replace((attempt, worker))),
                 Err(error) => self.sender.event(DesktopEvent::Connected {
                     attempt,
                     result: Err(error.to_string()),
@@ -1941,7 +1953,9 @@ impl NativeApp<'_> {
                 result: source.search_candidates(&track, cancel),
             });
         }) {
-            Ok(worker) => self.playback = Some((generation, worker)),
+            Ok(worker) => self
+                .retiring
+                .retire(self.playback.replace((generation, worker))),
             Err(error) => self.sender.event(DesktopEvent::Candidates {
                 generation,
                 result: Err(error.into()),
@@ -1958,7 +1972,9 @@ impl NativeApp<'_> {
                 result: source.resolve(&video, cancel),
             });
         }) {
-            Ok(worker) => self.playback = Some((generation, worker)),
+            Ok(worker) => self
+                .retiring
+                .retire(self.playback.replace((generation, worker))),
             Err(error) => self.sender.event(DesktopEvent::Stream {
                 generation,
                 result: Err(error.into()),
@@ -1967,8 +1983,7 @@ impl NativeApp<'_> {
     }
 
     fn fetch(&mut self, attempt: u64, videos: Vec<VideoId>) {
-        // Dropping the previous worker cancels its extractor; the job object kills its process tree.
-        self.fetch.take();
+        self.retiring.retire(self.fetch.take());
         let source = self.source.clone();
         let sender = self.sender.clone();
         let ids = videos.clone();
@@ -2022,7 +2037,13 @@ impl NativeApp<'_> {
 
 struct Worker {
     cancel: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
+}
+
+impl Drop for NativeApp<'_> {
+    fn drop(&mut self) {
+        self.shutdown_workers();
+    }
 }
 
 impl Worker {
@@ -2032,28 +2053,40 @@ impl Worker {
         let thread = thread::Builder::new()
             .name(name.into())
             .spawn(move || run(&token))?;
-        Ok(Self {
-            cancel,
-            thread: Some(thread),
-        })
+        Ok(Self { cancel, thread })
     }
 }
 
-impl Worker {
-    /// Cancel and wait for the thread, for Exit.
-    fn join(mut self) {
-        self.cancel.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
+#[derive(Default)]
+struct RetiringWorkers(Vec<JoinHandle<()>>);
+
+impl RetiringWorkers {
+    fn retire(&mut self, worker: Option<(u64, Worker)>) {
+        if let Some((_, worker)) = worker {
+            worker.cancel.store(true, Ordering::Release);
+            self.0.push(worker.thread);
+        }
+    }
+
+    fn cancel(&mut self, slot: &mut Option<(u64, Worker)>, generation: u64) {
+        if slot
+            .as_ref()
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            self.retire(slot.take());
+        }
+    }
+
+    fn reap_finished(&mut self) {
+        for thread in self.0.extract_if(.., |thread| thread.is_finished()) {
             let _ = thread.join();
         }
     }
-}
 
-impl Drop for Worker {
-    /// Cancel without waiting, so the owner thread never stalls on a running extractor.
-    /// The thread sees the flag within milliseconds and its job object kills the process tree.
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+    fn join_all(&mut self) {
+        for thread in self.0.drain(..) {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -2073,11 +2106,58 @@ fn send_fetch_failure(
     sender.event(DesktopEvent::FetchDone { attempt });
 }
 
-fn cancel_worker(worker: &mut Option<(u64, Worker)>, generation: u64) {
-    if worker
-        .as_ref()
-        .is_some_and(|(current, _)| *current == generation)
-    {
-        worker.take();
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[test]
+    fn immediate_exit_joins_a_previously_cancelled_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = WindowsHost::new().unwrap();
+        let mut desktop = Desktop::new(
+            Store::open(&dir.path().join("test.sqlite3")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap();
+        desktop.dispatch(
+            DesktopEvent::Action(UiAction::Import("PLfixture".into())),
+            Instant::now(),
+        );
+        let (attempt, row, _) = desktop.importing.unwrap();
+        let (released, release) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let worker = Worker::start("retiring fixture", move |cancel| {
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(cancel.load(Ordering::Acquire));
+            thread::sleep(Duration::from_millis(100));
+            done.send(()).unwrap();
+        })
+        .unwrap();
+        let mut app = NativeApp {
+            host: &host,
+            desktop,
+            source: Source::new("unused".into()),
+            sender: EventSender {
+                messages: mpsc::channel().0,
+                wakeup: Arc::new(|| {}),
+            },
+            ui: None,
+            player: None,
+            loaded: None,
+            import: Some((attempt, worker)),
+            connect: None,
+            playback: None,
+            fetch: None,
+            retiring: RetiringWorkers::default(),
+            published: None,
+            deadline: None,
+        };
+        // Cancellation must return while the worker is still waiting for our signal.
+        assert!(!app
+            .handle(DesktopEvent::Action(UiAction::CancelImport(row)))
+            .unwrap());
+        released.send(()).unwrap();
+        assert!(app.handle(DesktopEvent::Action(UiAction::Exit)).unwrap());
+        assert_eq!(finished.try_recv(), Ok(()));
     }
 }

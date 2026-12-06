@@ -219,7 +219,9 @@ impl Source {
                 .build()
                 .map_err(|_| SourceError::Tool("Cannot initialize media connection".into()))
         })?;
-        let mut unattributed = None;
+        let single = pending.iter().all(|id| *id == pending[0]);
+        let mut network_failure = None;
+        let mut single_failure = None;
         // Both callbacks drain the same pending list, so share it through a cell.
         let pending = std::cell::RefCell::new(pending);
         let on_each = std::cell::RefCell::new(&mut on_each);
@@ -246,15 +248,28 @@ impl Source {
                     }
                 }
             },
-            |line, issue| match error_video_id(line).and_then(take) {
-                Some(id) => (on_each.borrow_mut())(id, Err(issue)),
-                // Removed is stored per track, so it must never spread to other IDs.
-                None if !matches!(issue, SourceError::Removed(_)) => unattributed = Some(issue),
-                None => {}
+            |line, issue| {
+                if let Some(key) = error_video_id(line) {
+                    // A warning can still be followed by valid metadata for the same ID.
+                    if line.starts_with("WARNING:") {
+                        return;
+                    }
+                    if let Some(id) = take(key) {
+                        (on_each.borrow_mut())(id, Err(issue));
+                    }
+                } else if matches!(issue, SourceError::Network(_)) {
+                    network_failure = Some(issue);
+                } else if single {
+                    single_failure = Some(issue);
+                }
             },
         )?;
         for id in pending.into_inner() {
-            let cause = unattributed.clone().unwrap_or_else(missing_metadata);
+            let cause = network_failure
+                .as_ref()
+                .or(single_failure.as_ref())
+                .cloned()
+                .unwrap_or_else(missing_metadata);
             (on_each.borrow_mut())(id, Err(cause));
         }
         Ok(())

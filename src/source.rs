@@ -10,7 +10,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc,
+        mpsc, Arc, Mutex, TryLockError,
     },
     thread,
     time::Duration,
@@ -61,13 +61,18 @@ impl From<io::Error> for SourceError {
 pub struct Source {
     exe: PathBuf,
     prefix: Vec<String>,
+    extractor: Arc<Mutex<()>>,
 }
 impl Source {
     pub fn new(exe: PathBuf) -> Self {
         Self::with_prefix(exe, vec![])
     }
     pub fn with_prefix(exe: PathBuf, prefix: Vec<String>) -> Self {
-        Self { exe, prefix }
+        Self {
+            exe,
+            prefix,
+            extractor: Arc::default(),
+        }
     }
     pub(crate) fn run(
         &self,
@@ -95,6 +100,17 @@ impl Source {
         mut row: impl FnMut(&str) -> Result<(), SourceError>,
         mut on_issue: impl FnMut(&str, SourceError),
     ) -> Result<std::process::ExitStatus, SourceError> {
+        // Cancel obsolete requests even while a long playlist import holds the slot.
+        let _extractor = loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SourceError::Cancelled);
+            }
+            match self.extractor.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(25)),
+            }
+        };
         if cancel.load(Ordering::Acquire) {
             return Err(SourceError::Cancelled);
         }
@@ -286,11 +302,13 @@ impl Source {
         })
     }
 }
-/// The video ID in an `ERROR: [youtube] <id>: ...` line.
+/// The video ID in a diagnostic from the YouTube extractor.
 pub(crate) fn error_video_id(line: &str) -> Option<&str> {
-    line.strip_prefix("ERROR: [youtube] ")?
+    line.strip_prefix("ERROR: [youtube] ")
+        .or_else(|| line.strip_prefix("WARNING: [youtube] "))?
         .split_once(": ")
         .map(|(id, _)| id)
+        .filter(|id| VideoId((*id).into()).is_valid())
 }
 fn classify(line: &str) -> Option<SourceError> {
     let line = line.to_ascii_lowercase();
@@ -476,7 +494,7 @@ mod tests {
         assert_eq!(error_video_id("ERROR: Sign in to watch"), None);
         assert_eq!(
             error_video_id("WARNING: [youtube] dQw4w9WgXcQ: retrying"),
-            None
+            Some("dQw4w9WgXcQ")
         );
     }
 

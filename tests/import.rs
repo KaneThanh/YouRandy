@@ -179,6 +179,66 @@ fn cancellation_reaps_a_worker_with_live_descendants() {
 }
 
 #[test]
+fn playback_waits_for_import_and_cancelled_waiters_never_launch() {
+    let (dir, source) = fixture(&format!(
+        r#"
+if ($args -contains '--dump-json') {{
+    [IO.File]::AppendAllText((Join-Path $PSScriptRoot 'playback'), $args[-1])
+    if (-not (Test-Path (Join-Path $PSScriptRoot 'import-ended'))) {{ exit 1 }}
+    [Console]::Error.WriteLine('ERROR: Requested format is not available')
+    exit 1
+}}
+{ENTRY}
+{END}
+"#
+    ));
+    let cancel = AtomicBool::new(false);
+    let active = source.clone();
+    let obsolete = source.clone();
+    let (started, ready) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let (stopped, stopped_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let root = dir.path();
+        let import = scope.spawn(move || {
+            source.list(&p(), &AtomicBool::new(false), |read| {
+                if read == 1 {
+                    started.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(10)).unwrap();
+                    std::fs::write(root.join("import-ended"), "").unwrap();
+                }
+            })
+        });
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        scope.spawn(|| {
+            stopped
+                .send(obsolete.resolve(&VideoId("AAAAAAAAAAA".into()), &cancel))
+                .unwrap()
+        });
+        let wanted =
+            scope.spawn(|| active.resolve(&VideoId("BBBBBBBBBBB".into()), &AtomicBool::new(false)));
+        // A competing process on the broken path writes its marker before the import ends.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !root.join("playback").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel.store(true, Ordering::Release);
+        let obsolete_result = stopped_rx.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        assert!(import.join().unwrap().is_ok());
+        assert!(matches!(obsolete_result, Ok(Err(SourceError::Cancelled))));
+        assert!(matches!(
+            wanted.join().unwrap(),
+            Err(SourceError::Unsupported(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(root.join("playback")).unwrap(),
+            "https://www.youtube.com/watch?v=BBBBBBBBBBB"
+        );
+    });
+}
+
+#[test]
 fn fatal_network_and_oversized_output_end_the_job_promptly() {
     let (_dir, src) =
         fixture("[Console]::Error.WriteLine('ERROR: Unable to download API page: HTTP Error 429')");

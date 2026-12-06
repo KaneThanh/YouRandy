@@ -304,9 +304,18 @@ exit 1
 fn batch_spreads_only_fatal_unattributed_issues() {
     let removed = "[Console]::Error.WriteLine('ERROR: Video unavailable')";
     let bot = "[Console]::Error.WriteLine('ERROR: [youtube] Sign in to confirm you are not a bot')";
+    let age = "[Console]::Error.WriteLine('ERROR: Sign in to confirm your age')";
+    let format = "[Console]::Error.WriteLine('ERROR: Requested format is not available')";
+    let foreign = "[Console]::Error.WriteLine('ERROR: [youtube] XXXXXXXXXXX: Connection reset')";
     for (stderr, network) in [
         (removed.to_owned(), false),
         (format!("{bot}\n{removed}"), true),
+        (age.to_owned(), false),
+        (format.to_owned(), false),
+        (foreign.to_owned(), false),
+        ("[Console]::Error.WriteLine('WARNING: [youtube] XXXXXXXXXXX: Connection reset')".into(), false),
+        (format!("{bot}\n{format}\n{age}"), true),
+        ("[Console]::Error.WriteLine('ERROR: [youtube] BBBBBBBBBBB: Sign in to confirm your age')\n[Console]::Error.WriteLine('ERROR: [youtube] BBBBBBBBBBB: Connection reset')".into(), false),
     ] {
         let (_dir, source) = fixture(&format!(
             "'{{\"id\":\"AAAAAAAAAAA\",\"formats\":[{{\"format_id\":\"251\",\"url\":\"https://media.example/a\",\"acodec\":\"opus\",\"vcodec\":\"none\",\"abr\":128}}]}}'\n{stderr}\nexit 1\n"
@@ -320,7 +329,9 @@ fn batch_spreads_only_fatal_unattributed_issues() {
         assert_eq!(result, Ok(()));
         assert!(seen["AAAAAAAAAAA"].is_ok());
         for key in ["BBBBBBBBBBB", "CCCCCCCCCCC"] {
-            if network {
+            if key == "BBBBBBBBBBB" && stderr.contains("BBBBBBBBBBB: Sign") {
+                assert!(matches!(seen[key], Err(SourceError::Unavailable(_))));
+            } else if network {
                 assert!(matches!(seen[key], Err(SourceError::Network(_))), "{key}");
             } else {
                 assert!(
@@ -329,6 +340,23 @@ fn batch_spreads_only_fatal_unattributed_issues() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn unattributed_removal_for_a_single_distinct_requested_video() {
+    let (_dir, source) = fixture("[Console]::Error.WriteLine('ERROR: Video unavailable')\nexit 1");
+    for keys in [vec!["AAAAAAAAAAA"], vec!["AAAAAAAAAAA", "AAAAAAAAAAA"]] {
+        let mut seen = Vec::new();
+        source
+            .resolve_batch(&ids(&keys), &AtomicBool::new(false), |_, result| {
+                seen.push(result)
+            })
+            .unwrap();
+        assert_eq!(seen.len(), keys.len());
+        assert!(seen
+            .iter()
+            .all(|result| matches!(result, Err(SourceError::Removed(_)))));
     }
 }
 

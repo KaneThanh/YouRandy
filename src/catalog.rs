@@ -86,6 +86,13 @@ fn youtube_playlist(id: &str) -> Result<PlaylistId, InputError> {
     Ok(PlaylistId::YouTube(id.into()))
 }
 pub fn parse_playlist(input: &str) -> Result<PlaylistId, InputError> {
+    parse_playlist_with_spotify(input, true)
+}
+
+pub(crate) fn parse_playlist_with_spotify(
+    input: &str,
+    spotify: bool,
+) -> Result<PlaylistId, InputError> {
     let input = input.trim();
     if !input.contains(':') {
         return youtube_playlist(input);
@@ -116,7 +123,7 @@ pub fn parse_playlist(input: &str) -> Result<PlaylistId, InputError> {
             }
             youtube_playlist(&id)
         }
-        Some("open.spotify.com") => {
+        Some("open.spotify.com") if spotify => {
             let mut path = u.path().trim_matches('/').split('/').peekable();
             if path.peek().is_some_and(|p| p.starts_with("intl-")) {
                 path.next();
@@ -133,7 +140,8 @@ pub fn parse_playlist(input: &str) -> Result<PlaylistId, InputError> {
             }
             Ok(PlaylistId::Spotify(id.into()))
         }
-        _ => Err(InputError("Choose a YouTube or Spotify playlist link")),
+        _ if spotify => Err(InputError("Choose a YouTube or Spotify playlist link")),
+        _ => Err(InputError("Enter a YouTube playlist link or ID.")),
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1,0 +1,1597 @@
+//! The desktop thread owns the session, SQLite, libmpv, and native controls.
+//! Workers perform source I/O and return tagged results to that thread.
+use std::{
+    cell::RefCell,
+    collections::{HashSet, VecDeque},
+    error::Error,
+    fs::File,
+    io::{self, Write},
+    ops::ControlFlow,
+    rc::Rc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use rand::{rngs::OsRng, SeedableRng};
+
+use crate::{
+    catalog::{parse_playlist, Listing, PlaylistId, Track, TrackId, VideoId},
+    formats::ResolvedStream,
+    matching::Candidate,
+    player::{Player, PlayerEvent},
+    recordings::{Lookup, Recordings},
+    session::{Effect, Failure, Input, Session},
+    shuffle::build_queue,
+    source::{Source, SourceError},
+    spotify::SpotifyCatalog,
+    spotify_auth::SpotifyAuth,
+    store::{SessionSnapshot, Store, StoreError},
+    ui::{Rows, Ui, UiAction, ViewState},
+    windows_host::{MediaCommand, SingleInstance, TrayCommand, WindowsHost},
+};
+
+pub type AppError = Box<dyn Error>;
+
+pub enum DesktopEvent {
+    Action(UiAction),
+    Progress {
+        attempt: u64,
+        row: usize,
+        read: usize,
+    },
+    Imported {
+        attempt: u64,
+        row: usize,
+        result: Result<(Option<String>, Listing), String>,
+    },
+    Candidates {
+        generation: u64,
+        result: Result<Vec<Candidate>, SourceError>,
+    },
+    Stream {
+        generation: u64,
+        result: Result<ResolvedStream, SourceError>,
+    },
+    Prefetched {
+        video: VideoId,
+        result: Result<ResolvedStream, SourceError>,
+    },
+    Connected {
+        attempt: u64,
+        result: Result<(), String>,
+    },
+    Media(MediaCommand),
+    Player(PlayerEvent),
+    PlaybackFailure {
+        generation: u64,
+        cause: Failure,
+    },
+    Timer,
+}
+
+pub enum DesktopEffect {
+    Import {
+        attempt: u64,
+        row: usize,
+        id: PlaylistId,
+    },
+    CancelImport(u64),
+    Connect(u64),
+    CancelConnect,
+    Search {
+        generation: u64,
+        track: Track,
+    },
+    Resolve {
+        generation: u64,
+        video: VideoId,
+    },
+    Cancel(u64),
+    Prefetch(VideoId),
+    CancelPrefetch,
+    Load {
+        generation: u64,
+        stream: ResolvedStream,
+        offset_ms: u64,
+        paused: bool,
+    },
+    SetPaused(bool),
+    Close,
+    Shutdown,
+}
+
+enum ImportState {
+    Queued,
+    Reading(usize),
+    Ready {
+        available: usize,
+        unavailable: usize,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+struct PlaylistRow {
+    id: Option<PlaylistId>,
+    label: String,
+    selected: bool,
+    state: ImportState,
+}
+
+struct Replacement {
+    playlists: Vec<PlaylistId>,
+    opening: Vec<TrackId>,
+}
+
+/// The next YouTube entry's link, fetched while the current entry plays so Next skips the extractor wait.
+struct Prefetch {
+    video: VideoId,
+    /// A playable link, or a removal so Next skips the entry without asking YouTube again.
+    stream: Option<(Instant, Result<ResolvedStream, SourceError>)>,
+    /// A load that asked for this video while the fetch was still running.
+    waiting: Option<u64>,
+}
+
+/// Media URLs stay valid for hours; refetch older links instead of loading an expired one.
+const PREFETCH_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+type Titles = Rc<RefCell<Store>>;
+type ReviewRows = Rc<Vec<(TrackId, Option<VideoId>)>>;
+
+struct LoadTiming {
+    generation: u64,
+    requested_at: Instant,
+    search_started: Option<Instant>,
+    resolve_started: Option<Instant>,
+    offset_ms: u64,
+    restarted: bool,
+    measured: bool,
+}
+
+pub struct Desktop {
+    store: Titles,
+    session: Session,
+    recordings: Recordings,
+    spotify: Option<SpotifyAuth>,
+    connecting: Option<u64>,
+    playlists: Vec<PlaylistRow>,
+    tracks: Rc<Vec<TrackId>>,
+    opening: Vec<TrackId>,
+    queue: Rc<Vec<TrackId>>,
+    queue_cursor: Option<usize>,
+    resumable: bool,
+    replacement: Option<Replacement>,
+    importing: Option<(u64, usize, Instant)>,
+    last_attempt: u64,
+    active_title: String,
+    status: String,
+    save_error: Option<String>,
+    exiting: bool,
+    dirty: bool,
+    timing: Option<File>,
+    load_timing: Option<LoadTiming>,
+    prefetch: Option<Prefetch>,
+}
+
+impl Desktop {
+    pub fn new(store: Store, recordings: Recordings) -> Result<Self, StoreError> {
+        let saved = store.resume()?;
+        Ok(Self {
+            store: Rc::new(RefCell::new(store)),
+            session: Session::default(),
+            recordings,
+            spotify: None,
+            connecting: None,
+            playlists: Vec::new(),
+            tracks: Rc::default(),
+            opening: Vec::new(),
+            queue: Rc::new(
+                saved
+                    .iter()
+                    .flat_map(|s| s.entries.iter().map(|e| e.id.clone()))
+                    .collect(),
+            ),
+            queue_cursor: saved.as_ref().map(|s| s.cursor),
+            resumable: saved.is_some(),
+            replacement: None,
+            importing: None,
+            last_attempt: 0,
+            active_title: String::new(),
+            status: String::new(),
+            save_error: None,
+            exiting: false,
+            dirty: true,
+            timing: None,
+            load_timing: None,
+            prefetch: None,
+        })
+    }
+
+    pub fn snapshot(&self) -> Option<&SessionSnapshot> {
+        self.session.snapshot()
+    }
+
+    pub fn dispatch(&mut self, event: DesktopEvent, now: Instant) -> Vec<DesktopEffect> {
+        let mut effects = Vec::new();
+        if self.exiting
+            && !matches!(
+                &event,
+                DesktopEvent::Timer
+                    | DesktopEvent::Action(
+                        UiAction::Exit | UiAction::Close | UiAction::RetryPlayback
+                    )
+            )
+        {
+            return effects;
+        }
+        self.dirty |= !matches!(&event, DesktopEvent::Player(PlayerEvent::Progress { .. }));
+        match event {
+            DesktopEvent::Action(action) => self.action(action, now, &mut effects),
+            DesktopEvent::Progress { attempt, row, read } if self.is_import(attempt, row) => {
+                self.playlists[row].state = ImportState::Reading(read);
+            }
+            DesktopEvent::Imported {
+                attempt,
+                row,
+                result,
+            } if self.is_import(attempt, row) => {
+                let (_, _, started) = self.importing.take().unwrap();
+                self.record_time("import", attempt, now.saturating_duration_since(started));
+                self.finish_import(row, result);
+                self.start_import(now, &mut effects);
+            }
+            DesktopEvent::Candidates { generation, result } => {
+                if let Some(started) = self
+                    .load_timing
+                    .as_ref()
+                    .filter(|timing| timing.generation == generation)
+                    .and_then(|timing| timing.search_started)
+                {
+                    self.record_time(
+                        "candidate_search",
+                        generation,
+                        now.saturating_duration_since(started),
+                    );
+                }
+                let result = self.recordings.complete_search(
+                    generation,
+                    result,
+                    &mut self.store.borrow_mut(),
+                );
+                match result {
+                    Some(Ok(video)) => self.resolve_stream(generation, video, now, &mut effects),
+                    Some(Err(cause)) => {
+                        self.update_session(Input::Failed { generation, cause }, now, &mut effects)
+                    }
+                    None => {}
+                }
+            }
+            DesktopEvent::Stream { generation, result } => {
+                self.complete_stream(generation, result, now, &mut effects);
+            }
+            DesktopEvent::Prefetched { video, result } => {
+                if let Some(prefetch) = self.prefetch.take_if(|p| p.video == video) {
+                    match prefetch.waiting {
+                        Some(generation) => {
+                            self.complete_stream(generation, result, now, &mut effects)
+                        }
+                        // Other failures are retried by the normal load path.
+                        None if matches!(result, Ok(_) | Err(SourceError::Removed(_))) => {
+                            if result.is_err() {
+                                self.note_unavailable(&TrackId::YouTube(video.clone()), true);
+                            }
+                            self.prefetch = Some(Prefetch {
+                                video,
+                                stream: Some((now, result)),
+                                waiting: None,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+            }
+            DesktopEvent::Connected { attempt, result } if self.connecting == Some(attempt) => {
+                self.connecting = None;
+                self.status = result.err().unwrap_or_else(|| {
+                    "Spotify connected. Retry any Spotify imports that need authorization.".into()
+                });
+            }
+            DesktopEvent::Media(command) => {
+                let input = match command {
+                    MediaCommand::Play => Input::Play,
+                    MediaCommand::Pause => Input::Pause,
+                    MediaCommand::Next => Input::Next,
+                    MediaCommand::Back => Input::Back,
+                };
+                self.update_session(input, now, &mut effects);
+            }
+            DesktopEvent::Player(event) => {
+                self.measure_audio(&event, now);
+                let started = matches!(event, PlayerEvent::PlaybackRestarted { .. });
+                let input = match event {
+                    PlayerEvent::Failed {
+                        generation,
+                        ref error,
+                    } if error.may_refresh_stream() => Input::Failed {
+                        generation,
+                        cause: Failure::Expired(error.to_string()),
+                    },
+                    _ => Input::Player(event),
+                };
+                self.update_session(input, now, &mut effects);
+                if started {
+                    self.prefetch_next(now, &mut effects);
+                }
+            }
+            DesktopEvent::PlaybackFailure { generation, cause } => {
+                self.update_session(Input::Failed { generation, cause }, now, &mut effects);
+            }
+            DesktopEvent::Timer => self.update_session(Input::Timer, now, &mut effects),
+            _ => {}
+        }
+        effects
+    }
+
+    fn action(&mut self, action: UiAction, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        match action {
+            UiAction::Import(input) => {
+                for (line, input) in input.lines().enumerate() {
+                    if input.trim().is_empty() {
+                        continue;
+                    }
+                    match parse_playlist(input) {
+                        Ok(id) => {
+                            if let Some(row) = self
+                                .playlists
+                                .iter_mut()
+                                .find(|row| row.id.as_ref() == Some(&id))
+                            {
+                                row.selected = true;
+                                if matches!(
+                                    row.state,
+                                    ImportState::Failed(_) | ImportState::Cancelled
+                                ) {
+                                    row.state = ImportState::Queued;
+                                }
+                            } else {
+                                self.playlists.push(PlaylistRow {
+                                    label: input.trim().into(),
+                                    id: Some(id),
+                                    selected: true,
+                                    state: ImportState::Queued,
+                                });
+                            }
+                        }
+                        Err(error) => self.playlists.push(PlaylistRow {
+                            id: None,
+                            label: format!("Line {}", line + 1),
+                            selected: true,
+                            state: ImportState::Failed(error.to_string()),
+                        }),
+                    }
+                }
+                self.refresh_selection(now, effects);
+                self.start_import(now, effects);
+            }
+            UiAction::TogglePlaylist(index) => {
+                if let Some(row) = self.playlists.get_mut(index) {
+                    row.selected = !row.selected;
+                    self.refresh_selection(now, effects);
+                }
+            }
+            UiAction::CancelImport(index) => {
+                if let Some(row) = self.playlists.get_mut(index) {
+                    if matches!(row.state, ImportState::Queued | ImportState::Reading(_)) {
+                        row.state = ImportState::Cancelled;
+                        if self.importing.is_some_and(|(_, row, _)| row == index) {
+                            effects.push(DesktopEffect::CancelImport(
+                                self.importing.take().unwrap().0,
+                            ));
+                        }
+                        self.start_import(now, effects);
+                    }
+                }
+            }
+            UiAction::RetryImport(index) => {
+                if let Some(row) = self.playlists.get_mut(index) {
+                    if row.id.is_some()
+                        && matches!(row.state, ImportState::Failed(_) | ImportState::Cancelled)
+                    {
+                        row.state = ImportState::Queued;
+                        self.start_import(now, effects);
+                    }
+                }
+            }
+            UiAction::AddOpening(index) => {
+                if let Some(id) = self
+                    .tracks
+                    .get(index)
+                    .filter(|id| !self.opening.contains(id))
+                {
+                    self.opening.push(id.clone());
+                    self.cancel_replacement(now, effects);
+                }
+            }
+            UiAction::RemoveOpening(index) if index < self.opening.len() => {
+                self.opening.remove(index);
+                self.cancel_replacement(now, effects);
+            }
+            UiAction::MoveOpeningUp(index) if index > 0 && index < self.opening.len() => {
+                self.opening.swap(index, index - 1);
+                self.cancel_replacement(now, effects);
+            }
+            UiAction::MoveOpeningDown(index) if index < self.opening.len().saturating_sub(1) => {
+                self.opening.swap(index, index + 1);
+                self.cancel_replacement(now, effects);
+            }
+            UiAction::Shuffle if self.can_shuffle() => {
+                self.replacement = Some(Replacement {
+                    playlists: self
+                        .playlists
+                        .iter()
+                        .filter(|row| row.selected)
+                        .filter_map(|row| row.id.clone())
+                        .collect(),
+                    opening: self.opening.clone(),
+                });
+                self.update_session(Input::PrepareReplacement, now, effects);
+            }
+            UiAction::Resume if self.snapshot().is_none() => {
+                let saved = self.store.borrow().resume();
+                match saved {
+                    Ok(Some(saved)) => self.update_session(Input::Resume(saved), now, effects),
+                    Ok(None) => self.status = "No saved queue".into(),
+                    Err(error) => self.status = format!("Could not restore the queue. {error}"),
+                }
+            }
+            UiAction::PlayPause => {
+                let command = if self.session.play_requested() {
+                    Input::Pause
+                } else {
+                    Input::Play
+                };
+                self.update_session(command, now, effects);
+            }
+            UiAction::Next => self.update_session(Input::Next, now, effects),
+            UiAction::Back => self.update_session(Input::Back, now, effects),
+            UiAction::Replay => self.update_session(Input::ReplayOrder, now, effects),
+            UiAction::RetryPlayback => self.update_session(Input::Retry, now, effects),
+            UiAction::Close => effects.push(DesktopEffect::Close),
+            UiAction::Exit => {
+                if !self.exiting {
+                    self.exiting = true;
+                    if let Some((attempt, _, _)) = self.importing.take() {
+                        effects.push(DesktopEffect::CancelImport(attempt));
+                    }
+                    effects.push(DesktopEffect::CancelConnect);
+                }
+                self.update_session(Input::Exit, now, effects);
+            }
+            UiAction::ConnectSpotify if self.connecting.is_none() => {
+                if self.spotify.is_some() {
+                    self.last_attempt += 1;
+                    self.connecting = Some(self.last_attempt);
+                    self.status = "Complete Spotify authorization in your browser.".into();
+                    effects.push(DesktopEffect::Connect(self.last_attempt));
+                } else {
+                    self.status =
+                        "Configure the Spotify client ID and loopback callback to connect.".into();
+                }
+            }
+            UiAction::DisconnectSpotify => self.disconnect_spotify(now, effects),
+            UiAction::ConfirmRecording(track, video) => {
+                let result = self
+                    .recordings
+                    .confirm(&track, video, &mut self.store.borrow_mut());
+                self.status = match result {
+                    Ok(()) => "Recording saved for the next time this track loads.".into(),
+                    Err(cause) => failure_message(cause),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn is_import(&self, attempt: u64, row: usize) -> bool {
+        self.importing
+            .is_some_and(|(current, index, _)| (current, index) == (attempt, row))
+    }
+
+    fn start_import(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        if self.importing.is_none() {
+            if let Some((row, playlist)) = self
+                .playlists
+                .iter_mut()
+                .enumerate()
+                .find(|(_, playlist)| matches!(playlist.state, ImportState::Queued))
+            {
+                self.last_attempt += 1;
+                playlist.state = ImportState::Reading(0);
+                self.importing = Some((self.last_attempt, row, now));
+                effects.push(DesktopEffect::Import {
+                    attempt: self.last_attempt,
+                    row,
+                    id: playlist.id.clone().unwrap(),
+                });
+            }
+        }
+    }
+
+    fn finish_import(&mut self, row: usize, result: Result<(Option<String>, Listing), String>) {
+        let playlist = &mut self.playlists[row];
+        let result = result.and_then(|(account, listing)| {
+            if playlist.id.as_ref() != Some(&listing.id) {
+                return Err("The listing did not match the requested playlist".into());
+            }
+            let saved = match account {
+                Some(account) => self
+                    .store
+                    .borrow_mut()
+                    .save_spotify_listing(&account, &listing),
+                None => self.store.borrow_mut().save_listing(&listing),
+            };
+            saved.map_err(|error| error.to_string())?;
+            playlist.label = listing.title;
+            Ok(ImportState::Ready {
+                available: listing.tracks.len(),
+                unavailable: listing.unavailable,
+            })
+        });
+        playlist.state = result.unwrap_or_else(ImportState::Failed);
+        self.refresh_tracks();
+    }
+
+    fn refresh_selection(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        self.cancel_replacement(now, effects);
+        self.refresh_tracks();
+    }
+
+    fn refresh_tracks(&mut self) {
+        let finished: Vec<_> = self
+            .playlists
+            .iter()
+            .filter(|row| row.selected && matches!(row.state, ImportState::Ready { .. }))
+            .filter_map(|row| row.id.clone())
+            .collect();
+        match self.store.borrow().weighted_tracks(&finished) {
+            Ok(tracks) => {
+                self.tracks = Rc::new(tracks.into_iter().map(|track| track.id).collect());
+                let valid: HashSet<_> = self.tracks.iter().collect();
+                self.opening.retain(|id| valid.contains(id));
+            }
+            Err(error) => {
+                self.tracks = Rc::default();
+                self.status = format!("Could not read the imported tracks. {error}");
+            }
+        }
+    }
+
+    fn can_shuffle(&self) -> bool {
+        !self.exiting
+            && self.replacement.is_none()
+            && !self.tracks.is_empty()
+            && self
+                .playlists
+                .iter()
+                .filter(|row| row.selected)
+                .all(|row| matches!(row.state, ImportState::Ready { .. }))
+    }
+
+    fn cancel_replacement(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        if self.replacement.take().is_some() {
+            self.update_session(Input::CancelReplacement, now, effects);
+        }
+    }
+
+    fn disconnect_spotify(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        let Some(spotify) = &self.spotify else {
+            self.status = "Configure the Spotify client ID to disconnect its credentials.".into();
+            return;
+        };
+        if let Some((attempt, row, _)) = self.importing {
+            if matches!(self.playlists[row].id, Some(PlaylistId::Spotify(_))) {
+                self.importing = None;
+                effects.push(DesktopEffect::CancelImport(attempt));
+            }
+        }
+        self.connecting = None;
+        effects.push(DesktopEffect::CancelConnect);
+        self.recordings.disconnect();
+        let result = spotify.disconnect_saved_account(&mut self.store.borrow_mut());
+        self.status = result
+            .err()
+            .map_or_else(|| "Spotify disconnected.".into(), |error| error.to_string());
+        if self
+            .store
+            .borrow()
+            .spotify_account()
+            .is_ok_and(|account| account.is_none())
+        {
+            for row in &mut self.playlists {
+                if matches!(row.id, Some(PlaylistId::Spotify(_))) {
+                    row.selected = false;
+                    row.state = ImportState::Cancelled;
+                }
+            }
+            let saved = self.store.borrow().resume();
+            if matches!(saved, Ok(None)) {
+                self.resumable = false;
+                self.update_session(Input::Discard, now, effects);
+                self.queue = Rc::default();
+                self.queue_cursor = None;
+            }
+            self.refresh_selection(now, effects);
+        }
+        self.start_import(now, effects);
+    }
+
+    fn update_session(&mut self, input: Input, now: Instant, output: &mut Vec<DesktopEffect>) {
+        let before = self.snapshot().map(|s| (s.session_id, s.cursor));
+        let mut pending: VecDeque<_> = self.session.dispatch(input, now).into();
+        while let Some(effect) = pending.pop_front() {
+            let reply = match effect {
+                Effect::Cancel { generation } => {
+                    self.recordings.cancel(generation);
+                    self.load_timing = None;
+                    // Keep the look-ahead running; its link may still serve a later load.
+                    if let Some(prefetch) = &mut self.prefetch {
+                        prefetch.waiting.take_if(|waiting| *waiting == generation);
+                    }
+                    output.push(DesktopEffect::Cancel(generation));
+                    None
+                }
+                Effect::Resolve { generation, track } => {
+                    self.load_timing = self.timing.as_ref().map(|_| LoadTiming {
+                        generation,
+                        requested_at: now,
+                        search_started: None,
+                        resolve_started: None,
+                        offset_ms: 0,
+                        restarted: false,
+                        measured: false,
+                    });
+                    let lookup = self
+                        .recordings
+                        .begin(generation, track, &self.store.borrow());
+                    match lookup {
+                        Ok(Lookup::Video(video)) => match self.prefetch.take() {
+                            Some(Prefetch {
+                                video: ready,
+                                stream: Some((fetched, result)),
+                                ..
+                            }) if ready == video
+                                && now.saturating_duration_since(fetched) < PREFETCH_MAX_AGE =>
+                            {
+                                self.finish_stream(generation, result)
+                            }
+                            Some(Prefetch {
+                                video: pending,
+                                stream: None,
+                                ..
+                            }) if pending == video => {
+                                if let Some(timing) = &mut self.load_timing {
+                                    timing.resolve_started = Some(now);
+                                }
+                                self.prefetch = Some(Prefetch {
+                                    video: pending,
+                                    stream: None,
+                                    waiting: Some(generation),
+                                });
+                                None
+                            }
+                            other => {
+                                // One extractor at a time keeps the transition peak within budget.
+                                if other.is_some_and(|prefetch| prefetch.stream.is_none()) {
+                                    output.push(DesktopEffect::CancelPrefetch);
+                                }
+                                self.resolve_stream(generation, video, now, output);
+                                None
+                            }
+                        },
+                        Ok(Lookup::Search(track)) => {
+                            if let Some(timing) = &mut self.load_timing {
+                                timing.search_started = Some(now);
+                            }
+                            output.push(DesktopEffect::Search { generation, track });
+                            None
+                        }
+                        Err(cause) => Some(Input::Failed { generation, cause }),
+                    }
+                }
+                Effect::Load {
+                    generation,
+                    stream,
+                    offset_ms,
+                    paused,
+                } => {
+                    if let Some(timing) = &mut self.load_timing {
+                        timing.offset_ms = offset_ms;
+                    }
+                    output.push(DesktopEffect::Load {
+                        generation,
+                        stream,
+                        offset_ms,
+                        paused,
+                    });
+                    None
+                }
+                Effect::SetPaused(paused) => {
+                    output.push(DesktopEffect::SetPaused(paused));
+                    None
+                }
+                Effect::Checkpoint { id, value } => {
+                    let result = self
+                        .store
+                        .borrow_mut()
+                        .checkpoint(&value)
+                        .map_err(|error| error.to_string());
+                    self.save_error = result
+                        .as_ref()
+                        .err()
+                        .map(|reason| format!("Could not save playback. {reason}"));
+                    Some(Input::Saved { id, result })
+                }
+                Effect::ReplacementReady => self
+                    .replacement
+                    .take()
+                    .and_then(|replacement| self.replace_queue(replacement)),
+                Effect::Replay { session_id } => {
+                    let replay = self
+                        .snapshot()
+                        .filter(|saved| saved.session_id == session_id)
+                        .map(|saved| {
+                            (
+                                saved.playlists.clone(),
+                                saved
+                                    .entries
+                                    .iter()
+                                    .map(|entry| entry.id.clone())
+                                    .collect::<Vec<_>>(),
+                                saved
+                                    .entries
+                                    .iter()
+                                    .take_while(|entry| entry.pinned)
+                                    .count(),
+                            )
+                        });
+                    replay.and_then(|(playlists, order, pinned)| {
+                        self.commit(&playlists, &order, pinned)
+                    })
+                }
+                Effect::Status(reason) => {
+                    if self.exiting && self.save_error.is_some() {
+                        self.save_error = Some(reason);
+                    } else {
+                        self.status = reason;
+                    }
+                    None
+                }
+                Effect::Shutdown => {
+                    output.push(DesktopEffect::Shutdown);
+                    None
+                }
+                Effect::Schedule(_) => None,
+            };
+            if let Some(reply) = reply {
+                pending.extend(self.session.dispatch(reply, now));
+            }
+        }
+        let after = self.snapshot().map(|s| (s.session_id, s.cursor));
+        if before.map(|(id, _)| id) != after.map(|(id, _)| id) {
+            self.queue = Rc::new(
+                self.snapshot()
+                    .iter()
+                    .flat_map(|s| s.entries.iter().map(|entry| entry.id.clone()))
+                    .collect(),
+            );
+            self.resumable = after.is_some();
+        }
+        if before != after {
+            self.queue_cursor = after.map(|(_, cursor)| cursor);
+            self.active_title = self
+                .queue_cursor
+                .and_then(|index| self.queue.get(index))
+                .map_or_else(String::new, |track| track_title(&self.store, track));
+            self.dirty = true;
+        }
+    }
+
+    fn resolve_stream(
+        &mut self,
+        generation: u64,
+        video: VideoId,
+        now: Instant,
+        effects: &mut Vec<DesktopEffect>,
+    ) {
+        if let Some(timing) = &mut self.load_timing {
+            timing.resolve_started = Some(now);
+        }
+        effects.push(DesktopEffect::Resolve { generation, video });
+    }
+
+    fn complete_stream(
+        &mut self,
+        generation: u64,
+        result: Result<ResolvedStream, SourceError>,
+        now: Instant,
+        effects: &mut Vec<DesktopEffect>,
+    ) {
+        if let Some(started) = self
+            .load_timing
+            .as_ref()
+            .filter(|timing| timing.generation == generation)
+            .and_then(|timing| timing.resolve_started)
+        {
+            self.record_time(
+                "resolve",
+                generation,
+                now.saturating_duration_since(started),
+            );
+        }
+        if let Some(input) = self.finish_stream(generation, result) {
+            self.update_session(input, now, effects);
+        }
+    }
+
+    /// Hand a resolution to the session and keep the unavailable list in step with it.
+    fn finish_stream(
+        &mut self,
+        generation: u64,
+        result: Result<ResolvedStream, SourceError>,
+    ) -> Option<Input> {
+        let current = self
+            .snapshot()
+            .and_then(|saved| saved.entries.get(saved.cursor))
+            .map(|entry| entry.id.clone());
+        let result =
+            self.recordings
+                .complete_stream(generation, result, &mut self.store.borrow_mut())?;
+        // Spotify entries have their own review list; only catalog YouTube tracks go here.
+        if let Some(track @ TrackId::YouTube(_)) = &current {
+            match &result {
+                Ok(_) => self.note_unavailable(track, false),
+                Err(Failure::Removed(_)) => self.note_unavailable(track, true),
+                Err(_) => {}
+            }
+        }
+        Some(Input::Resolved { generation, result })
+    }
+
+    fn note_unavailable(&mut self, track: &TrackId, unavailable: bool) {
+        let mut store = self.store.borrow_mut();
+        let saved = if unavailable {
+            store.mark_unavailable(track)
+        } else {
+            store.clear_unavailable(track)
+        };
+        drop(store);
+        if let Err(error) = saved {
+            self.status = format!("Could not update the unavailable list. {error}");
+        }
+        self.dirty = true;
+    }
+
+    fn prefetch_next(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        // shortcut: only direct YouTube entries look ahead; Spotify entries resolve when they load, revisit if that path ships.
+        let Some(TrackId::YouTube(video)) = self
+            .snapshot()
+            .filter(|saved| !saved.finished)
+            .and_then(|saved| saved.entries.get(saved.cursor + 1))
+            .map(|entry| entry.id.clone())
+        else {
+            return;
+        };
+        let current = self.prefetch.as_ref().is_some_and(|prefetch| {
+            prefetch.video == video
+                && prefetch.stream.as_ref().is_none_or(|(fetched, _)| {
+                    now.saturating_duration_since(*fetched) < PREFETCH_MAX_AGE
+                })
+        });
+        if !current {
+            self.prefetch = Some(Prefetch {
+                video: video.clone(),
+                stream: None,
+                waiting: None,
+            });
+            effects.push(DesktopEffect::Prefetch(video));
+        }
+    }
+
+    fn replace_queue(&mut self, replacement: Replacement) -> Option<Input> {
+        let result = self.store.borrow().weighted_tracks(&replacement.playlists);
+        let tracks = match result {
+            Ok(tracks) => tracks,
+            Err(error) => {
+                self.status = format!("Could not read the playlist selection. {error}");
+                return None;
+            }
+        };
+        let order = match rand::rngs::StdRng::from_rng(OsRng)
+            .map_err(|error| error.to_string())
+            .and_then(|mut rng| {
+                build_queue(&tracks, &replacement.opening, &mut rng)
+                    .map_err(|error| format!("{error:?}"))
+            }) {
+            Ok(order) => order,
+            Err(error) => {
+                self.status = format!("Could not shuffle the selected tracks. {error}");
+                return None;
+            }
+        };
+        self.commit(&replacement.playlists, &order, replacement.opening.len())
+    }
+
+    fn commit(
+        &mut self,
+        playlists: &[PlaylistId],
+        order: &[TrackId],
+        pinned: usize,
+    ) -> Option<Input> {
+        let start = Instant::now();
+        let result = self
+            .store
+            .borrow_mut()
+            .replace_session(playlists, order, pinned);
+        match result {
+            Ok(snapshot) => {
+                self.record_time("queue_commit", snapshot.session_id as u64, start.elapsed());
+                self.status.clear();
+                Some(Input::Committed(snapshot))
+            }
+            Err(error) => {
+                self.status = format!("Could not save the new queue. {error}");
+                None
+            }
+        }
+    }
+
+    fn measure_audio(&mut self, event: &PlayerEvent, now: Instant) {
+        if let Some(timing) = self
+            .load_timing
+            .as_mut()
+            .filter(|timing| timing.generation == event.generation() && !timing.measured)
+        {
+            match *event {
+                PlayerEvent::PlaybackRestarted { .. } => timing.restarted = true,
+                PlayerEvent::Progress {
+                    generation,
+                    position_ms,
+                } if timing.restarted
+                    && self.session.playing()
+                    && position_ms > timing.offset_ms =>
+                {
+                    timing.measured = true;
+                    let elapsed = now.saturating_duration_since(timing.requested_at);
+                    self.record_time("first_audio_progress", generation, elapsed);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn record_time(&mut self, kind: &str, generation: u64, elapsed: Duration) {
+        if let Some(trace) = &mut self.timing {
+            if let Err(error) = writeln!(
+                trace,
+                "{kind},{generation},{:.3}",
+                elapsed.as_secs_f64() * 1_000.0
+            ) {
+                self.timing = None;
+                self.status = format!("Could not write the timing trace. {error}");
+            }
+        }
+    }
+
+    pub fn view(&self) -> ViewState {
+        let labels: Vec<_> = self
+            .playlists
+            .iter()
+            .map(|row| {
+                let selection = if row.selected {
+                    "Selected"
+                } else {
+                    "Unselected"
+                };
+                let state = match &row.state {
+                    ImportState::Queued => "Waiting to import".into(),
+                    ImportState::Reading(read) => format!("Reading… {read} entries"),
+                    ImportState::Ready {
+                        available,
+                        unavailable,
+                    } => format!("Complete · {available} tracks · {unavailable} unavailable"),
+                    ImportState::Failed(reason) => reason.clone(),
+                    ImportState::Cancelled => "Cancelled".into(),
+                };
+                format!("{selection} · {} · {state}", row.label)
+            })
+            .collect();
+        let (recordings, recording_keys) = self.review_rows();
+        let unavailable: Vec<_> = self
+            .store
+            .borrow()
+            .unavailable_tracks()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(track, title)| format!("{title} · {} · removed or blocked", track_key(&track)))
+            .collect();
+        let snapshot = self.snapshot();
+        let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
+        ViewState {
+            playlists: Rows::new(labels.len(), move |index| {
+                labels.get(index).cloned().unwrap_or_default()
+            }),
+            tracks: title_rows(&self.store, self.tracks.clone(), None),
+            opening: title_rows(&self.store, Rc::new(self.opening.clone()), None),
+            queue: title_rows(&self.store, self.queue.clone(), self.queue_cursor),
+            queue_cursor: self.queue_cursor,
+            recordings,
+            recording_keys,
+            unavailable: Rows::new(unavailable.len(), move |index| {
+                unavailable.get(index).cloned().unwrap_or_default()
+            }),
+            can_shuffle: self.can_shuffle(),
+            can_resume: self.resumable && snapshot.is_none() && !self.exiting,
+            can_replay: snapshot.is_some_and(|saved| saved.finished) && !self.exiting,
+            can_next: active,
+            can_back: active && snapshot.is_some_and(|saved| saved.cursor > 0),
+            can_play_pause: active && !self.session.waiting_for_retry(),
+            can_retry_playback: self.session.waiting_for_retry() || self.save_error.is_some(),
+            play_requested: self.session.play_requested(),
+            playing: self.session.playing(),
+            spotify_configured: self.spotify.is_some(),
+            can_disconnect_spotify: self.spotify.is_some(),
+            title: self.active_title.clone(),
+            status: self.save_error.as_ref().unwrap_or(&self.status).clone(),
+        }
+    }
+
+    fn review_rows(&self) -> (Rows, ReviewRows) {
+        let mut labels = Vec::new();
+        let mut keys = Vec::new();
+        let store = self.store.borrow();
+        for track in self.recordings.review_keys(&store).unwrap_or_default() {
+            let title = store
+                .track(&track)
+                .ok()
+                .flatten()
+                .map_or_else(|| track_key(&track).into(), |track| track.title);
+            labels.push(title);
+            keys.push((track.clone(), None));
+            if let Ok(Some(candidates)) = self.recordings.review(&track, &store) {
+                for candidate in candidates {
+                    let artist = if candidate.artists.is_empty() {
+                        candidate.channel.clone().unwrap_or_default()
+                    } else {
+                        candidate.artists.join(", ")
+                    };
+                    let duration = candidate.duration_ms.map_or_else(String::new, |ms| {
+                        format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
+                    });
+                    labels.push(format!("{} · {artist} · {duration}", candidate.title));
+                    keys.push((track.clone(), Some(candidate.video_id.clone())));
+                }
+            }
+        }
+        (
+            Rows::new(labels.len(), move |index| {
+                labels.get(index).cloned().unwrap_or_default()
+            }),
+            Rc::new(keys),
+        )
+    }
+}
+
+fn track_key(track: &TrackId) -> &str {
+    match track {
+        TrackId::YouTube(video) => &video.0,
+        TrackId::Spotify(id) => id,
+    }
+}
+
+fn track_title(store: &Titles, id: &TrackId) -> String {
+    store
+        .borrow()
+        .track(id)
+        .ok()
+        .flatten()
+        .map_or_else(|| track_key(id).into(), |track| track.title)
+}
+
+fn title_rows(store: &Titles, ids: Rc<Vec<TrackId>>, cursor: Option<usize>) -> Rows {
+    let store = store.clone();
+    Rows::new(ids.len(), move |index| {
+        ids.get(index).map_or_else(String::new, |id| {
+            let title = track_title(&store, id);
+            if cursor == Some(index) {
+                format!("▶ {title}")
+            } else {
+                title
+            }
+        })
+    })
+}
+
+fn failure_message(cause: Failure) -> String {
+    match cause {
+        Failure::Network(message)
+        | Failure::Unavailable(message)
+        | Failure::Removed(message)
+        | Failure::Expired(message)
+        | Failure::SeekUnsupported(message) => message,
+    }
+}
+
+#[derive(Clone)]
+struct EventSender {
+    messages: mpsc::Sender<NativeMessage>,
+    wakeup: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl EventSender {
+    fn send(&self, message: NativeMessage) {
+        if self.messages.send(message).is_ok() {
+            (self.wakeup)();
+        }
+    }
+
+    fn event(&self, event: DesktopEvent) {
+        self.send(NativeMessage::Desktop(event));
+    }
+}
+
+enum NativeMessage {
+    Desktop(DesktopEvent),
+    Open,
+}
+
+pub fn run_app() -> Result<(), AppError> {
+    let Some(instance) = SingleInstance::acquire()? else {
+        return Ok(());
+    };
+    let executable = std::env::current_exe()?;
+    let directory = executable
+        .parent()
+        .ok_or("The executable directory is unavailable")?;
+    let runtime = directory.join("deno.exe");
+    let deno = runtime
+        .to_str()
+        .ok_or("The Deno executable path must be Unicode")?;
+    let source = Source::with_prefix(
+        directory.join("yt-dlp.exe"),
+        vec!["--js-runtimes".into(), format!("deno:{deno}")],
+    );
+    let mut desktop = Desktop::new(Store::open_default()?, Recordings::default())?;
+    if let Ok(client_id) = std::env::var("YOURANDY_SPOTIFY_CLIENT_ID") {
+        let config = std::env::var("YOURANDY_SPOTIFY_CALLBACK_PORT")
+            .map_or(Ok(0), |port| port.parse::<u16>());
+        match config
+            .map_err(|error| error.to_string())
+            .and_then(|port| SpotifyAuth::new(client_id, port).map_err(|error| error.to_string()))
+        {
+            Ok(spotify) => desktop.spotify = Some(spotify),
+            Err(error) => {
+                desktop.status = format!("Spotify configuration could not be read. {error}")
+            }
+        }
+    }
+    if let Some(path) = std::env::var_os("YOURANDY_TIMING_CSV") {
+        let mut trace = File::create(path)?;
+        writeln!(trace, "phase,generation_or_attempt,elapsed_ms")?;
+        desktop.timing = Some(trace);
+    }
+
+    let host = WindowsHost::new()?;
+    host.clear_transport()?;
+    let (messages, receiver) = mpsc::channel();
+    let sender = EventSender {
+        messages,
+        wakeup: Arc::new(host.wakeup()),
+    };
+    let media = sender.clone();
+    host.attach_transport(move |command| media.event(DesktopEvent::Media(command)))?;
+    let tray = sender.clone();
+    host.attach_tray(&instance, move |command| {
+        let action = match command {
+            TrayCommand::Open => return tray.send(NativeMessage::Open),
+            TrayCommand::PlayPause => UiAction::PlayPause,
+            TrayCommand::Next => UiAction::Next,
+            TrayCommand::Back => UiAction::Back,
+            TrayCommand::Exit => UiAction::Exit,
+        };
+        tray.event(DesktopEvent::Action(action));
+    })?;
+    let mut app = NativeApp {
+        host: &host,
+        desktop,
+        source,
+        sender,
+        ui: None,
+        player: None,
+        loaded: None,
+        import: None,
+        connect: None,
+        playback: None,
+        prefetch: None,
+        published: None,
+        deadline: None,
+    };
+    app.show()?;
+    app.render()?;
+    host.run(|| match app.pump(&receiver) {
+        Ok(false) => ControlFlow::Continue(()),
+        Ok(true) => ControlFlow::Break(Ok(())),
+        Err(error) => ControlFlow::Break(Err(error)),
+    })?
+    .unwrap_or(Ok(()))
+}
+
+struct MediaState {
+    title: String,
+    playing: bool,
+    can_back: bool,
+}
+
+struct NativeApp<'a> {
+    host: &'a WindowsHost,
+    desktop: Desktop,
+    source: Source,
+    sender: EventSender,
+    ui: Option<Ui>,
+    player: Option<Player>,
+    loaded: Option<(u64, u64)>,
+    import: Option<(u64, Worker)>,
+    connect: Option<(u64, Worker)>,
+    playback: Option<(u64, Worker)>,
+    prefetch: Option<(VideoId, Worker)>,
+    published: Option<MediaState>,
+    deadline: Option<Instant>,
+}
+
+impl NativeApp<'_> {
+    fn show(&mut self) -> Result<(), AppError> {
+        if let Some(ui) = &self.ui {
+            ui.show();
+        } else {
+            let sender = self.sender.clone();
+            self.ui = Some(Ui::open(move |action| {
+                sender.event(DesktopEvent::Action(action))
+            })?);
+            self.desktop.dirty = true;
+        }
+        Ok(())
+    }
+
+    fn pump(&mut self, receiver: &mpsc::Receiver<NativeMessage>) -> Result<bool, AppError> {
+        while let Some(event) = self
+            .player
+            .as_mut()
+            .and_then(|player| player.wait_event(Duration::ZERO))
+        {
+            let event = match event {
+                PlayerEvent::Ready { generation }
+                    if self
+                        .loaded
+                        .is_some_and(|(active, offset)| active == generation && offset > 0)
+                        && self
+                            .player
+                            .as_ref()
+                            .is_some_and(|player| matches!(player.seekable(), Ok(false))) =>
+                {
+                    DesktopEvent::PlaybackFailure {
+                        generation,
+                        cause: Failure::SeekUnsupported(
+                            "This stream does not support seeking.".into(),
+                        ),
+                    }
+                }
+                _ => DesktopEvent::Player(event),
+            };
+            if self.handle(event)? {
+                return Ok(true);
+            }
+        }
+        for message in receiver.try_iter() {
+            match message {
+                NativeMessage::Desktop(event) => {
+                    if self.handle(event)? {
+                        return Ok(true);
+                    }
+                }
+                NativeMessage::Open => self.show()?,
+            }
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.deadline = None;
+            self.host.schedule(None)?;
+            if self.handle(DesktopEvent::Timer)? {
+                return Ok(true);
+            }
+        }
+        self.render()?;
+        Ok(false)
+    }
+
+    fn handle(&mut self, event: DesktopEvent) -> Result<bool, AppError> {
+        match &event {
+            DesktopEvent::Imported { attempt, .. } => cancel_worker(&mut self.import, *attempt),
+            DesktopEvent::Candidates { generation, .. }
+            | DesktopEvent::Stream { generation, .. } => {
+                cancel_worker(&mut self.playback, *generation);
+            }
+            DesktopEvent::Connected { attempt, .. } => cancel_worker(&mut self.connect, *attempt),
+            DesktopEvent::Prefetched { video, .. } => {
+                self.prefetch.take_if(|(current, _)| current == video);
+            }
+            _ => {}
+        }
+        let effects = self.desktop.dispatch(event, Instant::now());
+        for effect in effects {
+            match effect {
+                DesktopEffect::Import { attempt, row, id } => self.import(attempt, row, id),
+                DesktopEffect::CancelImport(attempt) => cancel_worker(&mut self.import, attempt),
+                DesktopEffect::Connect(attempt) => self.connect(attempt),
+                DesktopEffect::CancelConnect => {
+                    self.connect.take();
+                }
+                DesktopEffect::Search { generation, track } => self.search(generation, track),
+                DesktopEffect::Resolve { generation, video } => self.resolve(generation, video),
+                DesktopEffect::Prefetch(video) => self.prefetch(video),
+                DesktopEffect::CancelPrefetch => {
+                    self.prefetch.take();
+                }
+                DesktopEffect::Cancel(generation) => {
+                    cancel_worker(&mut self.playback, generation);
+                    if self.loaded.is_some_and(|(active, _)| active == generation) {
+                        if let Some(player) = &mut self.player {
+                            player.stop();
+                        }
+                        self.loaded = None;
+                    }
+                }
+                DesktopEffect::Load {
+                    generation,
+                    stream,
+                    offset_ms,
+                    paused,
+                } => {
+                    self.load(generation, stream, offset_ms, paused);
+                }
+                DesktopEffect::SetPaused(paused) => {
+                    if let (Some((generation, _)), Some(player)) = (self.loaded, &mut self.player) {
+                        if let Err(error) = player.pause(paused) {
+                            self.sender.event(DesktopEvent::PlaybackFailure {
+                                generation,
+                                cause: Failure::Network(error.to_string()),
+                            });
+                        }
+                    }
+                }
+                DesktopEffect::Close => {
+                    self.ui.take();
+                }
+                DesktopEffect::Shutdown => return Ok(true),
+            }
+        }
+        if self.desktop.exiting && self.desktop.save_error.is_some() && self.ui.is_none() {
+            self.show()?;
+        }
+        Ok(false)
+    }
+
+    fn render(&mut self) -> Result<(), AppError> {
+        let deadline = self.desktop.session.deadline();
+        if deadline != self.deadline {
+            self.host.schedule(deadline)?;
+            self.deadline = deadline;
+        }
+        if self.desktop.dirty {
+            if let Some(ui) = &mut self.ui {
+                ui.render(&self.desktop.view());
+            }
+            self.desktop.dirty = false;
+        }
+        let session = &self.desktop.session;
+        let active = self
+            .desktop
+            .snapshot()
+            .filter(|saved| !saved.finished && !self.desktop.exiting);
+        if let Some(active) = active {
+            let title = &self.desktop.active_title;
+            let playing = session.playing();
+            let can_back = active.cursor > 0;
+            if self.published.as_ref().is_none_or(|state| {
+                state.title != *title || state.playing != playing || state.can_back != can_back
+            }) {
+                self.host.publish(title, playing, true, can_back)?;
+                self.published = Some(MediaState {
+                    title: title.clone(),
+                    playing,
+                    can_back,
+                });
+            }
+        } else if self.published.take().is_some() {
+            self.host.clear_transport()?;
+        }
+        Ok(())
+    }
+
+    fn import(&mut self, attempt: u64, row: usize, id: PlaylistId) {
+        let source = self.source.clone();
+        let spotify = self.desktop.spotify.clone();
+        let sender = self.sender.clone();
+        match Worker::start("playlist import", move |cancel| {
+            let mut last_update = Instant::now();
+            let progress = |read| {
+                if last_update.elapsed() >= Duration::from_millis(100) {
+                    last_update = Instant::now();
+                    sender.event(DesktopEvent::Progress { attempt, row, read });
+                }
+            };
+            let result = match &id {
+                PlaylistId::YouTube(_) => source
+                    .list(&id, cancel, progress)
+                    .map(|listing| (None, listing))
+                    .map_err(|error| error.to_string()),
+                PlaylistId::Spotify(_) => spotify
+                    .ok_or_else(|| {
+                        "Configure Spotify client access before importing this playlist."
+                            .to_string()
+                    })
+                    .and_then(|spotify| {
+                        SpotifyCatalog::new(spotify)
+                            .list_for_account(&id, cancel, progress)
+                            .map(|(account, listing)| (Some(account), listing))
+                            .map_err(|error| error.to_string())
+                    }),
+            };
+            sender.event(DesktopEvent::Imported {
+                attempt,
+                row,
+                result,
+            });
+        }) {
+            Ok(worker) => self.import = Some((attempt, worker)),
+            Err(error) => self.sender.event(DesktopEvent::Imported {
+                attempt,
+                row,
+                result: Err(error.to_string()),
+            }),
+        }
+    }
+
+    fn connect(&mut self, attempt: u64) {
+        if let Some(spotify) = self.desktop.spotify.clone() {
+            let sender = self.sender.clone();
+            match Worker::start("Spotify authorization", move |cancel| {
+                sender.event(DesktopEvent::Connected {
+                    attempt,
+                    result: spotify.connect(cancel).map_err(|error| error.to_string()),
+                });
+            }) {
+                Ok(worker) => self.connect = Some((attempt, worker)),
+                Err(error) => self.sender.event(DesktopEvent::Connected {
+                    attempt,
+                    result: Err(error.to_string()),
+                }),
+            }
+        }
+    }
+
+    fn search(&mut self, generation: u64, track: Track) {
+        let source = self.source.clone();
+        let sender = self.sender.clone();
+        match Worker::start("recording search", move |cancel| {
+            sender.event(DesktopEvent::Candidates {
+                generation,
+                result: source.search_candidates(&track, cancel),
+            });
+        }) {
+            Ok(worker) => self.playback = Some((generation, worker)),
+            Err(error) => self.sender.event(DesktopEvent::Candidates {
+                generation,
+                result: Err(error.into()),
+            }),
+        }
+    }
+
+    fn resolve(&mut self, generation: u64, video: VideoId) {
+        let source = self.source.clone();
+        let sender = self.sender.clone();
+        match Worker::start("stream resolution", move |cancel| {
+            sender.event(DesktopEvent::Stream {
+                generation,
+                result: source.resolve(&video, cancel),
+            });
+        }) {
+            Ok(worker) => self.playback = Some((generation, worker)),
+            Err(error) => self.sender.event(DesktopEvent::Stream {
+                generation,
+                result: Err(error.into()),
+            }),
+        }
+    }
+
+    fn prefetch(&mut self, video: VideoId) {
+        // Dropping the previous worker cancels its extractor before the next one starts.
+        self.prefetch.take();
+        let source = self.source.clone();
+        let sender = self.sender.clone();
+        let key = video.clone();
+        match Worker::start("stream look-ahead", move |cancel| {
+            let result = source.resolve(&video, cancel);
+            sender.event(DesktopEvent::Prefetched { video, result });
+        }) {
+            Ok(worker) => self.prefetch = Some((key, worker)),
+            Err(error) => self.sender.event(DesktopEvent::Prefetched {
+                video: key,
+                result: Err(error.into()),
+            }),
+        }
+    }
+
+    fn load(&mut self, generation: u64, stream: ResolvedStream, offset_ms: u64, paused: bool) {
+        let result = (|| {
+            if self.player.is_none() {
+                let mut player = Player::open()?;
+                let wakeup = self.sender.wakeup.clone();
+                player.set_wakeup_callback(move || wakeup());
+                self.player = Some(player);
+            }
+            self.player
+                .as_mut()
+                .unwrap()
+                .load(generation, stream, offset_ms, paused)
+        })();
+        match result {
+            Ok(()) => self.loaded = Some((generation, offset_ms)),
+            Err(error) => self.sender.event(DesktopEvent::PlaybackFailure {
+                generation,
+                cause: Failure::Network(error.to_string()),
+            }),
+        }
+    }
+}
+
+struct Worker {
+    cancel: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn start(name: &str, run: impl FnOnce(&AtomicBool) + Send + 'static) -> io::Result<Self> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let token = cancel.clone();
+        let thread = thread::Builder::new()
+            .name(name.into())
+            .spawn(move || run(&token))?;
+        Ok(Self {
+            cancel,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn cancel_worker(worker: &mut Option<(u64, Worker)>, generation: u64) {
+    if worker
+        .as_ref()
+        .is_some_and(|(current, _)| *current == generation)
+    {
+        worker.take();
+    }
+}

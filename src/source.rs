@@ -1,0 +1,474 @@
+use crate::catalog::{Listing, PlaylistId, Track, TrackId, VideoId};
+use serde_json::Value;
+use std::{
+    io::{self, BufRead, BufReader, Read},
+    os::windows::{
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+use windows_sys::Win32::{
+    Foundation::{HANDLE, INVALID_HANDLE_VALUE},
+    System::{
+        Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        },
+        JobObjects::*,
+        Threading::{
+            OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+        },
+    },
+};
+#[derive(Debug, PartialEq, Eq)]
+pub enum SourceError {
+    Cancelled,
+    Network(String),
+    Unavailable(String),
+    /// YouTube reports the video itself is gone for everyone signed out: removed, private or blocked here.
+    Removed(String),
+    Unsupported(String),
+    Incomplete(String),
+    Tool(String),
+}
+impl std::fmt::Display for SourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Request cancelled"),
+            Self::Network(s)
+            | Self::Unavailable(s)
+            | Self::Removed(s)
+            | Self::Unsupported(s)
+            | Self::Incomplete(s)
+            | Self::Tool(s) => f.write_str(s),
+        }
+    }
+}
+impl std::error::Error for SourceError {}
+impl From<io::Error> for SourceError {
+    fn from(e: io::Error) -> Self {
+        Self::Tool(e.to_string())
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Source {
+    exe: PathBuf,
+    prefix: Vec<String>,
+}
+impl Source {
+    pub fn new(exe: PathBuf) -> Self {
+        Self::with_prefix(exe, vec![])
+    }
+    pub fn with_prefix(exe: PathBuf, prefix: Vec<String>) -> Self {
+        Self { exe, prefix }
+    }
+    pub(crate) fn run(
+        &self,
+        args: &[String],
+        cancel: &AtomicBool,
+        mut row: impl FnMut(&str) -> Result<(), SourceError>,
+    ) -> Result<(), SourceError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SourceError::Cancelled);
+        }
+        let exe = self.exe.canonicalize()?;
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(
+            exe.parent()
+                .ok_or_else(|| SourceError::Tool("Missing tool directory".into()))?,
+        )
+        .args(&self.prefix)
+        .arg("--ignore-config")
+        .arg("--no-color")
+        .arg("--encoding")
+        .arg("utf-8")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let job = job()?;
+        let mut child = cmd.spawn()?;
+        if let Err(err) = attach_and_resume(&job, &child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.into());
+        }
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        thread::scope(|scope| {
+            let (tx, rx) = mpsc::sync_channel::<Result<String, SourceError>>(8);
+            let diagnostics = tx.clone();
+            let out = scope.spawn(move || {
+                if let Err(e) = read_lines(stdout, 16 * 1024 * 1024, |line| {
+                    tx.send(Ok(line.into())).is_ok()
+                }) {
+                    let _ = tx.send(Err(e.into()));
+                }
+            });
+            let err = scope.spawn(move || {
+                let mut failure = None;
+                let read = read_lines(stderr, 32 * 1024, |line| {
+                    if let Some(issue) = classify(line) {
+                        failure = Some(issue)
+                    }
+                    true
+                });
+                if let Err(e) = read {
+                    let _ = diagnostics.send(Err(e.into()));
+                }
+                failure
+            });
+            let mut ended = None;
+            let mut job = Some(job);
+            let result = (|| {
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(SourceError::Cancelled);
+                    }
+                    if ended.is_none() {
+                        ended = child.try_wait()?;
+                        if ended.is_some() {
+                            drop(job.take());
+                        }
+                    }
+                    match rx.recv_timeout(Duration::from_millis(25)) {
+                        Ok(Ok(line)) => row(&line)?,
+                        Ok(Err(e)) => return Err(e),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            if ended.is_some() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+                Ok(())
+            })();
+            drop(rx);
+            drop(job);
+            let waited = child.wait();
+            out.join()
+                .map_err(|_| SourceError::Tool("Worker output reader stopped".into()))?;
+            let stderr_result = err
+                .join()
+                .map_err(|_| SourceError::Tool("Worker diagnostic reader stopped".into()))?;
+            result?;
+            if let Some(cause) = stderr_result {
+                return Err(cause);
+            }
+            if !waited?.success() {
+                return Err(SourceError::Tool(
+                    "Media worker exited unsuccessfully".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn list(
+        &self,
+        id: &PlaylistId,
+        cancel: &AtomicBool,
+        mut progress: impl FnMut(usize),
+    ) -> Result<Listing, SourceError> {
+        let PlaylistId::YouTube(key) = id else {
+            return Err(SourceError::Unsupported(
+                "Expected a YouTube playlist".into(),
+            ));
+        };
+        if crate::catalog::parse_playlist(key).as_ref() != Ok(id) {
+            return Err(SourceError::Unsupported(
+                "Invalid finite playlist ID".into(),
+            ));
+        }
+        let mut tracks = vec![];
+        let mut unavailable = 0;
+        let mut slots = 0;
+        let mut end = None;
+        let mut expected = None;
+        let bad = || {
+            SourceError::Incomplete(
+                "The playlist did not finish listing consistently. Retry the import.".into(),
+            )
+        };
+        let mut args = [
+            "--flat-playlist",
+            "--abort-on-error",
+            "--skip-download",
+            "--print",
+            "%(.{id,title,availability,duration,playlist_count})j",
+            "--print",
+            "playlist:{\"end\":%(.{id,title,playlist_count})j}",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.push(format!("https://www.youtube.com/playlist?list={key}"));
+        self.run(&args, cancel, |line| {
+            let v: Value = serde_json::from_str(line).map_err(|_| bad())?;
+            if end.is_some() {
+                return Err(bad());
+            }
+            let fields = v.get("end").unwrap_or(&v);
+            if let Some(total) = fields["playlist_count"].as_u64() {
+                if expected.replace(total).is_some_and(|n| n != total) {
+                    return Err(bad());
+                }
+            }
+            if let Some(summary) = v.get("end") {
+                if summary["id"].as_str() != Some(key) {
+                    return Err(bad());
+                }
+                end = Some(summary["title"].as_str().ok_or_else(bad)?.to_owned());
+                return Ok(());
+            }
+            let title = v["title"].as_str().unwrap_or("");
+            if matches!(
+                v["availability"].as_str(),
+                Some("private" | "premium_only" | "subscriber_only" | "needs_auth")
+            ) || matches!(title, "[Deleted video]" | "[Private video]")
+            {
+                unavailable += 1;
+            } else {
+                let video = VideoId(v["id"].as_str().ok_or_else(bad)?.to_owned());
+                if !video.is_valid() || title.is_empty() {
+                    return Err(bad());
+                }
+                tracks.push(Track {
+                    id: TrackId::YouTube(video),
+                    title: title.into(),
+                    artists: vec![],
+                    duration_ms: v["duration"]
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .map(|n| (n * 1000.0).round() as u64),
+                });
+            }
+            slots += 1;
+            progress(slots);
+            Ok(())
+        })?;
+        if expected.is_some_and(|n| n != slots as u64) {
+            return Err(bad());
+        }
+        Ok(Listing {
+            id: id.clone(),
+            title: end.ok_or_else(bad)?,
+            tracks,
+            unavailable,
+        })
+    }
+}
+fn classify(line: &str) -> Option<SourceError> {
+    let line = line.to_ascii_lowercase();
+    if line.contains("warning:") && line.contains("retrying (") && !line.contains("giving up") {
+        return None;
+    }
+    let error = line.contains("error");
+    // The bot check and "try again later" throttle every video, so they must not mark tracks as gone.
+    if error && (line.contains("not a bot") || line.contains("try again later")) {
+        return Some(SourceError::Network(
+            "YouTube is limiting requests right now. Try again later.".into(),
+        ));
+    }
+    if error
+        && [
+            "video unavailable",
+            "this video is unavailable",
+            "this video has been removed",
+            "this video is no longer available",
+            "this video is private",
+            "private video",
+            "account associated with this video has been terminated",
+            "not made this video available in your country",
+            "blocked it in your country",
+            "copyright claim",
+        ]
+        .iter()
+        .any(|s| line.contains(s))
+    {
+        return Some(SourceError::Removed(
+            "YouTube no longer offers this video".into(),
+        ));
+    }
+    if [
+        "429",
+        "too many requests",
+        "timed out",
+        "network is unreachable",
+        "failed to resolve",
+        "connection reset",
+        "connection refused",
+        "urlopen error",
+        "http error 5",
+    ]
+    .iter()
+    .any(|s| line.contains(s))
+    {
+        Some(SourceError::Network(
+            "The media service is unreachable or rate-limited".into(),
+        ))
+    } else if line.contains("requested format is not available")
+        || line.contains("no video formats found")
+    {
+        Some(SourceError::Unsupported(
+            "No accessible media format".into(),
+        ))
+    } else if [
+        "incomplete data",
+        "incomplete playlist",
+        "unable to download api page",
+        "unable to download page",
+        "giving up after",
+        "unable to extract continuation",
+    ]
+    .iter()
+    .any(|x| line.contains(x))
+    {
+        Some(SourceError::Incomplete(
+            "The source did not return every page".into(),
+        ))
+    } else if [
+        "sign in",
+        "not available",
+        "unavailable",
+        "private video",
+        "removed by",
+        "this video is restricted",
+    ]
+    .iter()
+    .any(|s| line.contains(s))
+        && line.contains("error")
+    {
+        Some(SourceError::Unavailable(
+            "This recording is unavailable while signed out".into(),
+        ))
+    } else {
+        None
+    }
+}
+// Limit one record while it is being read, including output without a newline.
+fn read_lines(r: impl Read, limit: usize, mut consume: impl FnMut(&str) -> bool) -> io::Result<()> {
+    let mut r = BufReader::new(r);
+    let mut line = Vec::new();
+    loop {
+        let bytes = r.fill_buf()?;
+        let eof = bytes.is_empty();
+        let newline = bytes.iter().position(|&c| c == b'\n');
+        let len = newline.unwrap_or(bytes.len());
+        if line.len() + len > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Worker record exceeds size limit",
+            ));
+        }
+        line.extend_from_slice(&bytes[..len]);
+        r.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() || (eof && !line.is_empty()) {
+            let s = std::str::from_utf8(&line).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Worker output was not UTF-8")
+            })?;
+            if !consume(s.trim_end_matches('\r')) {
+                break;
+            }
+            line.clear();
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(())
+}
+fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
+    if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+    }
+}
+fn job() -> io::Result<OwnedHandle> {
+    unsafe {
+        let job = handle(CreateJobObjectW(std::ptr::null(), std::ptr::null()))?;
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            std::mem::size_of_val(&info) as u32,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+}
+// Spawn suspended so a helper cannot create descendants before it belongs to our job.
+fn attach_and_resume(job: &OwnedHandle, child: &Child) -> io::Result<()> {
+    unsafe {
+        if AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let snap = handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0))?;
+        let mut entry: THREADENTRY32 = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of_val(&entry) as u32;
+        let mut found = Thread32First(snap.as_raw_handle(), &mut entry);
+        while found != 0 {
+            if entry.th32OwnerProcessID == child.id() {
+                let h = handle(OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID))?;
+                if ResumeThread(h.as_raw_handle()) == u32::MAX {
+                    return Err(io::Error::last_os_error());
+                }
+                return Ok(());
+            }
+            found = Thread32Next(snap.as_raw_handle(), &mut entry);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "Suspended worker thread missing",
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify, SourceError};
+
+    #[test]
+    fn only_video_specific_errors_mark_a_recording_as_removed() {
+        for line in [
+            "ERROR: [youtube] abcdefghijk: Video unavailable",
+            // yt-dlp 2026.11.23 for a missing ID.
+            "ERROR: [youtube] aaaaaaaaaab: This video is unavailable",
+            "ERROR: [youtube] abcdefghijk: Video unavailable. This video has been removed by the uploader",
+            "ERROR: [youtube] abcdefghijk: Private video. Sign in if you've been granted access to this video",
+            "ERROR: [youtube] abcdefghijk: The uploader has not made this video available in your country",
+            "ERROR: [youtube] abcdefghijk: Video unavailable. This video is no longer available due to a copyright claim by X",
+        ] {
+            assert!(matches!(classify(line), Some(SourceError::Removed(_))), "{line}");
+        }
+        for line in [
+            "ERROR: [youtube] abcdefghijk: Sign in to confirm you\u{2019}re not a bot. Use --cookies-from-browser",
+            "ERROR: [youtube] abcdefghijk: Video unavailable. This content isn\u{2019}t available, try again later.",
+        ] {
+            assert!(matches!(classify(line), Some(SourceError::Network(_))), "{line}");
+        }
+        assert!(matches!(
+            classify("ERROR: [youtube] abcdefghijk: Sign in to confirm your age. This video may be inappropriate for some users."),
+            Some(SourceError::Unavailable(_))
+        ));
+        assert_eq!(
+            classify("WARNING: [youtube] Video unavailable in one client, retrying (1/3)"),
+            None
+        );
+    }
+}

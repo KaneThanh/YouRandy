@@ -1,0 +1,20 @@
+pub mod catalog;
+#[cfg(windows)]
+pub mod desktop;
+pub mod formats;
+pub mod matching;
+#[cfg(windows)]
+pub mod player;
+#[cfg(windows)]
+pub mod recordings;
+#[cfg(windows)]
+pub mod session;
+pub mod shuffle;
+pub mod source;
+pub mod spotify;
+pub mod spotify_auth;
+pub mod store;
+#[cfg(windows)]
+pub mod ui;
+#[cfg(windows)]
+pub mod windows_host;

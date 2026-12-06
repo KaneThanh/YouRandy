@@ -1,0 +1,925 @@
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+    rc::Rc,
+};
+
+use windows::core::Error;
+use windows_sys::{
+    core::{w, PCWSTR},
+    Win32::{
+        Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, RECT},
+        Graphics::Gdi::{GetStockObject, InvalidateRect, COLOR_BTNFACE, DEFAULT_GUI_FONT},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{Controls::*, Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+    },
+};
+
+use crate::{
+    catalog::{TrackId, VideoId},
+    recordings::parse_video,
+    windows_host::{wide, HostError},
+};
+
+const WINDOW_CLASS: PCWSTR = w!("YouRandy.PlaylistWindow");
+const MIN_WIDTH: i32 = 930;
+const MIN_HEIGHT: i32 = 655;
+const MIN_CLIENT_WIDTH: i32 = 900;
+const MIN_CLIENT_HEIGHT: i32 = 610;
+const LISTS: [Id; 6] = [
+    Id::Playlists,
+    Id::Tracks,
+    Id::Opening,
+    Id::Queue,
+    Id::Recordings,
+    Id::Unavailable,
+];
+
+thread_local! {
+    static DIALOG: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum UiAction {
+    Import(String),
+    TogglePlaylist(usize),
+    CancelImport(usize),
+    RetryImport(usize),
+    AddOpening(usize),
+    RemoveOpening(usize),
+    MoveOpeningUp(usize),
+    MoveOpeningDown(usize),
+    Shuffle,
+    Resume,
+    PlayPause,
+    Next,
+    Back,
+    Replay,
+    RetryPlayback,
+    Exit,
+    Close,
+    ConnectSpotify,
+    DisconnectSpotify,
+    ConfirmRecording(TrackId, VideoId),
+}
+
+#[derive(Clone)]
+pub struct Rows {
+    len: usize,
+    label: Rc<dyn Fn(usize) -> String>,
+}
+
+impl Rows {
+    pub fn new(len: usize, label: impl Fn(usize) -> String + 'static) -> Self {
+        Self {
+            len: len.min(100_000_000),
+            label: Rc::new(label),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self::new(0, |_| String::new())
+    }
+}
+
+#[derive(Default)]
+pub struct ViewState {
+    pub playlists: Rows,
+    pub tracks: Rows,
+    pub opening: Rows,
+    pub queue: Rows,
+    pub recordings: Rows,
+    pub recording_keys: Rc<Vec<(TrackId, Option<VideoId>)>>,
+    /// Tracks YouTube reported as removed, private or blocked; shown on demand over the queue.
+    pub unavailable: Rows,
+    pub queue_cursor: Option<usize>,
+    pub title: String,
+    pub status: String,
+    pub can_shuffle: bool,
+    pub can_resume: bool,
+    pub can_replay: bool,
+    pub can_next: bool,
+    pub can_back: bool,
+    pub can_play_pause: bool,
+    pub can_retry_playback: bool,
+    pub play_requested: bool,
+    pub playing: bool,
+    pub spotify_configured: bool,
+    pub can_disconnect_spotify: bool,
+}
+
+pub struct Ui {
+    state: Box<WindowState>,
+}
+
+impl Ui {
+    pub fn open(send: impl Fn(UiAction) + 'static) -> Result<Self, HostError> {
+        register_class()?;
+        let mut work_area: RECT = unsafe { std::mem::zeroed() };
+        let (x, y, width, height) = if unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work_area as *mut RECT).cast(), 0)
+        } != 0
+        {
+            let available_width = work_area.right - work_area.left;
+            let available_height = work_area.bottom - work_area.top;
+            let width = available_width.clamp(MIN_WIDTH, 1080);
+            let height = available_height.clamp(MIN_HEIGHT, 760);
+            (
+                work_area.left + (available_width - width).max(0) / 2,
+                work_area.top + (available_height - height).max(0) / 2,
+                width,
+                height,
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT, 1080, 760)
+        };
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                WINDOW_CLASS,
+                w!("YouRandy"),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                x,
+                y,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if window.is_null() {
+            return Err(Error::from_win32());
+        }
+        let controls = match create_controls(window) {
+            Ok(controls) => controls,
+            Err(error) => {
+                unsafe { DestroyWindow(window) };
+                return Err(error);
+            }
+        };
+        let state = Box::new(WindowState {
+            window,
+            controls,
+            rows: RefCell::default(),
+            recording_keys: RefCell::default(),
+            queue_cursor: Cell::new(None),
+            unavailable_count: Cell::new(0),
+            expanded: Cell::new(false),
+            send: Box::new(send),
+        });
+        unsafe {
+            SetWindowLongPtrW(
+                window,
+                GWLP_USERDATA,
+                (&*state as *const WindowState) as isize,
+            )
+        };
+        DIALOG.set(window);
+        state.layout();
+        let mut ui = Self { state };
+        ui.render(&ViewState::default());
+        ui.show();
+        Ok(ui)
+    }
+
+    pub fn is_open(&self) -> bool {
+        unsafe { IsWindow(self.state.window) != 0 }
+    }
+
+    pub fn show(&self) {
+        let window = self.state.window;
+        unsafe {
+            let command = if IsIconic(window) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            ShowWindow(window, command);
+            SetForegroundWindow(window);
+        }
+    }
+
+    pub fn render(&mut self, model: &ViewState) {
+        let state = &self.state;
+        state
+            .recording_keys
+            .replace(Rc::clone(&model.recording_keys));
+        let rows = [
+            &model.playlists,
+            &model.tracks,
+            &model.opening,
+            &model.queue,
+            &model.recordings,
+            &model.unavailable,
+        ];
+        for (index, (id, rows)) in LISTS.into_iter().zip(rows).enumerate() {
+            let list = state[id];
+            let previous = std::mem::replace(&mut state.rows.borrow_mut()[index], rows.clone());
+            if previous.len != rows.len {
+                unsafe { SendMessageW(list, LVM_SETITEMCOUNT, rows.len, LVSICF_NOSCROLL as isize) };
+            }
+            if !Rc::ptr_eq(&previous.label, &rows.label) {
+                unsafe { InvalidateRect(list, null(), 0) };
+            }
+        }
+        if state.unavailable_count.replace(model.unavailable.len) != model.unavailable.len {
+            state.show_unavailable();
+        }
+        if state.queue_cursor.replace(model.queue_cursor) != model.queue_cursor {
+            if let Some(cursor) = model
+                .queue_cursor
+                .filter(|cursor| *cursor < model.queue.len)
+            {
+                unsafe { SendMessageW(state[Id::Queue], LVM_ENSUREVISIBLE, cursor, 0) };
+            }
+        }
+
+        let title = if model.title.is_empty() {
+            "No track selected"
+        } else {
+            &model.title
+        };
+        set_text(state[Id::Title], title);
+        set_text(state[Id::Status], &model.status);
+        set_text(
+            state[Id::PlayPause],
+            if model.play_requested {
+                "Pause"
+            } else {
+                "Play"
+            },
+        );
+        set_text(
+            state[Id::ConnectSpotify],
+            if model.spotify_configured {
+                "Connect Spotify"
+            } else {
+                "Spotify setup"
+            },
+        );
+        for (id, enabled) in [
+            (Id::Shuffle, model.can_shuffle),
+            (Id::Resume, model.can_resume),
+            (Id::Replay, model.can_replay),
+            (Id::PlayPause, model.can_play_pause),
+            (Id::Back, model.can_back),
+            (Id::Next, model.can_next),
+            (Id::RetryPlayback, model.can_retry_playback),
+            (Id::DisconnectSpotify, model.can_disconnect_spotify),
+        ] {
+            unsafe { EnableWindow(state[id], enabled.into()) };
+        }
+    }
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let window = self.state.window;
+        if DIALOG.get() == window {
+            DIALOG.set(null_mut());
+        }
+        unsafe {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            DestroyWindow(window);
+        }
+    }
+}
+
+// IsDialogMessage provides Tab / Shift+Tab navigation for native controls.
+pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -> bool {
+    if !(WM_KEYFIRST..=WM_KEYLAST).contains(&message.message) {
+        return false;
+    }
+    let window = DIALOG.get();
+    if window.is_null() {
+        return false;
+    }
+    let raw = MSG {
+        hwnd: message.hwnd.0,
+        message: message.message,
+        wParam: message.wParam.0,
+        lParam: message.lParam.0,
+        time: message.time,
+        pt: windows_sys::Win32::Foundation::POINT {
+            x: message.pt.x,
+            y: message.pt.y,
+        },
+    };
+    unsafe { IsDialogMessageW(window, &raw) != 0 }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u16)]
+enum Id {
+    Input = 1,
+    Import,
+    ConnectSpotify,
+    DisconnectSpotify,
+    Exit,
+    Playlists,
+    TogglePlaylist,
+    CancelImport,
+    RetryImport,
+    Tracks,
+    AddOpening,
+    Opening,
+    RemoveOpening,
+    MoveOpeningUp,
+    MoveOpeningDown,
+    Queue,
+    Recordings,
+    Video,
+    ConfirmRecording,
+    Shuffle,
+    Resume,
+    Replay,
+    Back,
+    PlayPause,
+    Next,
+    RetryPlayback,
+    Title,
+    Status,
+    InputLabel,
+    PlaylistsLabel,
+    TracksLabel,
+    OpeningLabel,
+    QueueLabel,
+    RecordingsLabel,
+    VideoLabel,
+    RecordingFeedback,
+    ToggleUnavailable,
+    Unavailable,
+    Count,
+}
+
+type Controls = [HWND; Id::Count as usize];
+
+#[derive(Clone, Copy, PartialEq)]
+enum ControlClass {
+    Button,
+    Text,
+    Edit,
+    List,
+}
+
+struct WindowState {
+    window: HWND,
+    controls: Controls,
+    rows: RefCell<[Rows; LISTS.len()]>,
+    recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
+    queue_cursor: Cell<Option<usize>>,
+    unavailable_count: Cell<usize>,
+    /// Whether the unavailable list is expanded over the play queue.
+    expanded: Cell<bool>,
+    send: Box<dyn Fn(UiAction)>,
+}
+
+impl std::ops::Index<Id> for WindowState {
+    type Output = HWND;
+
+    fn index(&self, index: Id) -> &Self::Output {
+        &self.controls[index as usize]
+    }
+}
+
+impl WindowState {
+    fn layout(&self) {
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(self.window, &mut client) };
+        let width = client.right.max(MIN_CLIENT_WIDTH);
+        let height = client.bottom.max(MIN_CLIENT_HEIGHT);
+        let margin = 14;
+        let gap = 12;
+        let half = (width - 2 * margin - gap) / 2;
+        let third = (width - 2 * margin - 2 * gap) / 3;
+        let right = margin + half + gap;
+        let place = |id, x, y, width, height| unsafe {
+            MoveWindow(self[id], x, y, width, height, 1);
+        };
+        let list = |id, x, y, width, height| {
+            place(id, x, y, width, height);
+            let column = width - unsafe { GetSystemMetrics(SM_CXVSCROLL) } - 4;
+            unsafe { SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, column as isize) };
+        };
+        let buttons = |ids: &[Id], x, y, width| {
+            let width = (width - 6 * (ids.len() as i32 - 1)) / ids.len() as i32;
+            for (index, id) in ids.iter().enumerate() {
+                place(*id, x + (width + 6) * index as i32, y, width, 25);
+            }
+        };
+
+        place(Id::InputLabel, margin, 12, half, 20);
+        place(Id::Input, margin, 34, half - 133, 82);
+        for (index, id) in [Id::Import, Id::ConnectSpotify, Id::DisconnectSpotify]
+            .into_iter()
+            .enumerate()
+        {
+            place(id, margin + half - 125, 34 + 28 * index as i32, 125, 26);
+        }
+        place(Id::PlaylistsLabel, right, 12, half, 20);
+        list(Id::Playlists, right, 34, half, 82);
+        buttons(
+            &[Id::TogglePlaylist, Id::CancelImport, Id::RetryImport],
+            right,
+            121,
+            half,
+        );
+
+        for (index, (label, rows)) in [
+            (Id::TracksLabel, Id::Tracks),
+            (Id::OpeningLabel, Id::Opening),
+            (Id::QueueLabel, Id::Queue),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let left = margin + (third + gap) * index as i32;
+            let label_width = if index == 2 { third - 176 } else { third };
+            place(label, left, 155, label_width, 20);
+            list(rows, left, 177, third, height - 411);
+            if index == 2 {
+                place(Id::ToggleUnavailable, left + third - 170, 151, 170, 24);
+                list(Id::Unavailable, left, 177, third, height - 411);
+            }
+        }
+        self.show_unavailable();
+        buttons(&[Id::AddOpening], margin, height - 229, third);
+        buttons(
+            &[Id::RemoveOpening, Id::MoveOpeningUp, Id::MoveOpeningDown],
+            margin + third + gap,
+            height - 229,
+            third,
+        );
+
+        place(Id::RecordingsLabel, margin, height - 194, half, 20);
+        list(Id::Recordings, margin, height - 172, half, 73);
+        place(Id::VideoLabel, right, height - 194, half, 20);
+        place(Id::Video, right, height - 172, half, 25);
+        place(Id::ConfirmRecording, right, height - 140, 139, 25);
+        place(
+            Id::RecordingFeedback,
+            right + 147,
+            height - 140,
+            half - 147,
+            38,
+        );
+
+        place(Id::Title, margin, height - 93, width - 2 * margin, 20);
+        place(Id::Status, margin, height - 71, width - 2 * margin, 34);
+        buttons(
+            &[
+                Id::Shuffle,
+                Id::Resume,
+                Id::Replay,
+                Id::Back,
+                Id::PlayPause,
+                Id::Next,
+                Id::RetryPlayback,
+                Id::Exit,
+            ],
+            margin,
+            height - 33,
+            width - 2 * margin,
+        );
+    }
+
+    /// Swap the play queue and the unavailable list in the third column.
+    fn show_unavailable(&self) {
+        let expanded = self.expanded.get();
+        let (shown, hidden) = if expanded {
+            (Id::Unavailable, Id::Queue)
+        } else {
+            (Id::Queue, Id::Unavailable)
+        };
+        unsafe {
+            ShowWindow(self[hidden], SW_HIDE);
+            ShowWindow(self[shown], SW_SHOW);
+        }
+        let count = self.unavailable_count.get();
+        set_text(
+            self[Id::QueueLabel],
+            if expanded {
+                "Unavailable on YouTube (skipped)"
+            } else {
+                "Play queue"
+            },
+        );
+        set_text(
+            self[Id::ToggleUnavailable],
+            &if expanded {
+                "Show play queue".into()
+            } else {
+                format!("Show unavailable ({count})")
+            },
+        );
+    }
+
+    fn selected(&self, list: Id) -> Option<usize> {
+        let index = unsafe {
+            SendMessageW(
+                self[list],
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            )
+        };
+        usize::try_from(index).ok()
+    }
+
+    fn command(&self, id: u16) -> Option<UiAction> {
+        match id {
+            id if id == Id::Import as u16 => Some(UiAction::Import(get_text(self[Id::Input]))),
+            id if id == Id::TogglePlaylist as u16 => {
+                self.selected(Id::Playlists).map(UiAction::TogglePlaylist)
+            }
+            id if id == Id::CancelImport as u16 => {
+                self.selected(Id::Playlists).map(UiAction::CancelImport)
+            }
+            id if id == Id::RetryImport as u16 => {
+                self.selected(Id::Playlists).map(UiAction::RetryImport)
+            }
+            id if id == Id::AddOpening as u16 => {
+                self.selected(Id::Tracks).map(UiAction::AddOpening)
+            }
+            id if id == Id::RemoveOpening as u16 => {
+                self.selected(Id::Opening).map(UiAction::RemoveOpening)
+            }
+            id if id == Id::MoveOpeningUp as u16 => self.move_opening(-1),
+            id if id == Id::MoveOpeningDown as u16 => self.move_opening(1),
+            id if id == Id::ConfirmRecording as u16 => self.confirm_recording(),
+            id if id == Id::Shuffle as u16 => Some(UiAction::Shuffle),
+            id if id == Id::Resume as u16 => Some(UiAction::Resume),
+            id if id == Id::Replay as u16 => Some(UiAction::Replay),
+            id if id == Id::PlayPause as u16 => Some(UiAction::PlayPause),
+            id if id == Id::Back as u16 => Some(UiAction::Back),
+            id if id == Id::Next as u16 => Some(UiAction::Next),
+            id if id == Id::RetryPlayback as u16 => Some(UiAction::RetryPlayback),
+            id if id == Id::ConnectSpotify as u16 => Some(UiAction::ConnectSpotify),
+            id if id == Id::DisconnectSpotify as u16 => Some(UiAction::DisconnectSpotify),
+            id if id == Id::Exit as u16 => Some(UiAction::Exit),
+            id if id == Id::ToggleUnavailable as u16 => {
+                self.expanded.set(!self.expanded.get());
+                self.show_unavailable();
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn move_opening(&self, direction: isize) -> Option<UiAction> {
+        let index = self.selected(Id::Opening)?;
+        let moved = index.checked_add_signed(direction)?;
+        let list = self[Id::Opening];
+        if moved >= unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) } as usize {
+            return None;
+        }
+        let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+        item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        unsafe { SendMessageW(list, LVM_SETITEMSTATE, index, &item as *const _ as isize) };
+        item.state = item.stateMask;
+        unsafe {
+            SendMessageW(list, LVM_SETITEMSTATE, moved, &item as *const _ as isize);
+            SendMessageW(list, LVM_ENSUREVISIBLE, moved, 0);
+        }
+        Some(if direction < 0 {
+            UiAction::MoveOpeningUp(index)
+        } else {
+            UiAction::MoveOpeningDown(index)
+        })
+    }
+
+    fn confirm_recording(&self) -> Option<UiAction> {
+        let keys = self.recording_keys.borrow();
+        let selected = self
+            .selected(Id::Recordings)
+            .and_then(|index| keys.get(index));
+        let Some((track, candidate)) = selected else {
+            set_text(
+                self[Id::RecordingFeedback],
+                "Select a track or candidate first.",
+            );
+            return None;
+        };
+        let input = get_text(self[Id::Video]);
+        let video = if input.trim().is_empty() {
+            candidate.clone()
+        } else {
+            parse_video(&input).ok()
+        };
+        let Some(video) = video else {
+            set_text(
+                self[Id::RecordingFeedback],
+                "Select a candidate or paste a valid YouTube video link or ID.",
+            );
+            return None;
+        };
+        set_text(self[Id::RecordingFeedback], "");
+        set_text(self[Id::Video], "");
+        Some(UiAction::ConfirmRecording(track.clone(), video))
+    }
+
+    unsafe fn display_row(&self, info: &mut NMLVDISPINFOW) {
+        let item = &mut info.item;
+        if item.mask & LVIF_TEXT == 0 || item.pszText.is_null() || item.cchTextMax <= 0 {
+            return;
+        }
+        let list = LISTS.iter().position(|id| self[*id] == info.hdr.hwndFrom);
+        let rows = list.map(|index| self.rows.borrow()[index].clone());
+        let text = rows
+            .and_then(|rows| {
+                let index = usize::try_from(item.iItem).ok()?;
+                (index < rows.len).then(|| (rows.label)(index))
+            })
+            .unwrap_or_default();
+        let output =
+            unsafe { std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize) };
+        let mut len = 0;
+        for character in text.chars() {
+            if character == '\0' || len + character.len_utf16() >= output.len() {
+                break;
+            }
+            len += character.encode_utf16(&mut output[len..]).len();
+        }
+        output[len] = 0;
+    }
+}
+
+fn register_class() -> Result<(), HostError> {
+    let common = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES,
+    };
+    if unsafe { InitCommonControlsEx(&common) } == 0 {
+        return Err(Error::from_win32());
+    }
+    let mut class: WNDCLASSW = unsafe { std::mem::zeroed() };
+    class.hInstance = unsafe { GetModuleHandleW(null()) };
+    class.lpszClassName = WINDOW_CLASS;
+    class.lpfnWndProc = Some(window_proc);
+    class.hbrBackground = (COLOR_BTNFACE + 1) as _;
+    class.hCursor = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
+    class.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    if unsafe { RegisterClassW(&class) } == 0
+        && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
+    {
+        return Err(Error::from_win32());
+    }
+    Ok(())
+}
+
+fn create_controls(window: HWND) -> Result<Controls, HostError> {
+    use ControlClass::{Button as BUTTON, Edit as EDIT, List as LIST, Text as TEXT};
+
+    const SS_NOPREFIX: u32 = 0x0080;
+    const OWNER_DATA: u32 =
+        LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
+
+    let mut controls = [null_mut(); Id::Count as usize];
+    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+    for (id, class, label, style) in [
+        (
+            Id::InputLabel,
+            TEXT,
+            "Playlist links or IDs (one per line)",
+            0,
+        ),
+        (
+            Id::Input,
+            EDIT,
+            "",
+            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL,
+        ),
+        (Id::Import, BUTTON, "Import playlists", 0),
+        (Id::ConnectSpotify, BUTTON, "Connect Spotify", 0),
+        (Id::DisconnectSpotify, BUTTON, "Disconnect Spotify", 0),
+        (Id::PlaylistsLabel, TEXT, "Playlists and import status", 0),
+        (Id::Playlists, LIST, "", OWNER_DATA),
+        (Id::TogglePlaylist, BUTTON, "Select / Deselect", 0),
+        (Id::CancelImport, BUTTON, "Cancel import", 0),
+        (Id::RetryImport, BUTTON, "Retry import", 0),
+        (Id::TracksLabel, TEXT, "Tracks in selected playlists", 0),
+        (Id::Tracks, LIST, "", OWNER_DATA),
+        (Id::AddOpening, BUTTON, "Add to opening tracks", 0),
+        (Id::OpeningLabel, TEXT, "Opening tracks (in order)", 0),
+        (Id::Opening, LIST, "", OWNER_DATA),
+        (Id::RemoveOpening, BUTTON, "Remove", 0),
+        (Id::MoveOpeningUp, BUTTON, "Move up", 0),
+        (Id::MoveOpeningDown, BUTTON, "Move down", 0),
+        (Id::QueueLabel, TEXT, "Play queue", 0),
+        (Id::Queue, LIST, "", OWNER_DATA),
+        (
+            Id::RecordingsLabel,
+            TEXT,
+            "Spotify tracks needing a recording",
+            0,
+        ),
+        (Id::Recordings, LIST, "", OWNER_DATA),
+        (Id::VideoLabel, TEXT, "Optional YouTube video link or ID", 0),
+        (Id::Video, EDIT, "", ES_AUTOHSCROLL as u32),
+        (Id::ConfirmRecording, BUTTON, "Confirm recording", 0),
+        (Id::RecordingFeedback, TEXT, "", 0),
+        (Id::Title, TEXT, "", 0),
+        (Id::Status, TEXT, "", 0),
+        (Id::Shuffle, BUTTON, "New Shuffle", 0),
+        (Id::Resume, BUTTON, "Resume", 0),
+        (Id::Replay, BUTTON, "Replay this order", 0),
+        (Id::Back, BUTTON, "Back", 0),
+        (Id::PlayPause, BUTTON, "Play", 0),
+        (Id::Next, BUTTON, "Next", 0),
+        (Id::RetryPlayback, BUTTON, "Retry playback", 0),
+        (Id::Exit, BUTTON, "Exit", 0),
+        (Id::ToggleUnavailable, BUTTON, "Show unavailable (0)", 0),
+        (Id::Unavailable, LIST, "", OWNER_DATA),
+    ] {
+        let ex_style = if class == EDIT || class == LIST {
+            WS_EX_CLIENTEDGE
+        } else {
+            0
+        };
+        let style = style
+            | WS_CHILD
+            | WS_VISIBLE
+            | if class == TEXT {
+                SS_NOPREFIX
+            } else {
+                WS_TABSTOP
+            };
+        let class_name = match class {
+            BUTTON => w!("BUTTON"),
+            TEXT => w!("STATIC"),
+            EDIT => w!("EDIT"),
+            LIST => WC_LISTVIEWW,
+        };
+        let control = unsafe {
+            CreateWindowExW(
+                ex_style,
+                class_name,
+                wide(label).as_ptr(),
+                style,
+                0,
+                0,
+                0,
+                0,
+                window,
+                id as usize as _,
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if control.is_null() {
+            return Err(Error::from_win32());
+        }
+        unsafe { SendMessageW(control, WM_SETFONT, font as usize, 0) };
+        if class == LIST {
+            let mut column: LVCOLUMNW = unsafe { std::mem::zeroed() };
+            column.mask = LVCF_WIDTH;
+            column.cx = 180;
+            unsafe {
+                SendMessageW(control, LVM_SETUNICODEFORMAT, 1, 0);
+                SendMessageW(control, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
+                SendMessageW(
+                    control,
+                    LVM_SETEXTENDEDLISTVIEWSTYLE,
+                    0,
+                    (LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP) as isize,
+                );
+            }
+        }
+        controls[id as usize] = control;
+    }
+    Ok(controls)
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    if message == WM_GETMINMAXINFO {
+        let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+        info.ptMinTrackSize.x = MIN_WIDTH;
+        info.ptMinTrackSize.y = MIN_HEIGHT;
+        return 0;
+    }
+    let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const WindowState };
+    let Some(state) = (unsafe { state.as_ref() }) else {
+        return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+    };
+    match message {
+        WM_CLOSE => (state.send)(UiAction::Close),
+        WM_SIZE if wparam != SIZE_MINIMIZED as usize => state.layout(),
+        WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
+            if let Some(action) = state.command(wparam as u16) {
+                (state.send)(action);
+            }
+        }
+        WM_NOTIFY if lparam != 0 => {
+            let header = unsafe { &*(lparam as *const NMHDR) };
+            if header.code == LVN_GETDISPINFOW {
+                // The list view supplies NMLVDISPINFOW for this notification only.
+                unsafe { state.display_row(&mut *(lparam as *mut NMLVDISPINFOW)) };
+            }
+        }
+        _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+    0
+}
+
+fn set_text(window: HWND, value: &str) {
+    unsafe { SetWindowTextW(window, wide(value).as_ptr()) };
+}
+
+fn get_text(window: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(window) };
+    let mut text = vec![0; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(window, text.as_mut_ptr(), text.len() as i32) };
+    String::from_utf16_lossy(&text[..copied as usize])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_window_dispatches_commands_and_can_be_recreated() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+        let rows_requested = Rc::new(Cell::new(0));
+        let observed = Rc::clone(&rows_requested);
+        ui.render(&ViewState {
+            queue: Rows::new(10_000, move |index| {
+                observed.set(observed.get() + 1);
+                format!("Track {index}")
+            }),
+            can_next: true,
+            ..ViewState::default()
+        });
+
+        let queue = ui.state[Id::Queue];
+        let mut label = [0; 20];
+        let mut info: NMLVDISPINFOW = unsafe { std::mem::zeroed() };
+        info.hdr.hwndFrom = queue;
+        info.hdr.code = LVN_GETDISPINFOW;
+        info.item.mask = LVIF_TEXT;
+        info.item.iItem = 9_999;
+        info.item.pszText = label.as_mut_ptr();
+        info.item.cchTextMax = label.len() as i32;
+        assert_eq!(
+            unsafe { SendMessageW(queue, LVM_GETITEMCOUNT, 0, 0) },
+            10_000
+        );
+        unsafe {
+            SendMessageW(
+                ui.state.window,
+                WM_NOTIFY,
+                Id::Queue as usize,
+                &mut info as *mut _ as isize,
+            )
+        };
+        assert_eq!(&label[..11], wide("Track 9999"));
+
+        ui.render(&ViewState {
+            unavailable: Rows::new(2, |index| format!("Gone {index}")),
+            can_next: true,
+            ..ViewState::default()
+        });
+        let toggle = ui.state[Id::ToggleUnavailable];
+        let visible = |id| unsafe { IsWindowVisible(ui.state[id]) } != 0;
+        assert_eq!(get_text(toggle), "Show unavailable (2)");
+        assert!(visible(Id::Queue) && !visible(Id::Unavailable));
+        unsafe { SendMessageW(toggle, BM_CLICK, 0, 0) };
+        assert!(!visible(Id::Queue) && visible(Id::Unavailable));
+        assert_eq!(get_text(toggle), "Show play queue");
+        assert_eq!(
+            unsafe { SendMessageW(ui.state[Id::Unavailable], LVM_GETITEMCOUNT, 0, 0) },
+            2
+        );
+        unsafe { SendMessageW(toggle, BM_CLICK, 0, 0) };
+        assert!(visible(Id::Queue) && !visible(Id::Unavailable));
+
+        unsafe {
+            SendMessageW(ui.state.controls[Id::Next as usize], BM_CLICK, 0, 0);
+            SendMessageW(ui.state.window, WM_CLOSE, 0, 0);
+        }
+        assert!(matches!(receive.try_recv(), Ok(UiAction::Next)));
+        assert!(matches!(receive.try_recv(), Ok(UiAction::Close)));
+        assert!(rows_requested.get() < 10_000);
+        let window = ui.state.window;
+        drop(ui);
+        assert_eq!(unsafe { IsWindow(window) }, 0);
+        assert!(Ui::open(|_| {}).unwrap().is_open());
+    }
+}

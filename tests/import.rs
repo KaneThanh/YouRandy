@@ -1,0 +1,236 @@
+use std::{
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use yourandy::{
+    catalog::*,
+    source::{Source, SourceError},
+};
+
+const P: &str = "PLcatalog_fixture";
+fn p() -> PlaylistId {
+    PlaylistId::YouTube(P.into())
+}
+fn track(n: usize) -> Track {
+    Track {
+        id: TrackId::YouTube(VideoId(format!("{n:011}"))),
+        title: "Same title".into(),
+        duration_ms: None,
+        artists: vec![],
+    }
+}
+#[test]
+fn finite_links_and_provider_namespaces() {
+    for input in [
+        P,
+        &format!("https://www.youtube.com/watch?v=123&list={P}"),
+        &format!("https://music.youtube.com/playlist?list={P}"),
+        &format!("https://youtu.be/aaaaaaaaaaa?list={P}"),
+    ] {
+        assert_eq!(parse_playlist(input).unwrap(), p());
+    }
+    for bad in [
+        "",
+        "https://example.com/playlist?list=PLabc",
+        "https://youtube.com/watch?v=aaaaaaaaaaa",
+        "https://youtube.com.evil.com/playlist?list=PLabc",
+        "https://youtube.com/playlist?list=RDabc",
+        "https://open.spotify.com/track/123",
+        "PL/foo",
+        "--exec",
+    ] {
+        assert!(parse_playlist(bad).is_err(), "{bad}");
+    }
+}
+#[test]
+fn every_selected_listing_must_finish_before_merge() {
+    let q = PlaylistId::YouTube("PLq".into());
+    let first = Listing {
+        id: p(),
+        title: "first".into(),
+        tracks: (0..6000).map(track).collect(),
+        unavailable: 1,
+    };
+    let mut last = Listing {
+        id: q.clone(),
+        title: "second".into(),
+        tracks: (4000..10000).map(track).collect(),
+        unavailable: 0,
+    };
+    let selection = [p(), q, p()];
+    assert!(merge_complete(&selection, std::slice::from_ref(&first)).is_err());
+    assert_eq!(
+        merge_complete(&selection, &[last.clone(), first.clone()]).unwrap(),
+        (0..10000).map(track).collect::<Vec<_>>()
+    );
+    last.tracks.clear();
+    assert_eq!(
+        merge_complete(&selection, &[last.clone(), first])
+            .unwrap()
+            .len(),
+        6000
+    );
+    assert!(merge_complete(&[last.id.clone()], &[last]).is_err());
+}
+fn fixture(script: &str) -> (tempfile::TempDir, Source) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.ps1");
+    std::fs::write(&path, script).unwrap();
+    let exe = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    (
+        dir,
+        Source::with_prefix(
+            exe,
+            vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                path.to_str().unwrap().into(),
+            ],
+        ),
+    )
+}
+const ENTRY: &str = r#"'{"id":"aaaaaaaaaaa","title":"one","duration":5,"playlist_count":2}'
+'{"id":"bbbbbbbbbbb","title":"[Private video]","availability":"private"}'"#;
+const END: &str = r#"'{"end":{"id":"PLcatalog_fixture","title":"fixture","playlist_count":2}}'"#;
+#[test]
+fn staged_worker_output_requires_valid_completion_and_supports_retry() {
+    for tail in [
+        "exit 1",
+        "[Console]::Error.WriteLine('WARNING: Incomplete data received')",
+        "",
+        r#"'{"end":{"id":"PLcatalog_fixture","title":"fixture","playlist_count":9}}'"#,
+    ] {
+        let (_dir, src) = fixture(&format!("{ENTRY}\n{tail}"));
+        assert!(
+            src.list(&p(), &AtomicBool::new(false), |_| {}).is_err(),
+            "{tail}"
+        );
+    }
+    let (_dir, src) = fixture(&format!("{ENTRY}\n{END}"));
+    let mut seen = vec![];
+    let got = src
+        .list(&p(), &AtomicBool::new(false), |n| seen.push(n))
+        .unwrap();
+    assert_eq!(
+        (got.title.as_str(), got.tracks.len(), got.unavailable),
+        ("fixture", 1, 1)
+    );
+    assert_eq!(seen, [1, 2]);
+    let (_dir, src) =
+        fixture(r#"'{"end":{"id":"PLcatalog_fixture","title":"empty","playlist_count":0}}'"#);
+    assert!(src
+        .list(&p(), &AtomicBool::new(false), |_| {})
+        .unwrap()
+        .tracks
+        .is_empty());
+}
+#[test]
+fn cancellation_reaps_a_worker_with_live_descendants() {
+    let (dir,src)=fixture("$child = Start-Process -FilePath powershell -WindowStyle Hidden -ArgumentList '-NoProfile','-Command','Start-Sleep 60' -PassThru\n[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'pid'),[string]$child.Id)\nStart-Sleep 60");
+    let cancel = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| src.list(&p(), &cancel, |_| {}));
+        let start = Instant::now();
+        let pidfile = dir.path().join("pid");
+        while !pidfile.exists() && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        cancel.store(true, Ordering::Release);
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(SourceError::Cancelled)
+        ));
+        let pid = std::fs::read_to_string(pidfile)
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if !h.is_null() {
+                let state = WaitForSingleObject(h, 3000);
+                CloseHandle(h);
+                assert_eq!(state, WAIT_OBJECT_0);
+            }
+        }
+    });
+}
+
+#[test]
+fn fatal_network_and_oversized_output_end_the_job_promptly() {
+    let (_dir, src) =
+        fixture("[Console]::Error.WriteLine('ERROR: Unable to download API page: HTTP Error 429')");
+    assert!(matches!(
+        src.list(&p(), &AtomicBool::new(false), |_| {}),
+        Err(SourceError::Network(_))
+    ));
+    let (_dir, src) = fixture("[Console]::Error.WriteLine('x' * 50000)\nStart-Sleep -Seconds 6");
+    let start = Instant::now();
+    assert!(src.list(&p(), &AtomicBool::new(false), |_| {}).is_err());
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "worker remained alive after a reader failed"
+    );
+}
+
+#[test]
+#[ignore = "requires the official yt-dlp binary at YOURANDY_TEST_EXTRACTOR"]
+fn real_extractor_prints_flat_rows_and_completion() {
+    let exe = PathBuf::from(
+        std::env::var_os("YOURANDY_TEST_EXTRACTOR").expect("Set the test extractor path"),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = dir.path().join("fixture/yt_dlp_plugins/extractor");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("fixture.py"),r#"
+from yt_dlp.extractor.common import InfoExtractor
+class LocalPlaylistIE(InfoExtractor):
+    _VALID_URL = r'https://www\.youtube\.com/playlist\?list=(?P<id>PLcatalog_fixture)'
+    def _real_extract(self, url):
+        item = self.url_result('https://www.youtube.com/watch?v=aaaaaaaaaaa', ie='Youtube', video_id='aaaaaaaaaaa', video_title='Fixture')
+        return self.playlist_result([item], self._match_id(url), 'Synthetic playlist')
+"#).unwrap();
+    let source = Source::with_prefix(
+        exe,
+        vec![
+            "--plugin-dirs".into(),
+            dir.path().to_string_lossy().into(),
+            "--use-extractors".into(),
+            "LocalPlaylist".into(),
+        ],
+    );
+    let got = source.list(&p(), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(
+        (got.title.as_str(), got.tracks.len()),
+        ("Synthetic playlist", 1)
+    );
+    assert_eq!(got.tracks[0].title, "Fixture");
+}
+
+#[test]
+fn successful_page_retry_preserves_the_completed_catalog() {
+    let warning="[Console]::Error.WriteLine('WARNING: [youtube:tab] Incomplete data received. Retrying (1/3)...')";
+    let (_dir, src) = fixture(&format!("{warning}\n{ENTRY}\n{END}"));
+    let rows = src.list(&p(), &AtomicBool::new(false), |_| {}).unwrap();
+    assert_eq!(rows.tracks.len() + rows.unavailable, 2);
+    let exhausted="[Console]::Error.WriteLine('WARNING: Incomplete data received. Giving up after 3 retries')";
+    let (_dir, src) = fixture(&format!("{warning}\n{ENTRY}\n{exhausted}\n{END}"));
+    assert!(src.list(&p(), &AtomicBool::new(false), |_| {}).is_err());
+}
+
+#[test]
+fn finite_music_editorial_lists_and_endless_radio_are_distinct() {
+    let id = "RDCLAK5uy_example";
+    assert_eq!(
+        parse_playlist(&format!("https://music.youtube.com/playlist?list={id}")).unwrap(),
+        PlaylistId::YouTube(id.into())
+    );
+    assert!(parse_playlist("RDAMVMaaaaaaaaaaa").is_err());
+}

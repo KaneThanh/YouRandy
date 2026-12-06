@@ -201,7 +201,7 @@ impl StreamCache {
 /// Media URLs stay valid for hours; refetch older links instead of loading an expired one.
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// YouTube entries after the wanted one that each fetch job also resolves.
-const LOOKAHEAD: usize = 3;
+const LOOKAHEAD: usize = 6;
 const CACHE_CAPACITY: usize = 12;
 
 /// Rows of a list that match its search text, as indices into the full list.
@@ -409,14 +409,16 @@ impl Desktop {
                 if cached {
                     self.streams.insert(video.clone(), now, result.clone());
                 }
-                let waiting = match &mut self.streams.job {
-                    Some(job) if job.attempt == attempt => {
+                let waiting = self.streams.job.as_mut().and_then(|job| {
+                    let current = job.attempt == attempt;
+                    if current {
                         job.pending.retain(|id| *id != video);
                         job.failed |= !cached;
-                        job.waiting.take_if(|(_, id)| *id == video)
                     }
-                    _ => None,
-                };
+                    // A link from an older job still serves the load waiting for that video.
+                    job.waiting
+                        .take_if(|(_, id)| *id == video && (current || result.is_ok()))
+                });
                 match waiting {
                     Some((generation, _)) => {
                         self.complete_stream(generation, result, now, &mut effects)
@@ -459,7 +461,7 @@ impl Desktop {
                         generation,
                         ref error,
                     } if error.may_refresh_stream() => {
-                        self.forget_current_stream();
+                        self.forget_current_stream(generation);
                         Input::Failed {
                             generation,
                             cause: Failure::Expired(error.to_string()),
@@ -473,7 +475,9 @@ impl Desktop {
                 }
             }
             DesktopEvent::PlaybackFailure { generation, cause } => {
-                self.forget_current_stream();
+                if matches!(cause, Failure::Expired(_)) {
+                    self.forget_current_stream(generation);
+                }
                 self.update_session(Input::Failed { generation, cause }, now, &mut effects);
             }
             DesktopEvent::Timer => self.update_session(Input::Timer, now, &mut effects),
@@ -864,7 +868,8 @@ impl Desktop {
                                 }
                                 let waiting = Some((generation, video.clone()));
                                 match &mut self.streams.job {
-                                    Some(job) if job.pending.contains(&video) => {
+                                    // Wait only for the video the extractor is working on; a later one restarts the job with it first.
+                                    Some(job) if job.pending.first() == Some(&video) => {
                                         job.waiting = waiting;
                                     }
                                     job => {
@@ -1111,7 +1116,10 @@ impl Desktop {
     }
 
     /// Drop the playing entry's link after the player refused it, so the retry fetches a new one.
-    fn forget_current_stream(&mut self) {
+    fn forget_current_stream(&mut self, generation: u64) {
+        if self.session.loaded_generation() != Some(generation) {
+            return;
+        }
         // shortcut: only direct YouTube entries are found here; a Spotify entry's cached link is kept, revisit if that path ships.
         if let Some(TrackId::YouTube(video)) = self
             .snapshot()
@@ -1807,10 +1815,11 @@ impl NativeApp<'_> {
                 });
             });
             // Every video gets an answer, so no load waits for one that never comes.
-            if let Err(error) = outcome {
-                send_fetch_failure(&sender, attempt, left, error);
-            } else {
-                sender.event(DesktopEvent::FetchDone { attempt });
+            match outcome {
+                // The owner already moved on; nothing waits for a cancelled job.
+                Err(SourceError::Cancelled) => {}
+                Err(error) => send_fetch_failure(&sender, attempt, left, error),
+                Ok(()) => sender.event(DesktopEvent::FetchDone { attempt }),
             }
         });
         match started {

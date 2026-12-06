@@ -225,6 +225,7 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
         [video('C'), video('A'), video('B')],
         "the new queue fetches its first entry and looks ahead"
     );
+    let shuffled = fetching(&effects, video('C'));
     let saved = Store::open(&database).unwrap().resume().unwrap().unwrap();
     assert_eq!(
         saved
@@ -240,7 +241,15 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
         action(&mut desktop, UiAction::Close, now).as_slice(),
         [DesktopEffect::Close]
     ));
-    // A is in the running job, so Next waits for it instead of starting another extractor.
+    loading(&fetched(
+        &mut desktop,
+        shuffled,
+        video('C'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    // The job is working on A now, so Next waits for it instead of starting another extractor.
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
     assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
     assert_eq!(desktop.view().queue_cursor, Some(1));
@@ -553,7 +562,17 @@ fn removed_videos_are_listed_and_skipped_without_waiting() {
         Err(SourceError::Removed("gone".into())),
         now,
     );
-    fetching(&effects, video('E'));
+    // E is next in the same job, so the skip waits for it without a new extractor.
+    assert!(fetch_of(&effects).is_none());
+    assert_eq!(desktop.view().queue_cursor, Some(4));
+    loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('E'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
 
     let listed = Store::open(&database)
         .unwrap()
@@ -605,7 +624,7 @@ fn numbered_queue(count: usize) -> (tempfile::TempDir, Desktop) {
     )
 }
 
-/// Resume, then deliver entries 0 to 3 from the first job, with `entry_two` as an optional failure for entry 2, and finish it.
+/// Resume, then deliver entries 0 to 6 from the first job, with `entry_two` as an optional failure for entry 2, and finish it.
 fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), SourceError>) {
     let attempt = fetching(&action(desktop, UiAction::Resume, now), numbered(0));
     loading(&fetched(
@@ -616,7 +635,7 @@ fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), 
         now,
     ))
     .unwrap();
-    for index in 1..4 {
+    for index in 1..7 {
         let result = match (index, &entry_two) {
             (2, Err(error)) => Err(error.clone()),
             _ => Ok(numbered_stream(index)),
@@ -642,48 +661,163 @@ fn cold_load_fetches_wanted_video_first_then_lookahead() {
     assert!(!resolves(&effects));
     assert_eq!(
         fetch_of(&effects).unwrap().1,
-        (0..4).map(numbered).collect::<Vec<_>>()
+        (0..7).map(numbered).collect::<Vec<_>>()
     );
 }
 
 #[test]
 fn burst_hits_cache_then_waits_on_running_job() {
-    let (_directory, mut desktop) = numbered_queue(10);
+    let (_directory, mut desktop) = numbered_queue(16);
     let now = Instant::now();
     resume_with_cache(&mut desktop, now, Ok(()));
-    for index in 1..4 {
+    for index in 1..7 {
         let effects = next(&mut desktop, now);
         assert_eq!(loaded_url(&effects), Some(numbered_stream(index).url));
         assert!(fetch_of(&effects).is_none());
     }
     let effects = next(&mut desktop, now);
     assert!(loading(&effects).is_none());
-    let attempt = fetching(&effects, numbered(4));
+    let attempt = fetching(&effects, numbered(7));
     assert_eq!(
         fetch_of(&effects).unwrap().1,
-        (4..8).map(numbered).collect::<Vec<_>>()
-    );
-    let effects = next(&mut desktop, now);
-    assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
-    assert!(
-        loading(&fetched(
-            &mut desktop,
-            attempt,
-            numbered(4),
-            Ok(numbered_stream(4)),
-            now
-        ))
-        .is_none(),
-        "the skipped entry is cached but not loaded"
+        (7..14).map(numbered).collect::<Vec<_>>()
     );
     let effects = fetched(
         &mut desktop,
         attempt,
-        numbered(5),
-        Ok(numbered_stream(5)),
+        numbered(7),
+        Ok(numbered_stream(7)),
         now,
     );
-    assert_eq!(loaded_url(&effects), Some(numbered_stream(5).url));
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(7).url));
+    // The next press wants the video the extractor is working on, so it waits instead of restarting.
+    let effects = next(&mut desktop, now);
+    assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
+    assert!(!cancels_fetch(&effects));
+    let effects = fetched(
+        &mut desktop,
+        attempt,
+        numbered(8),
+        Ok(numbered_stream(8)),
+        now,
+    );
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(8).url));
+}
+
+#[test]
+fn burst_past_in_flight_restarts_with_wanted_first() {
+    let (_directory, mut desktop) = numbered_queue(20);
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    for index in 0..4 {
+        fetched(
+            &mut desktop,
+            attempt,
+            numbered(index),
+            Ok(numbered_stream(index)),
+            now,
+        );
+    }
+    // The job is still working on v4, with v5 and v6 behind it.
+    for _ in 1..4 {
+        loading(&next(&mut desktop, now)).unwrap();
+    }
+    let effects = next(&mut desktop, now);
+    assert!(fetch_of(&effects).is_none(), "v4 is in flight, so wait");
+    let effects = next(&mut desktop, now);
+    let cancel = effects
+        .iter()
+        .position(|effect| matches!(effect, DesktopEffect::CancelFetch))
+        .expect("the job is cancelled");
+    let fetch = effects
+        .iter()
+        .position(|effect| matches!(effect, DesktopEffect::Fetch { .. }))
+        .expect("a new job");
+    assert!(cancel < fetch);
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        (5..12).map(numbered).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn stale_attempt_answer_completes_matching_wait() {
+    let (_directory, mut desktop) = numbered_queue(20);
+    let now = Instant::now();
+    let first = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    fetching(
+        &action(&mut desktop, UiAction::PlayQueueRow(10), now),
+        numbered(10),
+    );
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(0), now);
+    let current = fetching(&effects, numbered(0));
+    assert_ne!(first, current);
+    // The first job's answer for v0 arrives late; the load waiting for v0 takes it.
+    let effects = fetched(
+        &mut desktop,
+        first,
+        numbered(0),
+        Ok(numbered_stream(0)),
+        now,
+    );
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(0).url));
+    // A stale failure does not end a wait that the current job can still answer.
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(15), now);
+    let latest = fetching(&effects, numbered(15));
+    assert!(fetched(
+        &mut desktop,
+        current,
+        numbered(15),
+        Err(SourceError::Network("old".into())),
+        now
+    )
+    .is_empty());
+    let effects = fetched(
+        &mut desktop,
+        latest,
+        numbered(15),
+        Ok(numbered_stream(15)),
+        now,
+    );
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(15).url));
+}
+
+#[test]
+fn old_generation_failure_keeps_current_link() {
+    use yourandy::session::Failure;
+    let (_directory, mut desktop) = numbered_queue(10);
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let old = loading(&fetched(
+        &mut desktop,
+        attempt,
+        numbered(0),
+        Ok(numbered_stream(0)),
+        now,
+    ))
+    .unwrap();
+    for index in 1..7 {
+        fetched(
+            &mut desktop,
+            attempt,
+            numbered(index),
+            Ok(numbered_stream(index)),
+            now,
+        );
+    }
+    loading(&next(&mut desktop, now)).unwrap();
+    // A late refusal for the previous track must not drop the playing track's link.
+    desktop.dispatch(
+        DesktopEvent::PlaybackFailure {
+            generation: old,
+            cause: Failure::Expired("late".into()),
+        },
+        now,
+    );
+    loading(&next(&mut desktop, now)).unwrap();
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), now);
+    assert!(fetch_of(&effects).is_none());
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(1).url));
 }
 
 #[test]
@@ -760,7 +894,7 @@ fn row_click_far_ahead_fetches_row_then_lookahead() {
     assert!(cancels_fetch(&effects));
     assert_eq!(
         fetch_of(&effects).unwrap().1,
-        (50..54).map(numbered).collect::<Vec<_>>()
+        (50..57).map(numbered).collect::<Vec<_>>()
     );
 }
 
@@ -819,9 +953,10 @@ fn search_filters_tracks_and_queue_by_every_word_ignoring_case_and_accents() {
     let view = desktop.view();
     assert_eq!(titles(&view.queue), ["Other song"]);
     assert_eq!(view.queue_cursor, None, "the playing track is filtered out");
-    // B is already in the job that the shuffle started, so the click waits for it.
+    // B is queued behind C in the shuffle's job, so the click restarts the job with B first.
     let effects = action(&mut desktop, UiAction::PlayQueueRow(0), now);
-    assert!(fetch_of(&effects).is_none() && !resolves(&effects));
+    assert!(cancels_fetch(&effects) && !resolves(&effects));
+    fetching(&effects, video('B'));
     assert_eq!(desktop.view().queue_cursor, Some(0));
     assert!(action(&mut desktop, UiAction::PlayQueueRow(1), now).is_empty());
 }

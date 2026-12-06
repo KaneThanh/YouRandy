@@ -11,7 +11,9 @@ use windows_sys::{
         Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, RECT},
         Graphics::Gdi::{GetStockObject, InvalidateRect, COLOR_BTNFACE, DEFAULT_GUI_FONT},
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::*, Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
+        UI::{
+            Controls::*, Input::KeyboardAndMouse::EnableWindow, Shell::*, WindowsAndMessaging::*,
+        },
     },
 };
 
@@ -249,6 +251,7 @@ impl Ui {
             queue_cursor: Cell::new(None),
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
+            dragging: Cell::new(false),
             send: Box::new(send),
         });
         unsafe {
@@ -256,7 +259,13 @@ impl Ui {
                 window,
                 GWLP_USERDATA,
                 (&*state as *const WindowState) as isize,
-            )
+            );
+            SetWindowSubclass(
+                state[Id::Volume],
+                Some(volume_proc),
+                1,
+                &*state as *const WindowState as usize,
+            );
         };
         DIALOG.set(window);
         state.layout();
@@ -328,7 +337,9 @@ impl Ui {
     pub fn render(&mut self, model: &ViewState) {
         let state = &self.state;
         self.set_progress(model.position_ms, model.duration_ms);
-        unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
+        if !state.dragging.get() {
+            unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
+        }
         set_text(state[Id::VolumeLabel], &format!("Volume {}%", model.volume));
         state
             .recording_keys
@@ -534,6 +545,8 @@ struct WindowState {
     unavailable_count: Cell<usize>,
     /// Whether the unavailable list is expanded over the play queue.
     expanded: Cell<bool>,
+    /// The volume thumb is held down: `render` must not move it from the model.
+    dragging: Cell<bool>,
     send: Box<dyn Fn(UiAction)>,
 }
 
@@ -1057,6 +1070,41 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
     Ok(controls)
 }
 
+/// A click on the volume channel puts the thumb under the cursor first, so the
+/// default handling drags it instead of paging toward the cursor.
+unsafe extern "system" fn volume_proc(
+    slider: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _id: usize,
+    state: usize,
+) -> isize {
+    if message == WM_LBUTTONDOWN {
+        let state = unsafe { &*(state as *const WindowState) };
+        state.dragging.set(true);
+        let (mut channel, mut thumb): (RECT, RECT) = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                slider,
+                TBM_GETCHANNELRECT,
+                0,
+                &mut channel as *mut _ as isize,
+            );
+            SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as isize);
+        }
+        let x = lparam as i16 as i32;
+        if x < thumb.left || x >= thumb.right {
+            let span = (channel.right - channel.left).max(1);
+            let percent = ((x - channel.left) * 100 + span / 2) / span;
+            let percent = percent.clamp(0, 100);
+            unsafe { SendMessageW(slider, TBM_SETPOS, 1, percent as isize) };
+            (state.send)(UiAction::SetVolume(percent as u8));
+        }
+    }
+    unsafe { DefSubclassProc(slider, message, wparam, lparam) }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -1075,6 +1123,9 @@ unsafe extern "system" fn window_proc(
     };
     match message {
         WM_HSCROLL if lparam as HWND == state[Id::Volume] => {
+            if wparam as u16 as u32 == TB_ENDTRACK {
+                state.dragging.set(false);
+            }
             let percent = unsafe { SendMessageW(state[Id::Volume], TBM_GETPOS, 0, 0) };
             (state.send)(UiAction::SetVolume(percent as u8));
         }
@@ -1224,6 +1275,72 @@ mod tests {
             SendMessageW(ui.state.window, WM_HSCROLL, 0, slider as isize);
         }
         assert_eq!(receive.try_recv().unwrap(), UiAction::SetVolume(8));
+    }
+
+    fn click(slider: HWND, x: i32) {
+        unsafe { SendMessageW(slider, WM_LBUTTONDOWN, 1, x as isize & 0xffff | 10 << 16) };
+    }
+
+    #[test]
+    fn click_on_channel_sets_volume_at_cursor() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+        let slider = ui.state[Id::Volume];
+        let mut channel: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                slider,
+                TBM_GETCHANNELRECT,
+                0,
+                &mut channel as *mut _ as isize,
+            )
+        };
+        click(slider, channel.left + (channel.right - channel.left) / 4);
+        let pos = unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) };
+        assert!((24..=26).contains(&pos), "pos {pos}");
+        // The default drag may repeat the value; Desktop skips equal volumes.
+        let sent: Vec<_> = receive.try_iter().collect();
+        assert!(!sent.is_empty());
+        for action in sent {
+            let UiAction::SetVolume(sent) = action else {
+                panic!("expected SetVolume")
+            };
+            assert!((24..=26).contains(&sent), "sent {sent}");
+        }
+    }
+
+    #[test]
+    fn render_during_drag_keeps_thumb_under_cursor() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        let slider = ui.state[Id::Volume];
+        let mut channel: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                slider,
+                TBM_GETCHANNELRECT,
+                0,
+                &mut channel as *mut _ as isize,
+            )
+        };
+        click(slider, channel.left + (channel.right - channel.left) / 4);
+        ui.render(&ViewState {
+            volume: 80,
+            ..ViewState::default()
+        });
+        assert!(unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) } < 30);
+        unsafe {
+            SendMessageW(
+                ui.state.window,
+                WM_HSCROLL,
+                TB_ENDTRACK as usize,
+                slider as isize,
+            )
+        };
+        ui.render(&ViewState {
+            volume: 80,
+            ..ViewState::default()
+        });
+        assert_eq!(unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) }, 80);
     }
 
     #[test]

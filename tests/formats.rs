@@ -269,6 +269,70 @@ fn intact_audio_wins_over_a_truncated_encoding() {
     );
 }
 
+fn ids(keys: &[&str]) -> Vec<VideoId> {
+    keys.iter().map(|k| VideoId((*k).into())).collect()
+}
+
+#[test]
+fn batch_reports_missing_ids_as_incomplete() {
+    let (_dir, source) = fixture(
+        r#"
+$urls = 'https://www.youtube.com/watch?v=AAAAAAAAAAA','https://www.youtube.com/watch?v=BBBBBBBBBBB','https://www.youtube.com/watch?v=CCCCCCCCCCC'
+if ($args -notcontains '--ignore-errors' -or (Compare-Object $args[-3..-1] $urls)) { exit 2 }
+'{"id":"AAAAAAAAAAA","formats":[{"format_id":"251","url":"https://media.example/a","acodec":"opus","vcodec":"none","abr":128}]}'
+[Console]::Error.WriteLine('ERROR: [youtube] BBBBBBBBBBB: Video unavailable')
+exit 1
+"#,
+    );
+    let mut seen = std::collections::BTreeMap::new();
+    let result = source.resolve_batch(
+        &ids(&["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]),
+        &AtomicBool::new(false),
+        |id, r| assert!(seen.insert(id.0.clone(), r).is_none()),
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen["AAAAAAAAAAA"].as_ref().unwrap().format_id, "251");
+    assert!(matches!(seen["BBBBBBBBBBB"], Err(SourceError::Removed(_))));
+    assert!(matches!(
+        seen["CCCCCCCCCCC"],
+        Err(SourceError::Incomplete(_))
+    ));
+}
+
+#[test]
+fn batch_cancel_kills_process_tree() {
+    let (media, source) = fixture(
+        r#"
+$child = Start-Process -PassThru -WindowStyle Hidden powershell.exe '-NoProfile -Command Start-Sleep 60'
+Set-Content -Path (Join-Path $PSScriptRoot 'child.pid') -Value $child.Id
+'{"id":"AAAAAAAAAAA","formats":[{"format_id":"251","url":"https://media.example/a","acodec":"opus","vcodec":"none","abr":128}]}'
+Start-Sleep 60
+"#,
+    );
+    let cancel = AtomicBool::new(false);
+    let mut seen = vec![];
+    let result = source.resolve_batch(&ids(&["AAAAAAAAAAA", "BBBBBBBBBBB"]), &cancel, |id, r| {
+        seen.push((id.0.clone(), r.is_ok()));
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    });
+    assert_eq!(result, Err(SourceError::Cancelled));
+    assert_eq!(seen, [("AAAAAAAAAAA".to_owned(), true)]);
+    let pid = std::fs::read_to_string(media._directory.path().join("child.pid")).unwrap();
+    let alive = || {
+        let out = std::process::Command::new("tasklist")
+            .args(["/NH", "/FI", &format!("PID eq {}", pid.trim())])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(pid.trim())
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while alive() {
+        assert!(std::time::Instant::now() < deadline, "grandchild survived");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 struct TestMedia {
     _directory: tempfile::TempDir,
     stop: std::sync::Arc<AtomicBool>,

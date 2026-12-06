@@ -7,7 +7,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::catalog::VideoId;
-use crate::source::{Source, SourceError};
+use crate::source::{error_video_id, Source, SourceError};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AudioTrack {
@@ -167,44 +167,95 @@ impl Source {
         id: &VideoId,
         cancel: &AtomicBool,
     ) -> Result<ResolvedStream, SourceError> {
-        let metadata = self.video_metadata(id, cancel)?;
-        let rows = metadata["formats"]
-            .as_array()
-            .ok_or_else(unsupported_audio)?;
-        let mut formats: Vec<MediaFormat> = rows.iter().map(read_format).collect();
-        let mut selected = choose_format(&formats)?;
+        let mut result = None;
+        self.resolve_batch(std::slice::from_ref(id), cancel, |_, r| result = Some(r))?;
+        result.unwrap_or_else(|| Err(missing_metadata()))
+    }
+
+    /// Resolves several videos in one extractor run and calls `on_each` once per ID as
+    /// results arrive. Returns `Err` only when the whole run fails; IDs not yet reported
+    /// then get no callback.
+    pub fn resolve_batch(
+        &self,
+        ids: &[VideoId],
+        cancel: &AtomicBool,
+        mut on_each: impl FnMut(&VideoId, Result<ResolvedStream, SourceError>),
+    ) -> Result<(), SourceError> {
+        let mut pending = vec![];
+        for id in ids {
+            if id.is_valid() {
+                pending.push(id);
+            } else {
+                on_each(
+                    id,
+                    Err(SourceError::Unsupported("Invalid YouTube video ID".into())),
+                );
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<String> = [
+            "--no-playlist",
+            "--skip-download",
+            "--no-check-formats",
+            "--ignore-errors",
+            "--dump-json",
+            "--",
+        ]
+        .map(String::from)
+        .to_vec();
+        args.extend(
+            pending
+                .iter()
+                .map(|id| format!("https://www.youtube.com/watch?v={}", id.0)),
+        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(async {
-            let client = reqwest::Client::builder()
+        let client = runtime.block_on(async {
+            reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(12))
                 .build()
-                .map_err(|_| SourceError::Tool("Cannot initialize media connection".into()))?;
-            loop {
-                let row = &rows[selected];
-                let mut headers = BTreeMap::new();
-                merge_headers(&mut headers, &metadata["http_headers"])?;
-                merge_headers(&mut headers, &row["http_headers"])?;
-                let stream = ResolvedStream {
-                    format_id: formats[selected].id.clone(),
-                    url: row["url"]
-                        .as_str()
-                        .ok_or_else(unsupported_audio)?
-                        .to_owned(),
-                    headers,
-                };
-                if accessible(&client, &stream, cancel).await? {
-                    return Ok(stream);
-                }
-                formats[selected].playable = false;
-                selected = choose_format(&formats).map_err(|_| {
-                    SourceError::Unavailable(
-                        "The media host refused every eligible audio stream".into(),
-                    )
+                .map_err(|_| SourceError::Tool("Cannot initialize media connection".into()))
+        })?;
+        let mut unattributed = None;
+        // Both callbacks drain the same pending list, so share it through a cell.
+        let pending = std::cell::RefCell::new(pending);
+        let on_each = std::cell::RefCell::new(&mut on_each);
+        let take = |key: &str| {
+            let mut pending = pending.borrow_mut();
+            let at = pending.iter().position(|id| id.0 == key)?;
+            Some(pending.remove(at))
+        };
+        self.run_with(
+            &args,
+            cancel,
+            |row| {
+                let metadata: Value = serde_json::from_str(row).map_err(|_| {
+                    SourceError::Incomplete("Invalid YouTube video metadata".into())
                 })?;
-            }
-        })
+                let Some(id) = metadata["id"].as_str().and_then(take) else {
+                    return Ok(());
+                };
+                match runtime.block_on(stream(&metadata, &client, cancel)) {
+                    Err(SourceError::Cancelled) => Err(SourceError::Cancelled),
+                    result => {
+                        (on_each.borrow_mut())(id, result);
+                        Ok(())
+                    }
+                }
+            },
+            |line, issue| match error_video_id(line).and_then(take) {
+                Some(id) => (on_each.borrow_mut())(id, Err(issue)),
+                None => unattributed = Some(issue),
+            },
+        )?;
+        for id in pending.into_inner() {
+            let cause = unattributed.clone().unwrap_or_else(missing_metadata);
+            (on_each.borrow_mut())(id, Err(cause));
+        }
+        Ok(())
     }
 
     pub(crate) fn video_metadata(
@@ -235,8 +286,46 @@ impl Source {
             metadata = Some(value);
             Ok(())
         })?;
-        metadata.ok_or_else(|| SourceError::Incomplete("Missing YouTube video metadata".into()))
+        metadata.ok_or_else(missing_metadata)
     }
+}
+
+// Choose a format and confirm the host serves it, falling back in quality order.
+async fn stream(
+    metadata: &Value,
+    client: &reqwest::Client,
+    cancel: &AtomicBool,
+) -> Result<ResolvedStream, SourceError> {
+    let rows = metadata["formats"]
+        .as_array()
+        .ok_or_else(unsupported_audio)?;
+    let mut formats: Vec<MediaFormat> = rows.iter().map(read_format).collect();
+    let mut selected = choose_format(&formats)?;
+    loop {
+        let row = &rows[selected];
+        let mut headers = BTreeMap::new();
+        merge_headers(&mut headers, &metadata["http_headers"])?;
+        merge_headers(&mut headers, &row["http_headers"])?;
+        let stream = ResolvedStream {
+            format_id: formats[selected].id.clone(),
+            url: row["url"]
+                .as_str()
+                .ok_or_else(unsupported_audio)?
+                .to_owned(),
+            headers,
+        };
+        if accessible(client, &stream, cancel).await? {
+            return Ok(stream);
+        }
+        formats[selected].playable = false;
+        selected = choose_format(&formats).map_err(|_| {
+            SourceError::Unavailable("The media host refused every eligible audio stream".into())
+        })?;
+    }
+}
+
+fn missing_metadata() -> SourceError {
+    SourceError::Incomplete("Missing YouTube video metadata".into())
 }
 
 // Ask only for the first byte. Some CDNs refuse a signed encoding while accepting

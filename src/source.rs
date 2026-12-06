@@ -27,7 +27,7 @@ use windows_sys::Win32::{
         },
     },
 };
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
     Cancelled,
     Network(String),
@@ -73,8 +73,28 @@ impl Source {
         &self,
         args: &[String],
         cancel: &AtomicBool,
-        mut row: impl FnMut(&str) -> Result<(), SourceError>,
+        row: impl FnMut(&str) -> Result<(), SourceError>,
     ) -> Result<(), SourceError> {
+        let mut failure = None;
+        let status = self.run_with(args, cancel, row, |_, issue| failure = Some(issue))?;
+        if let Some(cause) = failure {
+            return Err(cause);
+        }
+        if !status.success() {
+            return Err(SourceError::Tool(
+                "Media worker exited unsuccessfully".into(),
+            ));
+        }
+        Ok(())
+    }
+    /// Like `run`, but hands each classified stderr line to `on_issue` instead of failing the run.
+    pub(crate) fn run_with(
+        &self,
+        args: &[String],
+        cancel: &AtomicBool,
+        mut row: impl FnMut(&str) -> Result<(), SourceError>,
+        mut on_issue: impl FnMut(&str, SourceError),
+    ) -> Result<std::process::ExitStatus, SourceError> {
         if cancel.load(Ordering::Acquire) {
             return Err(SourceError::Cancelled);
         }
@@ -104,27 +124,27 @@ impl Source {
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         thread::scope(|scope| {
-            let (tx, rx) = mpsc::sync_channel::<Result<String, SourceError>>(8);
+            // A row is a stdout line; an issue is a classified stderr line with its text.
+            type Event = Result<(String, Option<SourceError>), SourceError>;
+            let (tx, rx) = mpsc::sync_channel::<Event>(8);
             let diagnostics = tx.clone();
             let out = scope.spawn(move || {
                 if let Err(e) = read_lines(stdout, 16 * 1024 * 1024, |line| {
-                    tx.send(Ok(line.into())).is_ok()
+                    tx.send(Ok((line.into(), None))).is_ok()
                 }) {
                     let _ = tx.send(Err(e.into()));
                 }
             });
             let err = scope.spawn(move || {
-                let mut failure = None;
                 let read = read_lines(stderr, 32 * 1024, |line| {
                     if let Some(issue) = classify(line) {
-                        failure = Some(issue)
+                        let _ = diagnostics.send(Ok((line.into(), Some(issue))));
                     }
                     true
                 });
                 if let Err(e) = read {
                     let _ = diagnostics.send(Err(e.into()));
                 }
-                failure
             });
             let mut ended = None;
             let mut job = Some(job);
@@ -140,7 +160,8 @@ impl Source {
                         }
                     }
                     match rx.recv_timeout(Duration::from_millis(25)) {
-                        Ok(Ok(line)) => row(&line)?,
+                        Ok(Ok((line, None))) => row(&line)?,
+                        Ok(Ok((line, Some(issue)))) => on_issue(&line, issue),
                         Ok(Err(e)) => return Err(e),
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             if ended.is_some() {
@@ -158,19 +179,10 @@ impl Source {
             let waited = child.wait();
             out.join()
                 .map_err(|_| SourceError::Tool("Worker output reader stopped".into()))?;
-            let stderr_result = err
-                .join()
+            err.join()
                 .map_err(|_| SourceError::Tool("Worker diagnostic reader stopped".into()))?;
             result?;
-            if let Some(cause) = stderr_result {
-                return Err(cause);
-            }
-            if !waited?.success() {
-                return Err(SourceError::Tool(
-                    "Media worker exited unsuccessfully".into(),
-                ));
-            }
-            Ok(())
+            Ok(waited?)
         })
     }
 
@@ -273,6 +285,12 @@ impl Source {
             unavailable,
         })
     }
+}
+/// The video ID in an `ERROR: [youtube] <id>: ...` line.
+pub(crate) fn error_video_id(line: &str) -> Option<&str> {
+    line.strip_prefix("ERROR: [youtube] ")?
+        .split_once(": ")
+        .map(|(id, _)| id)
 }
 fn classify(line: &str) -> Option<SourceError> {
     let line = line.to_ascii_lowercase();
@@ -447,7 +465,20 @@ fn attach_and_resume(job: &OwnedHandle, child: &Child) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify, SourceError};
+    use super::{classify, error_video_id, SourceError};
+
+    #[test]
+    fn error_video_id_reads_id_from_youtube_error_line() {
+        assert_eq!(
+            error_video_id("ERROR: [youtube] dQw4w9WgXcQ: Video unavailable"),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(error_video_id("ERROR: Sign in to watch"), None);
+        assert_eq!(
+            error_video_id("WARNING: [youtube] dQw4w9WgXcQ: retrying"),
+            None
+        );
+    }
 
     #[test]
     fn only_video_specific_errors_mark_a_recording_as_removed() {

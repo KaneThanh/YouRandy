@@ -536,50 +536,56 @@ impl WindowState {
                         Id::QueueSearch
                     };
                     place(search, left, 177, third, 24);
-                    list(rows, left, 205, third, height - 439);
+                    list(rows, left, 205, third, height - 461);
                 }
-                _ => list(rows, left, 177, third, height - 411),
+                _ => list(rows, left, 177, third, height - 433),
             }
             if index == 2 {
                 place(Id::ToggleUnavailable, left + third - 170, 151, 170, 24);
-                list(Id::Unavailable, left, 177, third, height - 411);
+                list(Id::Unavailable, left, 177, third, height - 433);
             }
         }
         self.show_unavailable();
-        buttons(&[Id::AddOpening], margin, height - 229, third);
+        buttons(&[Id::AddOpening], margin, height - 251, third);
         buttons(
             &[Id::RemoveOpening, Id::MoveOpeningUp, Id::MoveOpeningDown],
             margin + third + gap,
-            height - 229,
+            height - 251,
             third,
         );
 
-        place(Id::RecordingsLabel, margin, height - 194, half, 20);
-        list(Id::Recordings, margin, height - 172, half, 73);
-        place(Id::VideoLabel, right, height - 194, half, 20);
-        place(Id::Video, right, height - 172, half, 25);
-        place(Id::ConfirmRecording, right, height - 140, 139, 25);
+        place(Id::RecordingsLabel, margin, height - 216, half, 20);
+        list(Id::Recordings, margin, height - 194, half, 73);
+        place(Id::VideoLabel, right, height - 216, half, 20);
+        place(Id::Video, right, height - 194, half, 25);
+        place(Id::ConfirmRecording, right, height - 162, 139, 25);
         place(
             Id::RecordingFeedback,
             right + 147,
-            height - 140,
+            height - 162,
             half - 147,
             38,
         );
 
-        place(Id::Title, margin, height - 93, width - 2 * margin - 240, 20);
-        place(Id::VolumeLabel, width - margin - 228, height - 93, 82, 20);
-        place(Id::Volume, width - margin - 146, height - 97, 146, 25);
-        place(Id::Elapsed, margin, height - 71, 44, 18);
+        place(
+            Id::Title,
+            margin,
+            height - 115,
+            width - 2 * margin - 240,
+            20,
+        );
+        place(Id::VolumeLabel, width - margin - 228, height - 115, 82, 20);
+        place(Id::Volume, width - margin - 146, height - 119, 146, 25);
+        place(Id::Elapsed, margin, height - 91, 44, 18);
         place(
             Id::Progress,
             margin + 48,
-            height - 69,
+            height - 89,
             width - 2 * margin - 96,
             14,
         );
-        place(Id::Total, width - margin - 44, height - 71, 44, 18);
-        place(Id::Status, margin, height - 51, width - 2 * margin, 18);
+        place(Id::Total, width - margin - 44, height - 91, 44, 18);
+        place(Id::Status, margin, height - 71, width - 2 * margin, 34);
         buttons(
             &[
                 Id::Shuffle,
@@ -1106,6 +1112,61 @@ mod tests {
         ui.set_progress(3_000, None);
         assert_eq!(get_text(ui.state[Id::Total]), "--:--");
         unsafe { assert_eq!(SendMessageW(bar, PBM_GETPOS, 0, 0), 0) };
+    }
+
+    #[test]
+    fn bottom_controls_do_not_overlap_at_minimum_size_and_status_keeps_two_lines() {
+        let ui = Ui::open(|_| {}).unwrap();
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: MIN_CLIENT_WIDTH,
+            bottom: MIN_CLIENT_HEIGHT,
+        };
+        unsafe {
+            AdjustWindowRect(&mut frame, WS_OVERLAPPEDWINDOW, 0);
+            MoveWindow(
+                ui.state.window,
+                0,
+                0,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                1,
+            );
+        }
+        ui.state.layout();
+        let rect = |id| {
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetWindowRect(ui.state[id], &mut rect) };
+            rect
+        };
+        let status = rect(Id::Status);
+        assert!(status.bottom - status.top >= 34);
+        let ids = [
+            Id::Recordings,
+            Id::Video,
+            Id::ConfirmRecording,
+            Id::RecordingFeedback,
+            Id::Title,
+            Id::VolumeLabel,
+            Id::Volume,
+            Id::Elapsed,
+            Id::Progress,
+            Id::Total,
+            Id::Status,
+            Id::Shuffle,
+            Id::Exit,
+        ];
+        for (index, first) in ids.into_iter().enumerate() {
+            for second in ids.into_iter().skip(index + 1) {
+                let (a, b) = (rect(first), rect(second));
+                let apart = a.right <= b.left
+                    || b.right <= a.left
+                    || a.bottom <= b.top
+                    || b.bottom <= a.top;
+                assert!(apart, "{} overlaps {}", first as usize, second as usize);
+            }
+        }
     }
 
     #[test]

@@ -119,12 +119,13 @@ fn saved_links_survive_restart_and_recall_without_importing() {
     drop(desktop);
 
     let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
-    assert!(desktop.view().playlists.is_empty());
+    // Only the Favourites row.
+    assert_eq!(desktop.view().playlists.len(), 1);
     let effects = action(&mut desktop, UiAction::RecallLinks, now);
     assert!(
         matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.iter().map(|link| &link.id).eq([&youtube, &spotify]) && links.iter().all(|link| link.details.is_none()))
     );
-    assert!(desktop.view().playlists.is_empty());
+    assert_eq!(desktop.view().playlists.len(), 1);
 }
 
 fn resolving(effects: Vec<DesktopEffect>, expected: VideoId) -> u64 {
@@ -1283,4 +1284,188 @@ fn progress_resets_on_track_change() {
     // A late event of the previous track is ignored.
     progress(&mut desktop, generation, 9_000, now);
     assert_eq!(desktop.view().position_ms, 0);
+}
+
+/// A desktop with one imported playlist of tracks A to E, its import row, and the database path.
+fn five_tracks(directory: &std::path::Path, now: Instant) -> (Desktop, usize, PlaylistId) {
+    let store = Store::open(&directory.join("favourites.sqlite3")).unwrap();
+    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
+    let p = import(action(&mut desktop, UiAction::Import("PLfive".into()), now));
+    let tracks = "ABCDE"
+        .chars()
+        .map(|c| track(youtube(c), &format!("Song {c}")))
+        .collect();
+    finish(
+        &mut desktop,
+        p.clone(),
+        Ok(listing(p.2.clone(), tracks)),
+        now,
+    );
+    (desktop, p.1, p.2)
+}
+
+fn rows(rows: &yourandy::ui::Rows) -> Vec<String> {
+    (0..rows.len()).map(|i| rows.get(i).unwrap()).collect()
+}
+
+#[test]
+fn favourites_row_shuffles_only_hearted_tracks() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, row, _) = five_tracks(directory.path(), now);
+    let favourites = desktop.view().playlists.get(0).unwrap();
+    assert!(favourites.contains("♥ Favourites (0)"), "{favourites}");
+    // An empty Favourites row cannot be selected.
+    action(&mut desktop, UiAction::TogglePlaylist(0), now);
+    assert!(desktop
+        .view()
+        .playlists
+        .get(0)
+        .unwrap()
+        .starts_with("Unselected"));
+
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(1), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(3), now);
+    let view = desktop.view();
+    assert!((0..5)
+        .map(|i| (view.track_favourite)(i))
+        .eq([false, true, false, true, false]));
+    action(&mut desktop, UiAction::TogglePlaylist(row), now);
+    action(&mut desktop, UiAction::TogglePlaylist(0), now);
+    let view = desktop.view();
+    assert!(view.playlists.get(0).unwrap().contains("♥ Favourites (2)"));
+    assert_eq!(rows(&view.tracks), ["Song B", "Song D"]);
+    assert!(view.can_shuffle);
+
+    action(&mut desktop, UiAction::Shuffle, now);
+    let saved = desktop.snapshot().unwrap();
+    assert_eq!(saved.playlists, [PlaylistId::Favourites]);
+    let mut queued: Vec<_> = saved.entries.iter().map(|e| e.id.clone()).collect();
+    queued.sort();
+    assert_eq!(queued, [youtube('B'), youtube('D')]);
+}
+
+#[test]
+fn favourites_row_counts_listens_like_any_track() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, row, playlist) = five_tracks(directory.path(), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(0), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(2), now);
+    action(&mut desktop, UiAction::TogglePlaylist(row), now);
+    action(&mut desktop, UiAction::TogglePlaylist(0), now);
+    let effects = action(&mut desktop, UiAction::Shuffle, now);
+    let (attempt, videos) = fetch_of(&effects).unwrap();
+    let first = videos[0].clone();
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        first.clone(),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    action(&mut desktop, UiAction::Next, now + Duration::from_secs(6));
+
+    let store = Store::open(&directory.path().join("favourites.sqlite3")).unwrap();
+    let counts: Vec<_> = store
+        .weighted_tracks(&[playlist])
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.id, t.heard_count))
+        .collect();
+    for (id, count) in counts {
+        assert_eq!(
+            count,
+            u64::from(id == TrackId::YouTube(first.clone())),
+            "{id:?}"
+        );
+    }
+}
+
+#[test]
+fn heart_on_filtered_track_row_toggles_that_track() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, _) = five_tracks(directory.path(), now);
+    action(&mut desktop, UiAction::SearchTracks("song d".into()), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(0), now);
+    let view = desktop.view();
+    assert!((view.track_favourite)(0));
+    assert!(view.playlists.get(0).unwrap().contains("♥ Favourites (1)"));
+    action(&mut desktop, UiAction::SearchTracks(String::new()), now);
+    let view = desktop.view();
+    assert!((0..5)
+        .map(|i| (view.track_favourite)(i))
+        .eq([false, false, false, true, false]));
+
+    action(&mut desktop, UiAction::Shuffle, now);
+    action(&mut desktop, UiAction::SearchQueue("song b".into()), now);
+    action(&mut desktop, UiAction::ToggleFavouriteQueueRow(0), now);
+    let view = desktop.view();
+    assert!((view.queue_favourite)(0));
+    action(&mut desktop, UiAction::SearchQueue(String::new()), now);
+    let view = desktop.view();
+    let hearted: Vec<_> = desktop
+        .snapshot()
+        .unwrap()
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| (view.queue_favourite)(*i))
+        .map(|(_, e)| e.id.clone())
+        .collect();
+    assert_eq!(hearted.len(), 2);
+    assert!(hearted.contains(&youtube('B')) && hearted.contains(&youtube('D')));
+}
+
+#[test]
+fn open_on_youtube_emits_watch_url() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&directory.path().join("open.sqlite3")).unwrap();
+    let playlist = PlaylistId::YouTube("PLopen".into());
+    let id = TrackId::YouTube(VideoId("abcdefghijk".into()));
+    store
+        .save_listing(&listing(
+            playlist.clone(),
+            vec![track(id.clone(), "Open me")],
+        ))
+        .unwrap();
+    store
+        .replace_session(&[playlist], &[id.clone()], 0)
+        .unwrap();
+    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
+    let now = Instant::now();
+    let view = desktop.view();
+    assert!(view.can_open_youtube && view.can_favourite && !view.favourite);
+    let effects = action(&mut desktop, UiAction::OpenOnYouTube, now);
+    assert!(matches!(effects.as_slice(),
+        [DesktopEffect::OpenUrl(url)] if url == "https://www.youtube.com/watch?v=abcdefghijk"));
+    action(&mut desktop, UiAction::ToggleFavourite, now);
+    assert!(desktop.view().favourite);
+    assert!((desktop.view().queue_favourite)(0));
+}
+
+#[test]
+fn open_on_youtube_disabled_without_video() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&directory.path().join("spotify.sqlite3")).unwrap();
+    let account = "fixture-account";
+    let playlist = PlaylistId::Spotify("01AAAAAAAAAAAAAAAAAAAA".into());
+    let id = TrackId::Spotify("unmatched".into());
+    store
+        .save_spotify_listing(
+            account,
+            &listing(playlist.clone(), vec![track(id.clone(), "No match")]),
+        )
+        .unwrap();
+    store.replace_session(&[playlist], &[id], 0).unwrap();
+    let mut desktop =
+        Desktop::new(store, Recordings::with_fixture_account(account.into())).unwrap();
+    assert!(!desktop.view().can_open_youtube);
+    assert!(action(&mut desktop, UiAction::OpenOnYouTube, Instant::now()).is_empty());
 }

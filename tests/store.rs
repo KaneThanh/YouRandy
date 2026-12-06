@@ -230,13 +230,13 @@ fn opening_a_future_schema_leaves_the_version_untouched() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 5).unwrap();
+    connection.pragma_update(None, "user_version", 6).unwrap();
     assert!(Store::open(&path).is_err());
     assert_eq!(
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        5
+        6
     );
 }
 
@@ -367,4 +367,107 @@ fn missing_recording_enters_review_only_if_it_is_still_the_selected_video() {
         db.recording_match("two", &song).unwrap(),
         Some(StoredMatch::Automatic(replacement))
     );
+}
+
+#[test]
+fn schema_v4_upgrades_to_v5_with_empty_favourites() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("version-four.sqlite");
+    let old = Connection::open(&path).unwrap();
+    old.execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    // The version 2 to 4 migrations as they shipped.
+    old.execute_batch(
+        "CREATE TABLE spotify_account (
+            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+            account TEXT NOT NULL CHECK (length(account)>0)
+         );
+         ALTER TABLE recording_matches ADD COLUMN candidates TEXT;
+         CREATE TABLE unavailable_tracks (
+            provider INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            detected_at INTEGER NOT NULL,
+            PRIMARY KEY (provider,id),
+            FOREIGN KEY (provider,id) REFERENCES tracks ON DELETE CASCADE
+         ) WITHOUT ROWID;
+         CREATE TABLE playlist_history (
+            provider INTEGER NOT NULL CHECK (provider IN (0,1)),
+            id TEXT NOT NULL,
+            PRIMARY KEY (provider,id)
+         ) WITHOUT ROWID;
+         CREATE TABLE player_settings (
+            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+            volume INTEGER NOT NULL CHECK (volume BETWEEN 0 AND 100)
+         );
+         INSERT INTO player_settings VALUES (1,100);
+         PRAGMA user_version = 4;
+         INSERT INTO playlists VALUES (0,'playlist','My playlist',0);
+         INSERT INTO tracks(provider,id,title,artists) VALUES (0,'first______','first','[]');
+         INSERT INTO sessions DEFAULT VALUES;
+         INSERT INTO session_playlists VALUES (1,0,0,'playlist');
+         INSERT INTO entries(session_id,ordinal,provider,track_id,pinned)
+            VALUES (1,0,0,'first______',0);",
+    )
+    .unwrap();
+    drop(old);
+    let list = listing();
+    let ids: Vec<_> = list.tracks.iter().map(|t| t.id.clone()).collect();
+
+    let mut db = Store::open(&path).unwrap();
+    let version = Connection::open(&path)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    assert!(db.favourites().unwrap().is_empty());
+    let saved = db.resume().unwrap().unwrap();
+    assert_eq!(saved.playlists, [list.id.clone()]);
+    assert_eq!(saved.entries[0].id, ids[0]);
+    db.save_listing(&list).unwrap();
+    // A Favourites session round-trips through the saved snapshot.
+    db.set_favourite(&ids[1], true).unwrap();
+    assert_eq!(
+        db.weighted_tracks(&[PlaylistId::Favourites])
+            .unwrap()
+            .iter()
+            .map(|t| t.id.clone())
+            .collect::<Vec<_>>(),
+        [ids[1].clone()]
+    );
+    let playlists = [PlaylistId::Favourites, list.id.clone()];
+    db.replace_session(&playlists, &ids, 0).unwrap();
+    drop(db);
+    assert_eq!(
+        Store::open(&path)
+            .unwrap()
+            .resume()
+            .unwrap()
+            .unwrap()
+            .playlists,
+        playlists
+    );
+}
+
+#[test]
+fn favourite_toggle_persists_across_reopen() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("favourites.sqlite");
+    let list = listing();
+    let first = list.tracks[0].id.clone();
+    let second = list.tracks[1].id.clone();
+    {
+        let mut db = Store::open(&path).unwrap();
+        db.save_listing(&list).unwrap();
+        db.set_favourite(&second, true).unwrap();
+        db.set_favourite(&first, true).unwrap();
+        db.set_favourite(&first, true).unwrap();
+    }
+    let db = Store::open(&path).unwrap();
+    assert!(db.is_favourite(&first).unwrap() && db.is_favourite(&second).unwrap());
+    assert_eq!(db.favourites().unwrap().len(), 2);
+    db.set_favourite(&second, false).unwrap();
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    assert!(!db.is_favourite(&second).unwrap());
+    assert_eq!(db.favourites().unwrap(), [first]);
 }

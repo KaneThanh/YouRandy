@@ -85,20 +85,28 @@ fn playlist_key(id: &PlaylistId) -> (i64, &str) {
     match id {
         PlaylistId::YouTube(id) => (0, id),
         PlaylistId::Spotify(id) => (1, id),
+        // Only session_playlists accepts provider 2; the other tables check for 0 or 1.
+        PlaylistId::Favourites => (2, ""),
     }
 }
 fn playlist_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistId> {
     let id = row.get(1)?;
-    Ok(if row.get::<_, i64>(0)? == 0 {
-        PlaylistId::YouTube(id)
-    } else {
-        PlaylistId::Spotify(id)
+    Ok(match row.get::<_, i64>(0)? {
+        0 => PlaylistId::YouTube(id),
+        2 => PlaylistId::Favourites,
+        _ => PlaylistId::Spotify(id),
     })
 }
 fn track_key(id: &TrackId) -> (i64, &str) {
     match id {
         TrackId::YouTube(id) => (0, &id.0),
         TrackId::Spotify(id) => (1, id),
+    }
+}
+fn favourite_key(id: &TrackId) -> (&'static str, &str) {
+    match id {
+        TrackId::YouTube(id) => ("youtube", &id.0),
+        TrackId::Spotify(id) => ("spotify", id),
     }
 }
 fn track_id(provider: i64, id: String) -> TrackId {
@@ -126,7 +134,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=4 => (),
+            1..=5 => (),
             _ => return Err(StoreError::Invalid("Unsupported YouRandy database version")),
         }
         if version < 2 {
@@ -167,6 +175,29 @@ impl Store {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            // Saved sessions may name the local Favourites list (provider 2), which has no playlists row.
+            tx.execute_batch(
+                "CREATE TABLE favourites (
+                    provider TEXT NOT NULL,
+                    id TEXT NOT NULL,
+                    added_at INTEGER NOT NULL,
+                    PRIMARY KEY (provider, id)
+                 ) WITHOUT ROWID;
+                 CREATE TABLE session_playlists_v5 (
+                    session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+                    ordinal INTEGER NOT NULL,
+                    provider INTEGER NOT NULL CHECK (provider IN (0,1,2)),
+                    playlist_id TEXT NOT NULL,
+                    PRIMARY KEY (session_id,ordinal),
+                    UNIQUE (session_id,provider,playlist_id)
+                 );
+                 INSERT INTO session_playlists_v5 SELECT * FROM session_playlists;
+                 DROP TABLE session_playlists;
+                 ALTER TABLE session_playlists_v5 RENAME TO session_playlists;
+                 PRAGMA user_version = 5;",
+            )?;
+        }
         tx.commit()?;
         Ok(Self { db })
     }
@@ -185,6 +216,41 @@ impl Store {
             [percent],
         )?;
         Ok(())
+    }
+
+    pub fn set_favourite(&self, track: &TrackId, on: bool) -> Result<()> {
+        let (provider, id) = favourite_key(track);
+        let sql = if on {
+            "INSERT INTO favourites(provider, id, added_at) VALUES (?1, ?2, unixepoch())
+             ON CONFLICT(provider, id) DO NOTHING"
+        } else {
+            "DELETE FROM favourites WHERE provider=?1 AND id=?2"
+        };
+        self.db.execute(sql, (provider, id))?;
+        Ok(())
+    }
+
+    pub fn is_favourite(&self, track: &TrackId) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM favourites WHERE provider=?1 AND id=?2)",
+            favourite_key(track),
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Hearted tracks, oldest first.
+    pub fn favourites(&self) -> Result<Vec<TrackId>> {
+        let mut query = self
+            .db
+            .prepare("SELECT provider, id FROM favourites ORDER BY added_at, provider, id")?;
+        let rows = query.query_map([], |row| {
+            let id = row.get(1)?;
+            Ok(match row.get::<_, String>(0)?.as_str() {
+                "youtube" => TrackId::YouTube(VideoId(id)),
+                _ => TrackId::Spotify(id),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn remember_playlists(&mut self, ids: &[PlaylistId]) -> Result<()> {
@@ -378,8 +444,19 @@ impl Store {
                 LEFT JOIN tracks t ON (m.provider,m.track_id)=(t.provider,t.id)
                 WHERE (p.provider,p.id)=(?1,?2) ORDER BY m.ordinal",
         )?;
+        let mut favourites = tx.prepare(
+            "SELECT t.provider,t.id,t.heard_count FROM favourites f
+                JOIN tracks t ON t.provider=(CASE f.provider WHEN 'youtube' THEN 0 ELSE 1 END) AND t.id=f.id
+                ORDER BY f.added_at, f.provider, f.id",
+        )?;
         for playlist in selected.iter().filter(|id| visited.insert(*id)) {
-            let mut rows = query.query(playlist_key(playlist))?;
+            let mut rows = match playlist {
+                // The local list is always complete, even when empty.
+                PlaylistId::Favourites => favourites.query([])?,
+                PlaylistId::YouTube(_) | PlaylistId::Spotify(_) => {
+                    query.query(playlist_key(playlist))?
+                }
+            };
             let mut found = false;
             while let Some(row) = rows.next()? {
                 found = true;
@@ -393,7 +470,7 @@ impl Store {
                     }
                 }
             }
-            if !found {
+            if !found && *playlist != PlaylistId::Favourites {
                 return Err(StoreError::Invalid(
                     "A selected playlist has not finished importing",
                 ));
@@ -680,6 +757,7 @@ fn clear_spotify_catalog(db: &Connection) -> Result<()> {
          DELETE FROM playlists WHERE provider = 1;
          DELETE FROM playlist_history WHERE provider = 1;
          DELETE FROM membership WHERE provider = 1;
+         DELETE FROM favourites WHERE provider = 'spotify';
          DELETE FROM tracks WHERE provider = 1;
          DELETE FROM spotify_account;",
     )?;

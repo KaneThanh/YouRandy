@@ -29,6 +29,8 @@ const MIN_WIDTH: i32 = 930;
 const MIN_HEIGHT: i32 = 655;
 const MIN_CLIENT_WIDTH: i32 = 900;
 const MIN_CLIENT_HEIGHT: i32 = 610;
+/// The heart column of the track and queue lists.
+const HEART_WIDTH: i32 = 26;
 const LISTS: [Id; 6] = [
     Id::Playlists,
     Id::Tracks,
@@ -71,6 +73,13 @@ pub enum UiAction {
     SearchTracks(String),
     /// Search text for "Play queue".
     SearchQueue(String),
+    /// Heart or unheart the current queue entry.
+    ToggleFavourite,
+    /// Heart or unheart a visible row of "Tracks in selected playlists".
+    ToggleFavouriteTrack(usize),
+    /// Heart or unheart a visible row of "Play queue".
+    ToggleFavouriteQueueRow(usize),
+    OpenOnYouTube,
 }
 
 #[derive(Clone)]
@@ -106,7 +115,6 @@ impl Default for Rows {
     }
 }
 
-#[derive(Default)]
 pub struct ViewState {
     pub volume: u8,
     pub position_ms: u64,
@@ -134,6 +142,50 @@ pub struct ViewState {
     pub playing: bool,
     pub spotify_configured: bool,
     pub can_disconnect_spotify: bool,
+    /// Whether each visible row of `tracks` and of `queue` is a favourite.
+    pub track_favourite: Rc<dyn Fn(usize) -> bool>,
+    pub queue_favourite: Rc<dyn Fn(usize) -> bool>,
+    /// Whether the current entry is a favourite.
+    pub favourite: bool,
+    pub can_favourite: bool,
+    pub can_open_youtube: bool,
+}
+
+// Written out because `Rc<dyn Fn>` has no `Default`.
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            volume: 0,
+            position_ms: 0,
+            duration_ms: None,
+            playlists: Rows::default(),
+            tracks: Rows::default(),
+            opening: Rows::default(),
+            queue: Rows::default(),
+            recordings: Rows::default(),
+            recording_keys: Rc::default(),
+            unavailable: Rows::default(),
+            queue_cursor: None,
+            title: String::new(),
+            status: String::new(),
+            can_shuffle: false,
+            can_resume: false,
+            can_replay: false,
+            can_next: false,
+            can_back: false,
+            can_play_pause: false,
+            can_retry_playback: false,
+            play_requested: false,
+            playing: false,
+            spotify_configured: false,
+            can_disconnect_spotify: false,
+            track_favourite: Rc::new(|_| false),
+            queue_favourite: Rc::new(|_| false),
+            favourite: false,
+            can_favourite: false,
+            can_open_youtube: false,
+        }
+    }
 }
 
 pub struct Ui {
@@ -192,6 +244,7 @@ impl Ui {
             controls,
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
+            hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
             unavailable_count: Cell::new(0),
@@ -280,6 +333,17 @@ impl Ui {
         state
             .recording_keys
             .replace(Rc::clone(&model.recording_keys));
+        let hearts = [&model.track_favourite, &model.queue_favourite].map(Rc::clone);
+        let previous = state.hearts.replace(hearts);
+        for (id, (old, new)) in [Id::Tracks, Id::Queue].into_iter().zip(
+            previous
+                .iter()
+                .zip([&model.track_favourite, &model.queue_favourite]),
+        ) {
+            if !Rc::ptr_eq(old, new) {
+                unsafe { InvalidateRect(state[id], null(), 0) };
+            }
+        }
         let rows = [
             &model.playlists,
             &model.tracks,
@@ -316,6 +380,10 @@ impl Ui {
             &model.title
         };
         set_text(state[Id::Title], title);
+        set_text(
+            state[Id::Favourite],
+            if model.favourite { "♥" } else { "♡" },
+        );
         set_text(state[Id::Status], &model.status);
         set_text(
             state[Id::PlayPause],
@@ -342,6 +410,8 @@ impl Ui {
             (Id::Next, model.can_next),
             (Id::RetryPlayback, model.can_retry_playback),
             (Id::DisconnectSpotify, model.can_disconnect_spotify),
+            (Id::Favourite, model.can_favourite),
+            (Id::OpenYouTube, model.can_open_youtube),
         ] {
             unsafe { EnableWindow(state[id], enabled.into()) };
         }
@@ -434,6 +504,8 @@ enum Id {
     Total,
     RecallLinks,
     SavedPlaylists,
+    Favourite,
+    OpenYouTube,
     Count,
 }
 
@@ -455,6 +527,8 @@ struct WindowState {
     controls: Controls,
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
+    /// `ViewState::track_favourite` and `queue_favourite`, for the heart column.
+    hearts: RefCell<[Rc<dyn Fn(usize) -> bool>; 2]>,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
     unavailable_count: Cell<usize>,
@@ -488,7 +562,19 @@ impl WindowState {
         let list = |id, x, y, width, height| {
             place(id, x, y, width, height);
             let column = width - unsafe { GetSystemMetrics(SM_CXVSCROLL) } - 4;
-            unsafe { SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, column as isize) };
+            if matches!(id, Id::Tracks | Id::Queue) {
+                unsafe {
+                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, HEART_WIDTH as isize);
+                    SendMessageW(
+                        self[id],
+                        LVM_SETCOLUMNWIDTH,
+                        1,
+                        (column - HEART_WIDTH) as isize,
+                    );
+                }
+            } else {
+                unsafe { SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, column as isize) };
+            }
         };
         let buttons = |ids: &[Id], x, y, width| {
             let width = (width - 6 * (ids.len() as i32 - 1)) / ids.len() as i32;
@@ -571,9 +657,11 @@ impl WindowState {
             Id::Title,
             margin,
             height - 115,
-            width - 2 * margin - 240,
+            width - 2 * margin - 392,
             20,
         );
+        place(Id::Favourite, width - margin - 380, height - 119, 30, 25);
+        place(Id::OpenYouTube, width - margin - 344, height - 119, 110, 25);
         place(Id::VolumeLabel, width - margin - 228, height - 115, 82, 20);
         place(Id::Volume, width - margin - 146, height - 119, 146, 25);
         place(Id::Elapsed, margin, height - 91, 44, 18);
@@ -683,6 +771,8 @@ impl WindowState {
             id if id == Id::ConnectSpotify as u16 => Some(UiAction::ConnectSpotify),
             id if id == Id::DisconnectSpotify as u16 => Some(UiAction::DisconnectSpotify),
             id if id == Id::Exit as u16 => Some(UiAction::Exit),
+            id if id == Id::Favourite as u16 => Some(UiAction::ToggleFavourite),
+            id if id == Id::OpenYouTube as u16 => Some(UiAction::OpenOnYouTube),
             id if id == Id::ToggleUnavailable as u16 => {
                 self.expanded.set(!self.expanded.get());
                 self.show_unavailable();
@@ -751,10 +841,20 @@ impl WindowState {
         }
         let list = LISTS.iter().position(|id| self[*id] == info.hdr.hwndFrom);
         let rows = list.map(|index| self.rows.borrow()[index].clone());
+        // Tracks and the queue show a heart in column 0 and the title in column 1.
+        let heart = match list.map(|index| LISTS[index]) {
+            Some(Id::Tracks) => Some(0),
+            Some(Id::Queue) => Some(1),
+            _ => None,
+        };
         let text = rows
             .and_then(|rows| {
                 let index = usize::try_from(item.iItem).ok()?;
-                (index < rows.len).then(|| (rows.label)(index))
+                (index < rows.len).then(|| match (heart, item.iSubItem) {
+                    (Some(heart), 0) if (self.hearts.borrow()[heart])(index) => "♥".into(),
+                    (Some(_), 0) => "♡".into(),
+                    _ => (rows.label)(index),
+                })
             })
             .unwrap_or_default();
         let output =
@@ -870,6 +970,8 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Unavailable, LIST, "", OWNER_DATA),
         (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32),
         (Id::QueueSearch, EDIT, "", ES_AUTOHSCROLL as u32),
+        (Id::Favourite, BUTTON, "♡", 0),
+        (Id::OpenYouTube, BUTTON, "Open on YouTube", 0),
     ] {
         let ex_style = if class == EDIT || class == LIST {
             WS_EX_CLIENTEDGE
@@ -928,6 +1030,9 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             unsafe {
                 SendMessageW(control, LVM_SETUNICODEFORMAT, 1, 0);
                 SendMessageW(control, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
+                if matches!(id, Id::Tracks | Id::Queue) {
+                    SendMessageW(control, LVM_INSERTCOLUMNW, 1, &column as *const _ as isize);
+                }
                 SendMessageW(
                     control,
                     LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -1021,10 +1126,33 @@ unsafe extern "system" fn window_proc(
             if header.code == LVN_GETDISPINFOW {
                 // The list view supplies NMLVDISPINFOW for this notification only.
                 unsafe { state.display_row(&mut *(lparam as *mut NMLVDISPINFOW)) };
-            } else if header.code == NM_CLICK && header.hwndFrom == state[Id::Queue] {
+            } else if header.code == NM_CLICK {
+                // Hit-test the click, since NM_CLICK fills iSubItem only in some list view versions.
                 let click = unsafe { &*(lparam as *const NMITEMACTIVATE) };
-                if let Ok(row) = usize::try_from(click.iItem) {
-                    (state.send)(UiAction::PlayQueueRow(row));
+                let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
+                hit.pt = click.ptAction;
+                unsafe {
+                    SendMessageW(
+                        header.hwndFrom,
+                        LVM_SUBITEMHITTEST,
+                        0,
+                        &mut hit as *mut _ as isize,
+                    )
+                };
+                let action = match usize::try_from(hit.iItem) {
+                    Ok(row) if header.hwndFrom == state[Id::Queue] && hit.iSubItem == 0 => {
+                        Some(UiAction::ToggleFavouriteQueueRow(row))
+                    }
+                    Ok(row) if header.hwndFrom == state[Id::Queue] => {
+                        Some(UiAction::PlayQueueRow(row))
+                    }
+                    Ok(row) if header.hwndFrom == state[Id::Tracks] && hit.iSubItem == 0 => {
+                        Some(UiAction::ToggleFavouriteTrack(row))
+                    }
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    (state.send)(action);
                 }
             }
         }
@@ -1148,6 +1276,8 @@ mod tests {
             Id::ConfirmRecording,
             Id::RecordingFeedback,
             Id::Title,
+            Id::Favourite,
+            Id::OpenYouTube,
             Id::VolumeLabel,
             Id::Volume,
             Id::Elapsed,
@@ -1197,33 +1327,44 @@ mod tests {
             unsafe { SendMessageW(queue, LVM_GETITEMCOUNT, 0, 0) },
             10_000
         );
-        unsafe {
+        let mut notify = |column| unsafe {
+            info.item.iSubItem = column;
             SendMessageW(
                 ui.state.window,
                 WM_NOTIFY,
                 Id::Queue as usize,
                 &mut info as *mut _ as isize,
-            )
-        };
-        assert_eq!(&label[..11], wide("Track 9999"));
-
-        let mut row: RECT = unsafe { std::mem::zeroed() };
-        row.left = LVIR_LABEL as i32;
-        unsafe {
-            assert_ne!(
-                SendMessageW(queue, LVM_GETITEMRECT, 2, &mut row as *mut _ as isize),
-                0
             );
-            let point = (((row.top + row.bottom) / 2) << 16 | (row.left + 3)) as isize;
-            // The list view can pump mouse-up itself while checking for a drag.
-            PostMessageW(queue, WM_LBUTTONUP, 0, point);
-            SendMessageW(queue, WM_LBUTTONDOWN, 1, point);
-            let mut message = std::mem::zeroed();
-            if PeekMessageW(&mut message, queue, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) != 0 {
-                DispatchMessageW(&message);
+        };
+        notify(1);
+        assert_eq!(&label[..11], wide("Track 9999"));
+        notify(0);
+        assert_eq!(&label[..2], wide("♡"));
+
+        let click = |column: i32| {
+            let mut row: RECT = unsafe { std::mem::zeroed() };
+            row.top = column;
+            row.left = LVIR_LABEL as i32;
+            unsafe {
+                assert_ne!(
+                    SendMessageW(queue, LVM_GETSUBITEMRECT, 2, &mut row as *mut _ as isize),
+                    0
+                );
+                let point = (((row.top + row.bottom) / 2) << 16 | (row.left + 3)) as isize;
+                // The list view can pump mouse-up itself while checking for a drag.
+                PostMessageW(queue, WM_LBUTTONUP, 0, point);
+                SendMessageW(queue, WM_LBUTTONDOWN, 1, point);
+                let mut message = std::mem::zeroed();
+                if PeekMessageW(&mut message, queue, WM_LBUTTONUP, WM_LBUTTONUP, PM_REMOVE) != 0 {
+                    DispatchMessageW(&message);
+                }
             }
-        }
+        };
+        click(1);
         assert_eq!(receive.try_recv(), Ok(UiAction::PlayQueueRow(2)));
+        // The narrow first column is the heart.
+        click(0);
+        assert_eq!(receive.try_recv(), Ok(UiAction::ToggleFavouriteQueueRow(2)));
 
         ui.render(&ViewState {
             unavailable: Rows::new(2, |index| format!("Gone {index}")),

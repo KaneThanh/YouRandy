@@ -74,6 +74,20 @@ impl Recordings {
         Ok(Lookup::Video(video))
     }
 
+    /// The video a track plays from, if it has one: its own, or a confirmed Spotify match.
+    pub fn video(&self, track: &TrackId, store: &Store) -> Option<VideoId> {
+        match track {
+            TrackId::YouTube(video) => Some(video.clone()),
+            TrackId::Spotify(_) => {
+                let account = self.current_account(store).ok().flatten()?;
+                match store.recording_match(account, track).ok().flatten()? {
+                    StoredMatch::Manual(video) | StoredMatch::Automatic(video) => Some(video),
+                    StoredMatch::NeedsReview => None,
+                }
+            }
+        }
+    }
+
     pub fn cancel(&mut self, generation: u64) {
         self.pending.take_if(|(active, _)| *active == generation);
     }

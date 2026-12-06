@@ -5,12 +5,15 @@ use url::Url;
 pub enum PlaylistId {
     YouTube(String),
     Spotify(String),
+    /// The local list of hearted tracks; it has no provider page.
+    Favourites,
 }
 impl PlaylistId {
     pub fn provider_link(&self) -> String {
         match self {
             Self::YouTube(id) => format!("https://www.youtube.com/playlist?list={id}"),
             Self::Spotify(id) => format!("https://open.spotify.com/playlist/{id}"),
+            Self::Favourites => String::new(),
         }
     }
 }

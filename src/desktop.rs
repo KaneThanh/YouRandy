@@ -112,6 +112,8 @@ pub enum DesktopEffect {
     },
     SetPaused(bool),
     SetVolume(u8),
+    /// Open a web page in the default browser.
+    OpenUrl(String),
     Close,
     Shutdown,
 }
@@ -313,7 +315,16 @@ impl Desktop {
             recordings,
             spotify: None,
             connecting: None,
-            playlists: Vec::new(),
+            // Row 0 is always the local Favourites list; it is ready at once and never imported.
+            playlists: vec![PlaylistRow {
+                id: Some(PlaylistId::Favourites),
+                label: String::new(),
+                selected: false,
+                state: ImportState::Ready {
+                    available: 0,
+                    unavailable: 0,
+                },
+            }],
             tracks: Rc::default(),
             opening: Vec::new(),
             queue: Rc::new(
@@ -562,7 +573,15 @@ impl Desktop {
                 self.start_import(now, effects);
             }
             UiAction::TogglePlaylist(index) => {
-                if let Some(row) = self.playlists.get_mut(index) {
+                // An empty Favourites row cannot be selected.
+                let empty = index == 0
+                    && !self.playlists[0].selected
+                    && self
+                        .store
+                        .borrow()
+                        .favourites()
+                        .map_or(true, |f| f.is_empty());
+                if let Some(row) = self.playlists.get_mut(index).filter(|_| !empty) {
                     row.selected = !row.selected;
                     self.refresh_selection(now, effects);
                 }
@@ -588,6 +607,31 @@ impl Desktop {
                         row.state = ImportState::Queued;
                         self.start_import(now, effects);
                     }
+                }
+            }
+            UiAction::ToggleFavourite => {
+                if let Some(id) = self.current_track().cloned() {
+                    self.toggle_favourite(&id, now, effects);
+                }
+            }
+            UiAction::ToggleFavouriteTrack(row) => {
+                let index = self.track_filter.source_index(row);
+                if let Some(id) = index.and_then(|index| self.tracks.get(index)).cloned() {
+                    self.toggle_favourite(&id, now, effects);
+                }
+            }
+            UiAction::ToggleFavouriteQueueRow(row) => {
+                let index = self.queue_filter.source_index(row);
+                if let Some(id) = index.and_then(|index| self.queue.get(index)).cloned() {
+                    self.toggle_favourite(&id, now, effects);
+                }
+            }
+            UiAction::OpenOnYouTube => {
+                if let Some(video) = self.current_video() {
+                    effects.push(DesktopEffect::OpenUrl(format!(
+                        "https://www.youtube.com/watch?v={}",
+                        video.0
+                    )));
                 }
             }
             UiAction::SearchTracks(query) => self.track_filter.search(query),
@@ -688,6 +732,34 @@ impl Desktop {
                 };
             }
             _ => {}
+        }
+    }
+
+    fn current_track(&self) -> Option<&TrackId> {
+        self.queue_cursor.and_then(|index| self.queue.get(index))
+    }
+
+    fn current_video(&self) -> Option<VideoId> {
+        let track = self.current_track()?;
+        self.recordings.video(track, &self.store.borrow())
+    }
+
+    fn toggle_favourite(&mut self, id: &TrackId, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        let result = {
+            let store = self.store.borrow();
+            store
+                .is_favourite(id)
+                .and_then(|on| store.set_favourite(id, !on))
+                .and_then(|()| store.favourites())
+        };
+        match result {
+            // A selected Favourites row lists the hearted tracks, so it changes with them.
+            Ok(favourites) if self.playlists[0].selected => {
+                self.playlists[0].selected = !favourites.is_empty();
+                self.refresh_selection(now, effects);
+            }
+            Ok(_) => {}
+            Err(error) => self.status = format!("Could not save the favourite. {error}"),
         }
     }
 
@@ -1254,6 +1326,14 @@ impl Desktop {
     }
 
     pub fn view(&self) -> ViewState {
+        let hearted: Rc<HashSet<TrackId>> = Rc::new(
+            self.store
+                .borrow()
+                .favourites()
+                .unwrap_or_default()
+                .into_iter()
+                .collect(),
+        );
         let labels: Vec<_> = self
             .playlists
             .iter()
@@ -1263,6 +1343,9 @@ impl Desktop {
                 } else {
                     "Unselected"
                 };
+                if row.id == Some(PlaylistId::Favourites) {
+                    return format!("{selection} · ♥ Favourites ({})", hearted.len());
+                }
                 let state = match &row.state {
                     ImportState::Queued => "Waiting to import".into(),
                     ImportState::Reading(read) => format!("Reading… {read} entries"),
@@ -1332,6 +1415,11 @@ impl Desktop {
             can_disconnect_spotify: self.spotify.is_some(),
             title: self.active_title.clone(),
             status: self.save_error.as_ref().unwrap_or(&self.status).clone(),
+            track_favourite: hearts(&hearted, &self.tracks, &self.track_filter.rows),
+            queue_favourite: hearts(&hearted, &self.queue, &self.queue_filter.rows),
+            favourite: self.current_track().is_some_and(|id| hearted.contains(id)),
+            can_favourite: self.current_track().is_some(),
+            can_open_youtube: self.current_video().is_some(),
         }
     }
 
@@ -1410,6 +1498,21 @@ fn title_rows(
                     title
                 }
             })
+    })
+}
+
+/// Whether each visible row of `ids`, limited to `rows` when a search is active, is hearted.
+fn hearts(
+    hearted: &Rc<HashSet<TrackId>>,
+    ids: &Rc<Vec<TrackId>>,
+    rows: &Option<Rc<Vec<usize>>>,
+) -> Rc<dyn Fn(usize) -> bool> {
+    let (hearted, ids, rows) = (hearted.clone(), ids.clone(), rows.clone());
+    Rc::new(move |row| {
+        rows.as_ref()
+            .map_or(Some(row), |rows| rows.get(row).copied())
+            .and_then(|index| ids.get(index))
+            .is_some_and(|id| hearted.contains(id))
     })
 }
 
@@ -1681,6 +1784,26 @@ impl NativeApp<'_> {
                         }
                     }
                 }
+                DesktopEffect::OpenUrl(url) => {
+                    use windows_sys::Win32::UI::{
+                        Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
+                    };
+                    let url = crate::windows_host::wide(&url);
+                    let result = unsafe {
+                        ShellExecuteW(
+                            std::ptr::null_mut(),
+                            windows_sys::core::w!("open"),
+                            url.as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            SW_SHOWNORMAL,
+                        )
+                    };
+                    // ShellExecuteW reports success with a value above 32.
+                    if result as isize <= 32 {
+                        self.desktop.status = "Could not open the browser.".into();
+                    }
+                }
                 DesktopEffect::Close => {
                     self.ui.take();
                 }
@@ -1763,6 +1886,7 @@ impl NativeApp<'_> {
                     .list(&id, cancel, progress)
                     .map(|listing| (None, listing))
                     .map_err(|error| error.to_string()),
+                PlaylistId::Favourites => Err("Favourites is a local list.".to_string()),
                 PlaylistId::Spotify(_) => spotify
                     .ok_or_else(|| {
                         "Configure Spotify client access before importing this playlist."

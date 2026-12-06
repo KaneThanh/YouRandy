@@ -9,6 +9,7 @@ use yourandy::{
     matching::Candidate,
     player::{AudioOutput, Player, PlayerEvent},
     recordings::Recordings,
+    source::SourceError,
     store::{Checkpoint, Store},
     ui::UiAction,
     windows_host::MediaCommand,
@@ -156,14 +157,15 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
     let now = Instant::now();
     let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
     assert!(desktop.snapshot().is_none());
-    let generation = resolving(action(&mut desktop, UiAction::Resume, now), video('X'));
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation,
-            result: Ok(stream()),
-        },
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('X'));
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('X'),
+        Ok(stream()),
         now,
-    );
+    ))
+    .unwrap();
     desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
         now,
@@ -217,7 +219,12 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
     connection
         .execute_batch("DROP TRIGGER refuse_replacement;")
         .unwrap();
-    let generation = resolving(action(&mut desktop, UiAction::Shuffle, now), video('C'));
+    let effects = action(&mut desktop, UiAction::Shuffle, now);
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        [video('C'), video('A'), video('B')],
+        "the new queue fetches its first entry and looks ahead"
+    );
     let saved = Store::open(&database).unwrap().resume().unwrap().unwrap();
     assert_eq!(
         saved
@@ -233,11 +240,9 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
         action(&mut desktop, UiAction::Close, now).as_slice(),
         [DesktopEffect::Close]
     ));
-    let next_generation = resolving(
-        desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now),
-        video('A'),
-    );
-    assert!(next_generation > generation);
+    // A is in the running job, so Next waits for it instead of starting another extractor.
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
     assert_eq!(desktop.view().queue_cursor, Some(1));
     assert_eq!(desktop.view().title, "A");
 }
@@ -249,14 +254,42 @@ fn loading(effects: &[DesktopEffect]) -> Option<u64> {
     })
 }
 
-fn prefetch_attempt(effects: &[DesktopEffect], expected: VideoId) -> u64 {
+fn fetch_of(effects: &[DesktopEffect]) -> Option<(u64, Vec<VideoId>)> {
+    effects.iter().find_map(|effect| match effect {
+        DesktopEffect::Fetch { attempt, videos } => Some((*attempt, videos.clone())),
+        _ => None,
+    })
+}
+
+/// The attempt of a fetch job that starts with the expected video.
+fn fetching(effects: &[DesktopEffect], expected: VideoId) -> u64 {
+    match fetch_of(effects) {
+        Some((attempt, videos)) if videos.first() == Some(&expected) => attempt,
+        other => panic!("expected a fetch starting with {expected:?}, got {other:?}"),
+    }
+}
+
+fn fetched(
+    desktop: &mut Desktop,
+    attempt: u64,
+    video: VideoId,
+    result: Result<ResolvedStream, SourceError>,
+    now: Instant,
+) -> Vec<DesktopEffect> {
+    desktop.dispatch(
+        DesktopEvent::Fetched {
+            attempt,
+            video,
+            result,
+        },
+        now,
+    )
+}
+
+fn cancels_fetch(effects: &[DesktopEffect]) -> bool {
     effects
         .iter()
-        .find_map(|effect| match effect {
-            DesktopEffect::Prefetch { attempt, video } if *video == expected => Some(*attempt),
-            _ => None,
-        })
-        .expect("a look-ahead for the expected video")
+        .any(|effect| matches!(effect, DesktopEffect::CancelFetch))
 }
 
 fn resolves(effects: &[DesktopEffect]) -> bool {
@@ -297,28 +330,46 @@ fn queue_click_reopens_finished_order_and_preserves_each_entries_heard_time() {
         .unwrap();
     let now = Instant::now();
     let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
-    let a = resolving(
-        action(&mut desktop, UiAction::PlayQueueRow(0), now),
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(0), now);
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        [video('A'), video('B')],
+        "one job fetches the clicked entry and the next one"
+    );
+    let attempt = fetching(&effects, video('A'));
+    let a = loading(&fetched(
+        &mut desktop,
+        attempt,
         video('A'),
-    );
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: a,
-            result: Ok(stream()),
-        },
+        Ok(stream()),
         now,
-    );
+    ))
+    .unwrap();
     let effects = desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
-    let fetch_b = prefetch_attempt(&effects, video('B'));
+    assert!(
+        fetch_of(&effects).is_none(),
+        "B is already in the running job"
+    );
     let later = now + Duration::from_secs(1);
     desktop.dispatch(DesktopEvent::Media(MediaCommand::Pause), later);
-    let a2 = resolving(
-        action(&mut desktop, UiAction::PlayQueueRow(0), later),
-        video('A'),
-    );
+    // A's link is cached, so clicking it again loads at once from the start.
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(0), later);
+    assert!(fetch_of(&effects).is_none());
+    let a2 = effects
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::Load {
+                generation,
+                offset_ms: 0,
+                paused: false,
+                ..
+            } => Some(*generation),
+            _ => None,
+        })
+        .expect("a load from the start");
     assert!(desktop
         .dispatch(
             DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
@@ -340,44 +391,14 @@ fn queue_click_reopens_finished_order_and_preserves_each_entries_heard_time() {
             later
         )
         .is_empty());
-    let effects = desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: a2,
-            result: Ok(stream()),
-        },
-        later,
-    );
-    assert!(matches!(
-        effects.as_slice(),
-        [DesktopEffect::Load {
-            offset_ms: 0,
-            paused: false,
-            ..
-        }]
-    ));
-    let effects = desktop.dispatch(
+    desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a2 }),
         later,
     );
-    let fetch_b2 = prefetch_attempt(&effects, video('B'));
     let end = later + Duration::from_secs(6);
-    action(&mut desktop, UiAction::PlayQueueRow(1), end);
-    assert!(desktop
-        .dispatch(
-            DesktopEvent::Prefetched {
-                attempt: fetch_b,
-                result: Ok(stream())
-            },
-            end
-        )
-        .is_empty());
-    let effects = desktop.dispatch(
-        DesktopEvent::Prefetched {
-            attempt: fetch_b2,
-            result: Ok(stream()),
-        },
-        end,
-    );
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(1), end);
+    assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
+    let effects = fetched(&mut desktop, attempt, video('B'), Ok(stream()), end);
     let b = loading(&effects).unwrap();
 
     let store = Store::open(&database).unwrap();
@@ -405,10 +426,7 @@ fn queue_click_reopens_finished_order_and_preserves_each_entries_heard_time() {
         DesktopEvent::Player(PlayerEvent::Eof { generation: b }),
         end,
     );
-    resolving(
-        action(&mut desktop, UiAction::PlayQueueRow(0), end),
-        video('A'),
-    );
+    assert!(loading(&action(&mut desktop, UiAction::PlayQueueRow(0), end)).is_some());
     assert_eq!(desktop.snapshot().unwrap().session_id, saved.session_id);
 }
 
@@ -427,106 +445,45 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
     store.replace_session(&[id], &order, 0).unwrap();
     let now = Instant::now();
     let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
-    let a = resolving(action(&mut desktop, UiAction::Resume, now), video('A'));
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: a,
-            result: Ok(stream()),
-        },
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('A'));
+    let a = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('A'),
+        Ok(stream()),
         now,
-    );
-
-    // Audio start fetches only the next entry's link.
-    let effects = desktop.dispatch(
+    ))
+    .unwrap();
+    desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
-    let fetch_b = prefetch_attempt(&effects, video('B'));
-    desktop.dispatch(
-        DesktopEvent::Prefetched {
-            attempt: fetch_b,
-            result: Ok(stream()),
-        },
-        now,
-    );
+
+    // A ready link plays at once without starting yt-dlp again.
+    fetched(&mut desktop, attempt, video('B'), Ok(stream()), now);
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
     assert!(
-        !resolves(&effects),
+        !resolves(&effects) && fetch_of(&effects).is_none(),
         "a ready link must not start yt-dlp again"
     );
-    let b = loading(&effects).expect("Next loads the prefetched stream at once");
+    loading(&effects).expect("Next loads the prefetched stream at once");
 
-    // Next while the look-ahead is still running waits for it instead of a second extractor.
-    let effects = desktop.dispatch(
-        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: b }),
-        now,
-    );
-    let fetch_c = prefetch_attempt(&effects, video('C'));
+    // Next while the job is still fetching waits for it instead of a second extractor.
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
-    assert!(!resolves(&effects) && loading(&effects).is_none());
-    let effects = desktop.dispatch(
-        DesktopEvent::Prefetched {
-            attempt: fetch_c,
-            result: Ok(stream()),
-        },
-        now,
-    );
-    let c = loading(&effects).expect("the awaited look-ahead loads C");
+    assert!(!resolves(&effects) && fetch_of(&effects).is_none() && loading(&effects).is_none());
+    let effects = fetched(&mut desktop, attempt, video('C'), Ok(stream()), now);
+    loading(&effects).expect("the awaited job loads C");
 
-    // Back leaves the look-ahead path: cancel it and resolve the earlier entry normally.
-    let effects = desktop.dispatch(
-        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: c }),
-        now,
-    );
-    prefetch_attempt(&effects, video('D'));
-    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), now);
-    assert!(effects
-        .iter()
-        .any(|effect| matches!(effect, DesktopEffect::CancelPrefetch)));
-    resolving(effects, video('B'));
-
-    // A link older than an hour is fetched again instead of risking an expired URL.
-    let mut store = Store::open(&directory.path().join("expiry.sqlite3")).unwrap();
-    let id = PlaylistId::YouTube("PLexpiry".into());
-    let order = [youtube('B'), youtube('C')];
-    store
-        .save_listing(&listing(
-            id.clone(),
-            order.iter().map(|t| track(t.clone(), "T")).collect(),
-        ))
-        .unwrap();
-    store.replace_session(&[id], &order, 0).unwrap();
-    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
-    let a = resolving(action(&mut desktop, UiAction::Resume, now), video('B'));
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: a,
-            result: Ok(stream()),
-        },
-        now,
-    );
-    let effects = desktop.dispatch(
-        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
-        now,
-    );
-    let fetch_c = prefetch_attempt(&effects, video('C'));
-    desktop.dispatch(
-        DesktopEvent::Prefetched {
-            attempt: fetch_c,
-            result: Ok(stream()),
-        },
-        now,
-    );
+    // A link older than an hour is fetched again instead of risking an expired URL,
+    // and the running job is cancelled so only one extractor runs.
     let later = now + Duration::from_secs(61 * 60);
-    resolving(
-        desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), later),
-        video('C'),
-    );
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), later);
+    assert!(cancels_fetch(&effects));
+    fetching(&effects, video('B'));
 }
 
 #[test]
 fn removed_videos_are_listed_and_skipped_without_waiting() {
-    use yourandy::source::SourceError;
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("desktop.sqlite3");
     let mut store = Store::open(&database).unwrap();
@@ -553,54 +510,50 @@ fn removed_videos_are_listed_and_skipped_without_waiting() {
     store.replace_session(&[id], &order, 0).unwrap();
     let now = Instant::now();
     let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
-    let a = resolving(action(&mut desktop, UiAction::Resume, now), video('A'));
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: a,
-            result: Ok(stream()),
-        },
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('A'));
+    let a = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('A'),
+        Ok(stream()),
         now,
-    );
-    let effects = desktop.dispatch(
+    ))
+    .unwrap();
+    desktop.dispatch(
         DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: a }),
         now,
     );
-    let fetch_b = prefetch_attempt(&effects, video('B'));
 
     // The look-ahead finds B removed: list it now, and Next skips straight to C.
-    desktop.dispatch(
-        DesktopEvent::Prefetched {
-            attempt: fetch_b,
-            result: Err(SourceError::Removed("gone".into())),
-        },
+    fetched(
+        &mut desktop,
+        attempt,
+        video('B'),
+        Err(SourceError::Removed("gone".into())),
         now,
     );
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
-    let c = resolving(effects, video('C'));
+    assert!(fetch_of(&effects).is_none(), "C is in the running job");
     assert_eq!(desktop.view().queue_cursor, Some(2));
-    desktop.dispatch(
-        DesktopEvent::Stream {
-            generation: c,
-            result: Ok(stream()),
-        },
+    loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('C'),
+        Ok(stream()),
         now,
-    );
+    ))
+    .unwrap();
 
     // A removal found while loading also lists the track and moves on by itself.
-    let d = resolving(
-        desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now),
+    desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    let effects = fetched(
+        &mut desktop,
+        attempt,
         video('D'),
+        Err(SourceError::Removed("gone".into())),
+        now,
     );
-    resolving(
-        desktop.dispatch(
-            DesktopEvent::Stream {
-                generation: d,
-                result: Err(SourceError::Removed("gone".into())),
-            },
-            now,
-        ),
-        video('E'),
-    );
+    fetching(&effects, video('E'));
 
     let listed = Store::open(&database)
         .unwrap()
@@ -610,6 +563,205 @@ fn removed_videos_are_listed_and_skipped_without_waiting() {
     titles.sort();
     assert_eq!(titles, ["B song", "D song"]);
     assert_eq!(desktop.view().unavailable.len(), 2);
+}
+
+/// An 11-character video ID for entry `index`.
+fn numbered(index: usize) -> VideoId {
+    VideoId(format!("v{index:010}"))
+}
+
+fn numbered_stream(index: usize) -> ResolvedStream {
+    ResolvedStream {
+        url: format!("https://example.test/{index}"),
+        ..stream()
+    }
+}
+
+fn loaded_url(effects: &[DesktopEffect]) -> Option<String> {
+    effects.iter().find_map(|effect| match effect {
+        DesktopEffect::Load { stream, .. } => Some(stream.url.clone()),
+        _ => None,
+    })
+}
+
+/// A saved queue of `count` YouTube entries in index order.
+fn numbered_queue(count: usize) -> (tempfile::TempDir, Desktop) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&directory.path().join("cache.sqlite3")).unwrap();
+    let id = PlaylistId::YouTube("PLcache".into());
+    let order: Vec<_> = (0..count)
+        .map(|index| TrackId::YouTube(numbered(index)))
+        .collect();
+    store
+        .save_listing(&listing(
+            id.clone(),
+            order.iter().map(|t| track(t.clone(), "T")).collect(),
+        ))
+        .unwrap();
+    store.replace_session(&[id], &order, 0).unwrap();
+    (
+        directory,
+        Desktop::new(store, Recordings::default()).unwrap(),
+    )
+}
+
+/// Resume, then deliver entries 0 to 3 from the first job, with `entry_two` as an optional failure for entry 2, and finish it.
+fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), SourceError>) {
+    let attempt = fetching(&action(desktop, UiAction::Resume, now), numbered(0));
+    loading(&fetched(
+        desktop,
+        attempt,
+        numbered(0),
+        Ok(numbered_stream(0)),
+        now,
+    ))
+    .unwrap();
+    for index in 1..4 {
+        let result = match (index, &entry_two) {
+            (2, Err(error)) => Err(error.clone()),
+            _ => Ok(numbered_stream(index)),
+        };
+        assert!(fetched(desktop, attempt, numbered(index), result, now).is_empty());
+    }
+    assert!(
+        desktop
+            .dispatch(DesktopEvent::FetchDone { attempt }, now)
+            .is_empty(),
+        "nothing left to fetch, or a failed job is not retried in a loop"
+    );
+}
+
+fn next(desktop: &mut Desktop, now: Instant) -> Vec<DesktopEffect> {
+    desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now)
+}
+
+#[test]
+fn cold_load_fetches_wanted_video_first_then_lookahead() {
+    let (_directory, mut desktop) = numbered_queue(8);
+    let effects = action(&mut desktop, UiAction::Resume, Instant::now());
+    assert!(!resolves(&effects));
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        (0..4).map(numbered).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn burst_hits_cache_then_waits_on_running_job() {
+    let (_directory, mut desktop) = numbered_queue(10);
+    let now = Instant::now();
+    resume_with_cache(&mut desktop, now, Ok(()));
+    for index in 1..4 {
+        let effects = next(&mut desktop, now);
+        assert_eq!(loaded_url(&effects), Some(numbered_stream(index).url));
+        assert!(fetch_of(&effects).is_none());
+    }
+    let effects = next(&mut desktop, now);
+    assert!(loading(&effects).is_none());
+    let attempt = fetching(&effects, numbered(4));
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        (4..8).map(numbered).collect::<Vec<_>>()
+    );
+    let effects = next(&mut desktop, now);
+    assert!(fetch_of(&effects).is_none() && loading(&effects).is_none());
+    assert!(
+        loading(&fetched(
+            &mut desktop,
+            attempt,
+            numbered(4),
+            Ok(numbered_stream(4)),
+            now
+        ))
+        .is_none(),
+        "the skipped entry is cached but not loaded"
+    );
+    let effects = fetched(
+        &mut desktop,
+        attempt,
+        numbered(5),
+        Ok(numbered_stream(5)),
+        now,
+    );
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(5).url));
+}
+
+#[test]
+fn back_after_next_reuses_cached_link() {
+    let (_directory, mut desktop) = numbered_queue(8);
+    let now = Instant::now();
+    resume_with_cache(&mut desktop, now, Ok(()));
+    loading(&next(&mut desktop, now)).unwrap();
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), now);
+    assert!(fetch_of(&effects).is_none() && !resolves(&effects));
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(0).url));
+}
+
+#[test]
+fn burst_skips_cached_removed_entry_without_new_job() {
+    let (_directory, mut desktop) = numbered_queue(8);
+    let now = Instant::now();
+    resume_with_cache(&mut desktop, now, Err(SourceError::Removed("gone".into())));
+    assert_eq!(desktop.view().unavailable.len(), 1);
+    loading(&next(&mut desktop, now)).unwrap();
+    let effects = next(&mut desktop, now);
+    assert!(fetch_of(&effects).is_none());
+    assert_eq!(loaded_url(&effects), Some(numbered_stream(3).url));
+    assert_eq!(desktop.view().queue_cursor, Some(3));
+    assert_eq!(desktop.view().unavailable.len(), 1);
+}
+
+#[test]
+fn incomplete_batch_results_are_not_cached() {
+    let (_directory, mut desktop) = numbered_queue(8);
+    let now = Instant::now();
+    resume_with_cache(
+        &mut desktop,
+        now,
+        Err(SourceError::Incomplete("no line".into())),
+    );
+    loading(&next(&mut desktop, now)).unwrap();
+    let effects = next(&mut desktop, now);
+    assert!(loading(&effects).is_none());
+    fetching(&effects, numbered(2));
+}
+
+#[test]
+fn cache_evicts_least_recent_past_capacity() {
+    let (_directory, mut desktop) = numbered_queue(14);
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    for index in 1..14 {
+        fetched(
+            &mut desktop,
+            attempt,
+            numbered(index),
+            Ok(numbered_stream(index)),
+            now,
+        );
+    }
+    // Entry 1 was inserted first of the 13, so it is the one evicted.
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(1), now);
+    assert!(cancels_fetch(&effects));
+    assert_eq!(fetch_of(&effects).unwrap().1, [numbered(1)]);
+    for index in 2..14 {
+        let effects = action(&mut desktop, UiAction::PlayQueueRow(index), now);
+        assert_eq!(loaded_url(&effects), Some(numbered_stream(index).url));
+        assert!(fetch_of(&effects).is_none());
+    }
+}
+
+#[test]
+fn row_click_far_ahead_fetches_row_then_lookahead() {
+    let (_directory, mut desktop) = numbered_queue(60);
+    let now = Instant::now();
+    fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(50), now);
+    assert!(cancels_fetch(&effects));
+    assert_eq!(
+        fetch_of(&effects).unwrap().1,
+        (50..54).map(numbered).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -656,7 +808,7 @@ fn search_filters_tracks_and_queue_by_every_word_ignoring_case_and_accents() {
     action(&mut desktop, UiAction::SearchTracks(String::new()), now);
     assert_eq!(desktop.view().tracks.len(), 4);
 
-    resolving(action(&mut desktop, UiAction::Shuffle, now), video('C'));
+    fetching(&action(&mut desktop, UiAction::Shuffle, now), video('C'));
     action(&mut desktop, UiAction::SearchQueue("HOP".into()), now);
     let view = desktop.view();
     let queue = titles(&view.queue);
@@ -667,10 +819,9 @@ fn search_filters_tracks_and_queue_by_every_word_ignoring_case_and_accents() {
     let view = desktop.view();
     assert_eq!(titles(&view.queue), ["Other song"]);
     assert_eq!(view.queue_cursor, None, "the playing track is filtered out");
-    resolving(
-        action(&mut desktop, UiAction::PlayQueueRow(0), now),
-        video('B'),
-    );
+    // B is already in the job that the shuffle started, so the click waits for it.
+    let effects = action(&mut desktop, UiAction::PlayQueueRow(0), now);
+    assert!(fetch_of(&effects).is_none() && !resolves(&effects));
     assert_eq!(desktop.view().queue_cursor, Some(0));
     assert!(action(&mut desktop, UiAction::PlayQueueRow(1), now).is_empty());
 }
@@ -769,7 +920,12 @@ fn spotify_playback_searches_after_commit_and_remembers_manual_correction() {
     )
     .unwrap();
     search(action(&mut desktop, UiAction::Resume, next), &c);
-    resolving(action(&mut desktop, UiAction::Back, next), video('B'));
+    assert_eq!(
+        fetch_of(&action(&mut desktop, UiAction::Back, next))
+            .unwrap()
+            .1,
+        [video('B')]
+    );
     assert_eq!(desktop.snapshot().unwrap().entries[1].id, b);
 }
 
@@ -847,21 +1003,22 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
         served
     });
 
-    let mut generation = resolving(
-        action(&mut desktop, UiAction::Resume, Instant::now()),
+    let mut fetch = fetching(
+        &action(&mut desktop, UiAction::Resume, Instant::now()),
         video('A'),
     );
     for attempt in 0..2 {
-        let effects = desktop.dispatch(
-            DesktopEvent::Stream {
-                generation,
-                result: Ok(ResolvedStream {
-                    url: url.clone(),
-                    ..stream()
-                }),
-            },
+        let effects = fetched(
+            &mut desktop,
+            fetch,
+            video('A'),
+            Ok(ResolvedStream {
+                url: url.clone(),
+                ..stream()
+            }),
             Instant::now(),
         );
+        let generation = loading(&effects).unwrap();
         let (stream, offset_ms, paused) = effects
             .into_iter()
             .find_map(|effect| match effect {
@@ -886,7 +1043,8 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
         };
         let effects = desktop.dispatch(DesktopEvent::Player(failure), Instant::now());
         if attempt == 0 {
-            generation = resolving(effects, video('A'));
+            // The refused link is dropped from the cache and fetched again.
+            fetch = fetching(&effects, video('A'));
         } else {
             assert!(
                 matches!(effects.as_slice(), [DesktopEffect::Cancel(active)] if *active == generation)

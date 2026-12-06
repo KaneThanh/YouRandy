@@ -56,9 +56,15 @@ pub enum DesktopEvent {
         generation: u64,
         result: Result<ResolvedStream, SourceError>,
     },
-    Prefetched {
+    /// One video's answer from a fetch job, in the order the extractor gives them.
+    Fetched {
         attempt: u64,
+        video: VideoId,
         result: Result<ResolvedStream, SourceError>,
+    },
+    /// The fetch job ended; every video has had its `Fetched`.
+    FetchDone {
+        attempt: u64,
     },
     Connected {
         attempt: u64,
@@ -92,11 +98,12 @@ pub enum DesktopEffect {
         video: VideoId,
     },
     Cancel(u64),
-    Prefetch {
+    /// Resolve these videos in one extractor run.
+    Fetch {
         attempt: u64,
-        video: VideoId,
+        videos: Vec<VideoId>,
     },
-    CancelPrefetch,
+    CancelFetch,
     Load {
         generation: u64,
         stream: ResolvedStream,
@@ -132,18 +139,70 @@ struct Replacement {
     opening: Vec<TrackId>,
 }
 
-/// The next YouTube entry's link, fetched while the current entry plays so Next skips the extractor wait.
-struct Prefetch {
+/// Recent stream links, filled by one batched extractor job, so Next, Back and nearby clicks skip the extractor wait.
+#[derive(Default)]
+struct StreamCache {
+    /// Playable links, or removals so a skip needs no new request. Most recently used at the back.
+    entries: VecDeque<(VideoId, Instant, Result<ResolvedStream, SourceError>)>,
+    job: Option<FetchJob>,
+}
+
+struct FetchJob {
     attempt: u64,
-    video: VideoId,
-    /// A playable link, or a removal so Next skips the entry without asking YouTube again.
-    stream: Option<(Instant, Result<ResolvedStream, SourceError>)>,
-    /// A load that asked for this video while the fetch was still running.
-    waiting: Option<u64>,
+    /// Videos the job has not answered yet.
+    pending: Vec<VideoId>,
+    /// A load (generation, video) waiting for one of the pending videos.
+    waiting: Option<(u64, VideoId)>,
+    /// A video got an answer that is not cached, so the end of this job must not start the same fetch again.
+    failed: bool,
+}
+
+impl StreamCache {
+    /// A link younger than the age limit; using it makes it the most recent entry.
+    fn take_fresh(
+        &mut self,
+        video: &VideoId,
+        now: Instant,
+    ) -> Option<Result<ResolvedStream, SourceError>> {
+        let index = self.entries.iter().position(|(id, ..)| id == video)?;
+        let entry = self.entries.remove(index)?;
+        if now.saturating_duration_since(entry.1) >= PREFETCH_MAX_AGE {
+            return None;
+        }
+        let result = entry.2.clone();
+        self.entries.push_back(entry);
+        Some(result)
+    }
+
+    fn is_fresh(&self, video: &VideoId, now: Instant) -> bool {
+        self.entries.iter().any(|(id, fetched, _)| {
+            id == video && now.saturating_duration_since(*fetched) < PREFETCH_MAX_AGE
+        })
+    }
+
+    fn insert(
+        &mut self,
+        video: VideoId,
+        now: Instant,
+        result: Result<ResolvedStream, SourceError>,
+    ) {
+        self.forget(&video);
+        self.entries.push_back((video, now, result));
+        if self.entries.len() > CACHE_CAPACITY {
+            self.entries.pop_front();
+        }
+    }
+
+    fn forget(&mut self, video: &VideoId) {
+        self.entries.retain(|(id, ..)| id != video);
+    }
 }
 
 /// Media URLs stay valid for hours; refetch older links instead of loading an expired one.
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+/// YouTube entries after the wanted one that each fetch job also resolves.
+const LOOKAHEAD: usize = 3;
+const CACHE_CAPACITY: usize = 12;
 
 /// Rows of a list that match its search text, as indices into the full list.
 #[derive(Default)]
@@ -236,7 +295,7 @@ pub struct Desktop {
     dirty: bool,
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
-    prefetch: Option<Prefetch>,
+    streams: StreamCache,
     track_filter: Filter,
     queue_filter: Filter,
 }
@@ -272,7 +331,7 @@ impl Desktop {
             dirty: true,
             timing: None,
             load_timing: None,
-            prefetch: None,
+            streams: StreamCache::default(),
             track_filter: Filter::default(),
             queue_filter: Filter::default(),
         })
@@ -340,26 +399,39 @@ impl Desktop {
             DesktopEvent::Stream { generation, result } => {
                 self.complete_stream(generation, result, now, &mut effects);
             }
-            DesktopEvent::Prefetched { attempt, result } => {
-                if let Some(prefetch) = self.prefetch.take_if(|p| p.attempt == attempt) {
-                    match prefetch.waiting {
-                        Some(generation) => {
-                            self.complete_stream(generation, result, now, &mut effects)
-                        }
-                        // Other failures are retried by the normal load path.
-                        None if matches!(result, Ok(_) | Err(SourceError::Removed(_))) => {
-                            if result.is_err() {
-                                self.note_unavailable(
-                                    &TrackId::YouTube(prefetch.video.clone()),
-                                    true,
-                                );
-                            }
-                            self.prefetch = Some(Prefetch {
-                                stream: Some((now, result)),
-                                ..prefetch
-                            });
-                        }
-                        None => {}
+            DesktopEvent::Fetched {
+                attempt,
+                video,
+                result,
+            } => {
+                // Other failures are not cached; the normal load path retries them.
+                let cached = matches!(result, Ok(_) | Err(SourceError::Removed(_)));
+                if cached {
+                    self.streams.insert(video.clone(), now, result.clone());
+                }
+                let waiting = match &mut self.streams.job {
+                    Some(job) if job.attempt == attempt => {
+                        job.pending.retain(|id| *id != video);
+                        job.failed |= !cached;
+                        job.waiting.take_if(|(_, id)| *id == video)
+                    }
+                    _ => None,
+                };
+                match waiting {
+                    Some((generation, _)) => {
+                        self.complete_stream(generation, result, now, &mut effects)
+                    }
+                    None if matches!(result, Err(SourceError::Removed(_))) => {
+                        self.note_unavailable(&TrackId::YouTube(video), true)
+                    }
+                    None => {}
+                }
+            }
+            DesktopEvent::FetchDone { attempt } => {
+                if let Some(job) = self.streams.job.take_if(|job| job.attempt == attempt) {
+                    // A failed job is retried at the next track start, not in a loop.
+                    if !job.failed {
+                        self.refill(now, &mut effects);
                     }
                 }
             }
@@ -386,18 +458,22 @@ impl Desktop {
                     PlayerEvent::Failed {
                         generation,
                         ref error,
-                    } if error.may_refresh_stream() => Input::Failed {
-                        generation,
-                        cause: Failure::Expired(error.to_string()),
-                    },
+                    } if error.may_refresh_stream() => {
+                        self.forget_current_stream();
+                        Input::Failed {
+                            generation,
+                            cause: Failure::Expired(error.to_string()),
+                        }
+                    }
                     _ => Input::Player(event),
                 };
                 self.update_session(input, now, &mut effects);
                 if started {
-                    self.prefetch_next(now, &mut effects);
+                    self.refill(now, &mut effects);
                 }
             }
             DesktopEvent::PlaybackFailure { generation, cause } => {
+                self.forget_current_stream();
                 self.update_session(Input::Failed { generation, cause }, now, &mut effects);
             }
             DesktopEvent::Timer => self.update_session(Input::Timer, now, &mut effects),
@@ -758,9 +834,9 @@ impl Desktop {
                 Effect::Cancel { generation } => {
                     self.recordings.cancel(generation);
                     self.load_timing = None;
-                    // Keep the look-ahead running; its link may still serve a later load.
-                    if let Some(prefetch) = &mut self.prefetch {
-                        prefetch.waiting.take_if(|waiting| *waiting == generation);
+                    // Keep the fetch job running; its links may still serve a later load.
+                    if let Some(job) = &mut self.streams.job {
+                        job.waiting.take_if(|(waiting, _)| *waiting == generation);
                     }
                     output.push(DesktopEffect::Cancel(generation));
                     None
@@ -779,42 +855,35 @@ impl Desktop {
                         .recordings
                         .begin(generation, track, &self.store.borrow());
                     match lookup {
-                        Ok(Lookup::Video(video)) => match self.prefetch.take() {
-                            Some(Prefetch {
-                                video: ready,
-                                stream: Some((fetched, result)),
-                                ..
-                            }) if ready == video
-                                && now.saturating_duration_since(fetched) < PREFETCH_MAX_AGE =>
-                            {
+                        Ok(Lookup::Video(video)) => {
+                            if let Some(result) = self.streams.take_fresh(&video, now) {
                                 self.finish_stream(generation, result)
-                            }
-                            Some(Prefetch {
-                                attempt,
-                                video: pending,
-                                stream: None,
-                                ..
-                            }) if pending == video => {
+                            } else {
                                 if let Some(timing) = &mut self.load_timing {
                                     timing.resolve_started = Some(now);
                                 }
-                                self.prefetch = Some(Prefetch {
-                                    attempt,
-                                    video: pending,
-                                    stream: None,
-                                    waiting: Some(generation),
-                                });
-                                None
-                            }
-                            other => {
-                                // One extractor at a time keeps the transition peak within budget.
-                                if other.is_some_and(|prefetch| prefetch.stream.is_none()) {
-                                    output.push(DesktopEffect::CancelPrefetch);
+                                let waiting = Some((generation, video.clone()));
+                                match &mut self.streams.job {
+                                    Some(job) if job.pending.contains(&video) => {
+                                        job.waiting = waiting;
+                                    }
+                                    job => {
+                                        // One extractor at a time keeps the transition peak within budget.
+                                        if job.take().is_some() {
+                                            output.push(DesktopEffect::CancelFetch);
+                                        }
+                                        let mut videos = vec![video.clone()];
+                                        videos.extend(
+                                            self.uncached_ahead(now)
+                                                .into_iter()
+                                                .filter(|id| *id != video),
+                                        );
+                                        self.start_fetch(videos, waiting, output);
+                                    }
                                 }
-                                self.resolve_stream(generation, video, now, output);
                                 None
                             }
-                        },
+                        }
                         Ok(Lookup::Search(track)) => {
                             if let Some(timing) = &mut self.load_timing {
                                 timing.search_started = Some(now);
@@ -998,32 +1067,58 @@ impl Desktop {
         self.dirty = true;
     }
 
-    fn prefetch_next(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+    /// YouTube entries among the next `LOOKAHEAD` without a fresh cached link, nearest first.
+    fn uncached_ahead(&self, now: Instant) -> Vec<VideoId> {
         // shortcut: only direct YouTube entries look ahead; Spotify entries resolve when they load, revisit if that path ships.
-        let Some(TrackId::YouTube(video)) = self
-            .snapshot()
-            .filter(|saved| !saved.finished)
-            .and_then(|saved| saved.entries.get(saved.cursor + 1))
-            .map(|entry| entry.id.clone())
-        else {
-            return;
-        };
-        let current = self.prefetch.as_ref().is_some_and(|prefetch| {
-            prefetch.video == video
-                && prefetch.stream.as_ref().is_none_or(|(fetched, _)| {
-                    now.saturating_duration_since(*fetched) < PREFETCH_MAX_AGE
-                })
+        let mut videos = Vec::new();
+        if let Some(saved) = self.snapshot().filter(|saved| !saved.finished) {
+            for entry in saved.entries.iter().skip(saved.cursor + 1).take(LOOKAHEAD) {
+                if let TrackId::YouTube(video) = &entry.id {
+                    if !self.streams.is_fresh(video, now) && !videos.contains(video) {
+                        videos.push(video.clone());
+                    }
+                }
+            }
+        }
+        videos
+    }
+
+    fn start_fetch(
+        &mut self,
+        videos: Vec<VideoId>,
+        waiting: Option<(u64, VideoId)>,
+        effects: &mut Vec<DesktopEffect>,
+    ) {
+        self.last_attempt += 1;
+        let attempt = self.last_attempt;
+        self.streams.job = Some(FetchJob {
+            attempt,
+            pending: videos.clone(),
+            waiting,
+            failed: false,
         });
-        if !current {
-            self.last_attempt += 1;
-            let attempt = self.last_attempt;
-            self.prefetch = Some(Prefetch {
-                attempt,
-                video: video.clone(),
-                stream: None,
-                waiting: None,
-            });
-            effects.push(DesktopEffect::Prefetch { attempt, video });
+        effects.push(DesktopEffect::Fetch { attempt, videos });
+    }
+
+    /// Fetch the uncached entries just ahead, unless a job is already running.
+    fn refill(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        if self.streams.job.is_none() {
+            let videos = self.uncached_ahead(now);
+            if !videos.is_empty() {
+                self.start_fetch(videos, None, effects);
+            }
+        }
+    }
+
+    /// Drop the playing entry's link after the player refused it, so the retry fetches a new one.
+    fn forget_current_stream(&mut self) {
+        // shortcut: only direct YouTube entries are found here; a Spotify entry's cached link is kept, revisit if that path ships.
+        if let Some(TrackId::YouTube(video)) = self
+            .snapshot()
+            .and_then(|saved| saved.entries.get(saved.cursor))
+            .map(|entry| entry.id.clone())
+        {
+            self.streams.forget(&video);
         }
     }
 
@@ -1370,7 +1465,7 @@ pub fn run_app() -> Result<(), AppError> {
         import: None,
         connect: None,
         playback: None,
-        prefetch: None,
+        fetch: None,
         published: None,
         deadline: None,
     };
@@ -1401,7 +1496,7 @@ struct NativeApp<'a> {
     import: Option<(u64, Worker)>,
     connect: Option<(u64, Worker)>,
     playback: Option<(u64, Worker)>,
-    prefetch: Option<(u64, Worker)>,
+    fetch: Option<(u64, Worker)>,
     published: Option<MediaState>,
     deadline: Option<Instant>,
 }
@@ -1481,7 +1576,7 @@ impl NativeApp<'_> {
                 cancel_worker(&mut self.playback, *generation);
             }
             DesktopEvent::Connected { attempt, .. } => cancel_worker(&mut self.connect, *attempt),
-            DesktopEvent::Prefetched { attempt, .. } => cancel_worker(&mut self.prefetch, *attempt),
+            DesktopEvent::FetchDone { attempt } => cancel_worker(&mut self.fetch, *attempt),
             _ => {}
         }
         let effects = self.desktop.dispatch(event, Instant::now());
@@ -1500,9 +1595,9 @@ impl NativeApp<'_> {
                 }
                 DesktopEffect::Search { generation, track } => self.search(generation, track),
                 DesktopEffect::Resolve { generation, video } => self.resolve(generation, video),
-                DesktopEffect::Prefetch { attempt, video } => self.prefetch(attempt, video),
-                DesktopEffect::CancelPrefetch => {
-                    self.prefetch.take();
+                DesktopEffect::Fetch { attempt, videos } => self.fetch(attempt, videos),
+                DesktopEffect::CancelFetch => {
+                    self.fetch.take();
                 }
                 DesktopEffect::Cancel(generation) => {
                     cancel_worker(&mut self.playback, generation);
@@ -1541,7 +1636,19 @@ impl NativeApp<'_> {
                 DesktopEffect::Close => {
                     self.ui.take();
                 }
-                DesktopEffect::Shutdown => return Ok(true),
+                DesktopEffect::Shutdown => {
+                    // Cancelled workers end on their own; wait for the live ones so Exit leaves an empty process tree.
+                    let workers = [
+                        self.import.take(),
+                        self.connect.take(),
+                        self.playback.take(),
+                        self.fetch.take(),
+                    ];
+                    for (_, worker) in workers.into_iter().flatten() {
+                        worker.join();
+                    }
+                    return Ok(true);
+                }
             }
         }
         if self.desktop.exiting && self.desktop.save_error.is_some() && self.ui.is_none() {
@@ -1683,20 +1790,32 @@ impl NativeApp<'_> {
         }
     }
 
-    fn prefetch(&mut self, attempt: u64, video: VideoId) {
-        // Dropping the previous worker cancels its extractor before the next one starts.
-        self.prefetch.take();
+    fn fetch(&mut self, attempt: u64, videos: Vec<VideoId>) {
+        // Dropping the previous worker cancels its extractor; the job object kills its process tree.
+        self.fetch.take();
         let source = self.source.clone();
         let sender = self.sender.clone();
-        match Worker::start("stream look-ahead", move |cancel| {
-            let result = source.resolve(&video, cancel);
-            sender.event(DesktopEvent::Prefetched { attempt, result });
-        }) {
-            Ok(worker) => self.prefetch = Some((attempt, worker)),
-            Err(error) => self.sender.event(DesktopEvent::Prefetched {
-                attempt,
-                result: Err(error.into()),
-            }),
+        let ids = videos.clone();
+        let started = Worker::start("stream fetch", move |cancel| {
+            let mut left = ids.clone();
+            let outcome = source.resolve_batch(&ids, cancel, |video, result| {
+                left.retain(|id| id != video);
+                sender.event(DesktopEvent::Fetched {
+                    attempt,
+                    video: video.clone(),
+                    result,
+                });
+            });
+            // Every video gets an answer, so no load waits for one that never comes.
+            if let Err(error) = outcome {
+                send_fetch_failure(&sender, attempt, left, error);
+            } else {
+                sender.event(DesktopEvent::FetchDone { attempt });
+            }
+        });
+        match started {
+            Ok(worker) => self.fetch = Some((attempt, worker)),
+            Err(error) => send_fetch_failure(&self.sender, attempt, videos, error.into()),
         }
     }
 
@@ -1743,13 +1862,38 @@ impl Worker {
     }
 }
 
-impl Drop for Worker {
-    fn drop(&mut self) {
+impl Worker {
+    /// Cancel and wait for the thread, for Exit.
+    fn join(mut self) {
         self.cancel.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+impl Drop for Worker {
+    /// Cancel without waiting, so the owner thread never stalls on a running extractor.
+    /// The thread sees the flag within milliseconds and its job object kills the process tree.
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+fn send_fetch_failure(
+    sender: &EventSender,
+    attempt: u64,
+    videos: Vec<VideoId>,
+    error: SourceError,
+) {
+    for video in videos {
+        sender.event(DesktopEvent::Fetched {
+            attempt,
+            video,
+            result: Err(error.clone()),
+        });
+    }
+    sender.event(DesktopEvent::FetchDone { attempt });
 }
 
 fn cancel_worker(worker: &mut Option<(u64, Worker)>, generation: u64) {

@@ -109,6 +109,9 @@ impl Default for Rows {
 #[derive(Default)]
 pub struct ViewState {
     pub volume: u8,
+    pub position_ms: u64,
+    /// `None` for a live stream or one whose length is not known.
+    pub duration_ms: Option<u64>,
     pub playlists: Rows,
     pub tracks: Rows,
     pub opening: Rows,
@@ -249,8 +252,29 @@ impl Ui {
         }
     }
 
+    /// Updates only the progress controls.
+    pub fn set_progress(&self, position_ms: u64, duration_ms: Option<u64>) {
+        let state = &self.state;
+        let clock = |ms: u64| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60);
+        let total = duration_ms.map_or_else(|| "--:--".into(), clock);
+        set_text(state[Id::Elapsed], &clock(position_ms));
+        set_text(state[Id::Total], &total);
+        // The bar counts seconds so a long track still fits the control's 32-bit range.
+        let max = duration_ms.map_or(0, |ms| ms / 1000);
+        unsafe {
+            SendMessageW(state[Id::Progress], PBM_SETRANGE32, 0, max as isize);
+            SendMessageW(
+                state[Id::Progress],
+                PBM_SETPOS,
+                (position_ms / 1000).min(max) as usize,
+                0,
+            );
+        }
+    }
+
     pub fn render(&mut self, model: &ViewState) {
         let state = &self.state;
+        self.set_progress(model.position_ms, model.duration_ms);
         unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
         set_text(state[Id::VolumeLabel], &format!("Volume {}%", model.volume));
         state
@@ -405,6 +429,9 @@ enum Id {
     QueueSearch,
     VolumeLabel,
     Volume,
+    Elapsed,
+    Progress,
+    Total,
     RecallLinks,
     SavedPlaylists,
     Count,
@@ -416,6 +443,7 @@ type Controls = [HWND; Id::Count as usize];
 enum ControlClass {
     Combo,
     Slider,
+    Bar,
     Button,
     Text,
     Edit,
@@ -542,7 +570,16 @@ impl WindowState {
         place(Id::Title, margin, height - 93, width - 2 * margin - 240, 20);
         place(Id::VolumeLabel, width - margin - 228, height - 93, 82, 20);
         place(Id::Volume, width - margin - 146, height - 97, 146, 25);
-        place(Id::Status, margin, height - 71, width - 2 * margin, 34);
+        place(Id::Elapsed, margin, height - 71, 44, 18);
+        place(
+            Id::Progress,
+            margin + 48,
+            height - 69,
+            width - 2 * margin - 96,
+            14,
+        );
+        place(Id::Total, width - margin - 44, height - 71, 44, 18);
+        place(Id::Status, margin, height - 51, width - 2 * margin, 18);
         buttons(
             &[
                 Id::Shuffle,
@@ -730,7 +767,7 @@ impl WindowState {
 fn register_class() -> Result<(), HostError> {
     let common = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
     };
     if unsafe { InitCommonControlsEx(&common) } == 0 {
         return Err(Error::from_win32());
@@ -812,6 +849,9 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Status, TEXT, "", 0),
         (Id::VolumeLabel, TEXT, "Volume", 0),
         (Id::Volume, ControlClass::Slider, "Volume", TBS_NOTICKS),
+        (Id::Elapsed, TEXT, "0:00", 0),
+        (Id::Progress, ControlClass::Bar, "Track progress", 0),
+        (Id::Total, TEXT, "--:--", 0),
         (Id::Shuffle, BUTTON, "New Shuffle", 0),
         (Id::Resume, BUTTON, "Resume", 0),
         (Id::Replay, BUTTON, "Replay this order", 0),
@@ -835,12 +875,15 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             | WS_VISIBLE
             | if class == TEXT {
                 SS_NOPREFIX
+            } else if class == ControlClass::Bar {
+                0
             } else {
                 WS_TABSTOP
             };
         let class_name = match class {
             ControlClass::Combo => w!("COMBOBOX"),
             ControlClass::Slider => TRACKBAR_CLASSW,
+            ControlClass::Bar => PROGRESS_CLASSW,
             BUTTON => w!("BUTTON"),
             TEXT => w!("STATIC"),
             EDIT => w!("EDIT"),
@@ -1047,6 +1090,22 @@ mod tests {
             SendMessageW(ui.state.window, WM_HSCROLL, 0, slider as isize);
         }
         assert_eq!(receive.try_recv().unwrap(), UiAction::SetVolume(8));
+    }
+
+    #[test]
+    fn progress_shows_elapsed_and_total_and_unknown_length() {
+        let ui = Ui::open(|_| {}).unwrap();
+        ui.set_progress(65_400, Some(215_000));
+        let bar = ui.state[Id::Progress];
+        assert_eq!(get_text(ui.state[Id::Elapsed]), "1:05");
+        assert_eq!(get_text(ui.state[Id::Total]), "3:35");
+        unsafe {
+            assert_eq!(SendMessageW(bar, PBM_GETRANGE, 0, 0), 215);
+            assert_eq!(SendMessageW(bar, PBM_GETPOS, 0, 0), 65);
+        }
+        ui.set_progress(3_000, None);
+        assert_eq!(get_text(ui.state[Id::Total]), "--:--");
+        unsafe { assert_eq!(SendMessageW(bar, PBM_GETPOS, 0, 0), 0) };
     }
 
     #[test]

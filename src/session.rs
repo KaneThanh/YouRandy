@@ -362,7 +362,7 @@ impl Session {
                         effects.push(Effect::Status("Playback stopped".into()));
                         self.wait(&mut effects);
                     }
-                    PlayerEvent::Ready { .. } => {}
+                    PlayerEvent::Ready { .. } | PlayerEvent::Duration { .. } => {}
                 }
             }
             _ => {}

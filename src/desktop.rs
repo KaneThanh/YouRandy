@@ -293,6 +293,9 @@ pub struct Desktop {
     save_error: Option<String>,
     exiting: bool,
     dirty: bool,
+    /// Position and length of the loaded track; only the displayed second matters.
+    progress: (u64, Option<u64>),
+    progress_changed: bool,
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
     streams: StreamCache,
@@ -329,6 +332,8 @@ impl Desktop {
             save_error: None,
             exiting: false,
             dirty: true,
+            progress: (0, None),
+            progress_changed: false,
             timing: None,
             load_timing: None,
             streams: StreamCache::default(),
@@ -354,7 +359,10 @@ impl Desktop {
         {
             return effects;
         }
-        self.dirty |= !matches!(&event, DesktopEvent::Player(PlayerEvent::Progress { .. }));
+        self.dirty |= !matches!(
+            &event,
+            DesktopEvent::Player(PlayerEvent::Progress { .. } | PlayerEvent::Duration { .. })
+        );
         match event {
             DesktopEvent::Action(action) => self.action(action, now, &mut effects),
             DesktopEvent::Progress { attempt, row, read } if self.is_import(attempt, row) => {
@@ -454,6 +462,7 @@ impl Desktop {
             }
             DesktopEvent::Player(event) => {
                 self.measure_audio(&event, now);
+                self.track_progress(&event);
                 let started = matches!(event, PlayerEvent::PlaybackRestarted { generation }
                     if self.session.loaded_generation() == Some(generation));
                 let input = match event {
@@ -908,6 +917,8 @@ impl Desktop {
                     if let Some(timing) = &mut self.load_timing {
                         timing.offset_ms = offset_ms;
                     }
+                    self.progress = (0, None);
+                    self.progress_changed = true;
                     output.push(DesktopEffect::Load {
                         generation,
                         stream,
@@ -1178,6 +1189,33 @@ impl Desktop {
         }
     }
 
+    fn track_progress(&mut self, event: &PlayerEvent) {
+        if self.session.loaded_generation() != Some(event.generation()) {
+            return;
+        }
+        match *event {
+            PlayerEvent::Progress { position_ms, .. } => {
+                self.progress_changed |= self.progress.0 / 1000 != position_ms / 1000;
+                self.progress.0 = position_ms;
+            }
+            PlayerEvent::Duration { duration_ms, .. } => {
+                self.progress_changed |= self.progress.1 != duration_ms;
+                self.progress.1 = duration_ms;
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether the whole view needs a render; clears the request.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// The progress to show when it changed since the last call; clears the request.
+    pub fn take_progress(&mut self) -> Option<(u64, Option<u64>)> {
+        std::mem::take(&mut self.progress_changed).then_some(self.progress)
+    }
+
     fn measure_audio(&mut self, event: &PlayerEvent, now: Instant) {
         if let Some(timing) = self
             .load_timing
@@ -1251,6 +1289,8 @@ impl Desktop {
         let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
         ViewState {
             volume: self.volume,
+            position_ms: self.progress.0,
+            duration_ms: self.progress.1,
             playlists: Rows::new(labels.len(), move |index| {
                 labels.get(index).cloned().unwrap_or_default()
             }),
@@ -1671,11 +1711,15 @@ impl NativeApp<'_> {
             self.host.schedule(deadline)?;
             self.deadline = deadline;
         }
-        if self.desktop.dirty {
-            if let Some(ui) = &mut self.ui {
+        // A full render already carries the progress.
+        let full = self.desktop.take_dirty();
+        let progress = self.desktop.take_progress();
+        if let Some(ui) = &mut self.ui {
+            if full {
                 ui.render(&self.desktop.view());
+            } else if let Some((position_ms, duration_ms)) = progress {
+                ui.set_progress(position_ms, duration_ms);
             }
-            self.desktop.dirty = false;
         }
         let session = &self.desktop.session;
         let active = self

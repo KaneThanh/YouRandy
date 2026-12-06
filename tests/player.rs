@@ -246,3 +246,18 @@ impl WaveFixture {
         }
     }
 }
+
+#[test]
+#[ignore = "requires YOURANDY_LIBMPV_DIR with a compatible x64 libmpv-2.dll"]
+fn duration_event_follows_load() {
+    let directory = PathBuf::from(std::env::var_os("YOURANDY_LIBMPV_DIR").unwrap());
+    let mut player = Player::open_from(&directory, AudioOutput::Null).unwrap();
+    let sample = WaveFixture::create();
+    player.load(1, sample.resolve(), 0, true).unwrap();
+    // The fixture holds 16,000 samples at 8 kHz, which is 2 s.
+    wait_for(&mut player, |event| {
+        matches!(event, PlayerEvent::Duration { generation: 1, duration_ms: Some(ms) }
+            if (1_000..=3_000).contains(ms))
+    });
+    player.stop();
+}

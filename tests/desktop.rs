@@ -1191,3 +1191,96 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
     assert_eq!(desktop.snapshot().unwrap().entries[0].heard_ms, 4_999);
     assert_eq!(server.join().unwrap(), 2);
 }
+
+/// A two-track session whose first track has loaded; returns the fetch job's attempt and the load's generation.
+fn loaded_pair(directory: &std::path::Path, now: Instant) -> (Desktop, u64, u64) {
+    let mut store = Store::open(&directory.join("progress.sqlite3")).unwrap();
+    let id = PlaylistId::YouTube("PLprogress".into());
+    let tracks = [youtube('A'), youtube('B')];
+    store
+        .save_listing(&listing(
+            id.clone(),
+            vec![track(tracks[0].clone(), "A"), track(tracks[1].clone(), "B")],
+        ))
+        .unwrap();
+    store.replace_session(&[id], &tracks, 0).unwrap();
+    let mut desktop = Desktop::new(store, Recordings::default()).unwrap();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('A'));
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('A'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    (desktop, attempt, generation)
+}
+
+fn progress(desktop: &mut Desktop, generation: u64, position_ms: u64, now: Instant) {
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Progress {
+            generation,
+            position_ms,
+        }),
+        now,
+    );
+}
+
+#[test]
+fn progress_does_not_mark_view_dirty_without_second_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, generation) = loaded_pair(directory.path(), now);
+    desktop.take_dirty();
+    desktop.take_progress();
+    progress(&mut desktop, generation, 1_100, now);
+    progress(&mut desktop, generation, 1_900, now);
+    assert_eq!(desktop.take_progress(), Some((1_900, None)));
+    assert_eq!(desktop.take_progress(), None);
+    progress(&mut desktop, generation, 1_950, now);
+    assert_eq!(desktop.take_progress(), None);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Duration {
+            generation,
+            duration_ms: Some(180_000),
+        }),
+        now,
+    );
+    assert_eq!(desktop.take_progress(), Some((1_950, Some(180_000))));
+    progress(&mut desktop, generation, 2_000, now);
+    assert_eq!(desktop.take_progress(), Some((2_000, Some(180_000))));
+    assert!(!desktop.take_dirty(), "progress never needs a full render");
+}
+
+#[test]
+fn progress_resets_on_track_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, attempt, generation) = loaded_pair(directory.path(), now);
+    progress(&mut desktop, generation, 5_000, now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Duration {
+            generation,
+            duration_ms: Some(180_000),
+        }),
+        now,
+    );
+    let view = desktop.view();
+    assert_eq!((view.position_ms, view.duration_ms), (5_000, Some(180_000)));
+    desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    let next = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('B'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    assert_ne!(next, generation);
+    let view = desktop.view();
+    assert_eq!((view.position_ms, view.duration_ms), (0, None));
+    // A late event of the previous track is ignored.
+    progress(&mut desktop, generation, 9_000, now);
+    assert_eq!(desktop.view().position_ms, 0);
+}

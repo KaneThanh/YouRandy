@@ -54,15 +54,42 @@ impl std::error::Error for PlayerError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PlayerEvent {
-    Ready { generation: u64 },
-    PlaybackRestarted { generation: u64 },
-    Progress { generation: u64, position_ms: u64 },
-    Paused { generation: u64, paused: bool },
-    Buffering { generation: u64, buffering: bool },
-    Seeking { generation: u64, seeking: bool },
-    Eof { generation: u64 },
-    Stopped { generation: u64 },
-    Failed { generation: u64, error: PlayerError },
+    Ready {
+        generation: u64,
+    },
+    PlaybackRestarted {
+        generation: u64,
+    },
+    Progress {
+        generation: u64,
+        position_ms: u64,
+    },
+    Duration {
+        generation: u64,
+        duration_ms: Option<u64>,
+    },
+    Paused {
+        generation: u64,
+        paused: bool,
+    },
+    Buffering {
+        generation: u64,
+        buffering: bool,
+    },
+    Seeking {
+        generation: u64,
+        seeking: bool,
+    },
+    Eof {
+        generation: u64,
+    },
+    Stopped {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        error: PlayerError,
+    },
 }
 
 impl PlayerEvent {
@@ -71,6 +98,7 @@ impl PlayerEvent {
             Self::Ready { generation }
             | Self::PlaybackRestarted { generation }
             | Self::Progress { generation, .. }
+            | Self::Duration { generation, .. }
             | Self::Paused { generation, .. }
             | Self::Buffering { generation, .. }
             | Self::Seeking { generation, .. }
@@ -152,6 +180,7 @@ impl Player {
         player.api.check("initialize playback", status)?;
         for (id, name, format) in [
             (POSITION, c"time-pos", FORMAT_DOUBLE),
+            (DURATION, c"duration", FORMAT_DOUBLE),
             (PAUSE, c"pause", FORMAT_FLAG),
             (BUFFERING, c"paused-for-cache", FORMAT_FLAG),
             (SEEKING, c"seeking", FORMAT_FLAG),
@@ -479,6 +508,19 @@ fn translate_property(event: &NativeEvent, generation: u64) -> Option<PlayerEven
                 position_ms: (seconds * 1_000.0).round() as u64,
             })
         }
+        (DURATION, FORMAT_DOUBLE) => {
+            let seconds = unsafe { *property.data.cast::<f64>() };
+            Some(PlayerEvent::Duration {
+                generation,
+                duration_ms: (seconds.is_finite() && seconds > 0.0)
+                    .then(|| (seconds * 1_000.0).round() as u64),
+            })
+        }
+        // The property became unavailable, as when the next file starts loading.
+        (DURATION, _) => Some(PlayerEvent::Duration {
+            generation,
+            duration_ms: None,
+        }),
         (PAUSE, FORMAT_FLAG) => Some(PlayerEvent::Paused {
             generation,
             paused: unsafe { *property.data.cast::<c_int>() != 0 },
@@ -541,6 +583,7 @@ const POSITION: u64 = 1;
 const PAUSE: u64 = 2;
 const BUFFERING: u64 = 3;
 const SEEKING: u64 = 4;
+const DURATION: u64 = 5;
 
 // These representations mirror the x64 libmpv client header.
 #[repr(C)]

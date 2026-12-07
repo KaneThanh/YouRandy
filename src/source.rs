@@ -1,6 +1,7 @@
 use crate::catalog::{Listing, PlaylistId, Track, TrackId, VideoId};
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     io::{self, BufRead, BufReader, Read},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
@@ -10,7 +11,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex, TryLockError,
+        mpsc, Arc, Mutex, MutexGuard, PoisonError,
     },
     thread,
     time::Duration,
@@ -61,8 +62,45 @@ impl From<io::Error> for SourceError {
 pub struct Source {
     exe: PathBuf,
     prefix: Vec<String>,
-    extractor: Arc<Mutex<()>>,
+    /// Runs that use or wait for the one extractor; the first one has it.
+    extractor: Arc<Mutex<VecDeque<Arc<()>>>>,
 }
+
+/// A place in `Source::extractor`, given up on drop.
+struct Turn<'a> {
+    queue: &'a Mutex<VecDeque<Arc<()>>>,
+    ticket: Arc<()>,
+}
+
+impl<'a> Turn<'a> {
+    fn new(queue: &'a Mutex<VecDeque<Arc<()>>>) -> Self {
+        let turn = Self {
+            queue,
+            ticket: Arc::default(),
+        };
+        turn.queue().push_back(turn.ticket.clone());
+        turn
+    }
+
+    fn queue(&self) -> MutexGuard<'a, VecDeque<Arc<()>>> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn has_come(&self) -> bool {
+        let queue = self.queue();
+        queue
+            .front()
+            .is_some_and(|first| Arc::ptr_eq(first, &self.ticket))
+    }
+}
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.queue()
+            .retain(|other| !Arc::ptr_eq(other, &self.ticket));
+    }
+}
+
 impl Source {
     pub fn new(exe: PathBuf) -> Self {
         Self::with_prefix(exe, vec![])
@@ -100,17 +138,15 @@ impl Source {
         mut row: impl FnMut(&str) -> Result<(), SourceError>,
         mut on_issue: impl FnMut(&str, SourceError),
     ) -> Result<std::process::ExitStatus, SourceError> {
+        // In order of arrival, so that playback waits for one import and not for all queued ones.
+        let turn = Turn::new(&self.extractor);
         // Cancel obsolete requests even while a long playlist import holds the slot.
-        let _extractor = loop {
+        while !turn.has_come() {
             if cancel.load(Ordering::Acquire) {
                 return Err(SourceError::Cancelled);
             }
-            match self.extractor.try_lock() {
-                Ok(guard) => break guard,
-                Err(TryLockError::Poisoned(error)) => break error.into_inner(),
-                Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(25)),
-            }
-        };
+            thread::sleep(Duration::from_millis(25));
+        }
         if cancel.load(Ordering::Acquire) {
             return Err(SourceError::Cancelled);
         }

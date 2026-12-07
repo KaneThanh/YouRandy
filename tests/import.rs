@@ -239,6 +239,41 @@ if ($args -contains '--dump-json') {{
 }
 
 #[test]
+fn waiting_playback_goes_before_the_next_import() {
+    let (dir, source) = fixture(&format!(
+        r#"
+$kind = if ($args -contains '--dump-json') {{ 'playback ' }} else {{ 'import ' }}
+[IO.File]::AppendAllText((Join-Path $PSScriptRoot 'order'), $kind)
+if ($kind -eq 'playback ') {{
+    [Console]::Error.WriteLine('ERROR: Requested format is not available')
+    exit 1
+}}
+{ENTRY}
+{END}
+"#
+    ));
+    let never = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let mut playback = None;
+        source
+            .list(&p(), &never, |read| {
+                if read == 1 && playback.is_none() {
+                    let video = VideoId("AAAAAAAAAAA".into());
+                    let (source, never) = (&source, &never);
+                    playback = Some(scope.spawn(move || source.resolve(&video, never)));
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            })
+            .unwrap();
+        // The owner starts the next queued playlist at once.
+        source.list(&p(), &never, |_| {}).unwrap();
+        assert!(playback.unwrap().join().unwrap().is_err());
+    });
+    let order = std::fs::read_to_string(dir.path().join("order")).unwrap();
+    assert_eq!(order, "import playback import ");
+}
+
+#[test]
 fn fatal_network_and_oversized_output_end_the_job_promptly() {
     let (_dir, src) =
         fixture("[Console]::Error.WriteLine('ERROR: Unable to download API page: HTTP Error 429')");

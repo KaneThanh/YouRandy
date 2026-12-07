@@ -44,3 +44,13 @@ Set-Content -LiteralPath (Join-Path $targetPath 'BUILD.txt') -Encoding UTF8 -Val
     "Last commit: $commit (uncommitted changes may be included)"
 )
 Write-Output "Development build ready: $targetPath\yourandy.exe"
+
+# A shortcut in the Start menu is what makes Windows Search find the app. It points at the fixed
+# folder, so it stays valid after every refresh.
+$programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'YouRandy.lnk'
+$link = (New-Object -ComObject WScript.Shell).CreateShortcut($programs)
+$link.TargetPath = Join-Path $targetPath 'yourandy.exe'
+$link.WorkingDirectory = $targetPath
+$link.Description = 'YouRandy music player'
+$link.Save()
+Write-Output "Start menu shortcut: $programs"

@@ -1,10 +1,10 @@
 //! The rows of the lists: their drawing, icons, hover and keys.
 
 use windows_sys::Win32::{
-    Graphics::Gdi::{PtInRect, RectVisible, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT},
+    Graphics::Gdi::{RectVisible, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT},
     UI::Input::KeyboardAndMouse::{
-        GetFocus, GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE,
-        VK_DOWN, VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
+        GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN,
+        VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
     },
 };
 
@@ -91,7 +91,7 @@ fn fit_column(list: HWND) {
 }
 
 /// Copies as much of `text` as fits, with a final zero.
-unsafe fn copy_text(text: &str, output: *mut u16, capacity: i32) {
+pub(super) unsafe fn copy_text(text: &str, output: *mut u16, capacity: i32) {
     if output.is_null() || capacity <= 0 {
         return;
     }
@@ -162,11 +162,15 @@ impl WindowState {
                 )
             }
             Id::Playlists => {
-                let icon = match self.playlist_rows.borrow().get(row).map(|row| &row.state) {
+                let playlists = self.playlist_rows.borrow();
+                let playlist = playlists.get(row);
+                let icon = match playlist.map(|row| &row.state) {
                     Some(PlaylistState::Queued | PlaylistState::Reading(_)) => {
                         Some((Icon::Cancel, Some(UiAction::CancelImport(row))))
                     }
-                    Some(PlaylistState::Failed(_) | PlaylistState::Cancelled) => {
+                    Some(PlaylistState::Failed(_) | PlaylistState::Cancelled)
+                        if playlist.is_some_and(|row| row.can_retry) =>
+                    {
                         Some((Icon::Retry, Some(UiAction::RetryImport(row))))
                     }
                     _ => None,
@@ -802,6 +806,7 @@ mod tests {
             selected: true,
             count,
             state,
+            can_retry: true,
         }
     }
 
@@ -1173,6 +1178,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_line_that_is_no_link_cannot_be_imported_again() {
+        let (mut ui, receive) = open(96);
+        let failed = |can_retry| PlaylistRow {
+            can_retry,
+            ..playlist(PlaylistState::Failed("Enter a link".into()), None)
+        };
+        ui.render(&ViewState {
+            playlists: Rows::new(2, |_| String::new()),
+            playlist_rows: Rc::new(vec![failed(true), failed(false)]),
+            ..model()
+        });
+        let list = ui.state[Id::Playlists];
+        click(list, 276, 20);
+        click(list, 276, 60);
+        let sent: Vec<_> = receive.try_iter().collect();
+        assert_eq!(
+            sent,
+            [UiAction::RetryImport(0), UiAction::TogglePlaylist(1)]
+        );
     }
 
     #[test]

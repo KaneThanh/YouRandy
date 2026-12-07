@@ -1,10 +1,10 @@
 use std::{
     cell::{Cell, RefCell},
-    ptr::null,
+    ptr::{null, null_mut},
 };
 
 use windows::{
-    core::{w, Error, Result, PCWSTR},
+    core::{w, Interface, Result, PCWSTR},
     Foundation::Numerics::Matrix3x2,
     Win32::{
         Foundation::{BOOL, D2DERR_RECREATE_TARGET},
@@ -17,11 +17,11 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::Gdi::{BeginPaint, EndPaint, GetClipBox, HDC, PAINTSTRUCT},
+    Graphics::Gdi::*,
     UI::{
         Controls::{
-            BeginBufferedPaint, BufferedPaintInit, BufferedPaintUnInit, EndBufferedPaint,
-            BPBF_TOPDOWNDIB,
+            BeginBufferedPaint, BufferedPaintInit, BufferedPaintSetAlpha, BufferedPaintUnInit,
+            EndBufferedPaint, BPBF_TOPDOWNDIB,
         },
         HiDpi::GetDpiForWindow,
     },
@@ -30,7 +30,7 @@ use windows_sys::Win32::{
 use super::theme::{self, Color, Palette};
 
 /// A text style: size in 96-DPI units, weight and whether lines wrap.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum Type {
     Title,
     Label,
@@ -39,11 +39,15 @@ pub enum Type {
     Button,
     Primary,
     Body,
-    /// Ends at the right edge.
+    /// Ends at the right edge, like `Total`.
     Meta,
+    /// Widely spaced capitals.
+    Heading,
+    Elapsed,
+    Total,
 }
 
-const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 7] = [
+const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 10] = [
     (17, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, true),
@@ -51,7 +55,14 @@ const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 7] = [
     (14, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
     (theme::FONT_BODY, DWRITE_FONT_WEIGHT_NORMAL, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, false),
+    (11, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
+    (11, DWRITE_FONT_WEIGHT_NORMAL, false),
+    (11, DWRITE_FONT_WEIGHT_NORMAL, false),
 ];
+const CENTRED: [Type; 2] = [Type::Button, Type::Primary];
+const RIGHT: [Type; 2] = [Type::Meta, Type::Total];
+/// The space after each letter of a heading, in parts of the font size.
+const HEADING_SPACING: f32 = 0.12;
 
 /// Glyphs of Segoe Fluent Icons that Segoe MDL2 Assets has too.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +81,8 @@ pub enum Icon {
     Play = 0xF5B0,
     Pause = 0xF8AE,
     OpenExternal = 0xE8A7,
+    Volume = 0xE767,
+    Search = 0xE721,
 }
 
 #[derive(Clone)]
@@ -91,31 +104,42 @@ pub struct Painter {
     icon_formats: RefCell<Vec<(i32, IDWriteTextFormat)>>,
     dpi: Cell<u32>,
     palette: Cell<Palette>,
+    /// The part of the window being painted, in the coordinates of `content`.
+    area: Cell<RECT>,
+    /// Where to draw with GDI instead, after Direct2D failed.
+    gdi: Cell<HDC>,
     _buffers: Buffers,
+    /// How many of the next drawings fail.
     #[cfg(test)]
-    lose_device: Cell<bool>,
+    failures: Cell<u32>,
 }
 
 impl Painter {
     pub fn new(window: HWND, palette: Palette) -> Result<Self> {
         let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED) }?;
         let mut fonts = None;
-        unsafe { write.GetSystemFontCollection(&mut fonts, false) }?;
-        let fonts = fonts.ok_or_else(Error::empty)?;
+        let found = unsafe { write.GetSystemFontCollection(&mut fonts, false) };
+        let fonts = found.ok().and(fonts);
         let painter = Self {
             factory: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?,
             target: RefCell::default(),
             // Windows 10 has neither the variable Segoe UI nor the Fluent icons.
-            family: installed(&fonts, w!("Segoe UI Variable Text"), w!("Segoe UI"))?,
-            icon_family: installed(&fonts, w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"))?,
+            family: installed(fonts.as_ref(), w!("Segoe UI Variable Text"), w!("Segoe UI")),
+            icon_family: installed(
+                fonts.as_ref(),
+                w!("Segoe Fluent Icons"),
+                w!("Segoe MDL2 Assets"),
+            ),
             write,
             formats: RefCell::default(),
             icon_formats: RefCell::default(),
             dpi: Cell::new(96),
             palette: Cell::new(palette),
+            area: Cell::new(unsafe { std::mem::zeroed() }),
+            gdi: Cell::new(null_mut()),
             _buffers: Buffers::new(),
             #[cfg(test)]
-            lose_device: Cell::new(false),
+            failures: Cell::new(0),
         };
         painter.set_dpi(unsafe { GetDpiForWindow(window) })?;
         Ok(painter)
@@ -132,12 +156,14 @@ impl Painter {
                 self.format(self.family, theme::scale(size, dpi), weight, wrap)
             })
             .collect::<Result<_>>()?;
-        for style in [Type::Button, Type::Primary] {
-            unsafe {
-                formats[style as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        for (styles, alignment) in [
+            (CENTRED, DWRITE_TEXT_ALIGNMENT_CENTER),
+            (RIGHT, DWRITE_TEXT_ALIGNMENT_TRAILING),
+        ] {
+            for style in styles {
+                unsafe { formats[style as usize].SetTextAlignment(alignment)? };
             }
         }
-        unsafe { formats[Type::Meta as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
         self.formats.replace(formats);
         self.icon_formats.take();
         self.dpi.set(dpi);
@@ -201,20 +227,30 @@ impl Painter {
         }
         let mut paint: PAINTSTRUCT = unsafe { std::mem::zeroed() };
         let hdc = unsafe { BeginPaint(window, &mut paint) };
-        if !hdc.is_null() {
-            self.draw(hdc, paint.rcPaint, origin, content);
-            unsafe { EndPaint(window, &paint) };
+        if hdc.is_null() {
+            // Windows would send WM_PAINT again without end.
+            unsafe { ValidateRect(window, null()) };
+            return;
         }
+        self.draw(hdc, paint.rcPaint, origin, content);
+        unsafe { EndPaint(window, &paint) };
     }
 
     fn draw(&self, hdc: HDC, area: RECT, origin: POINT, content: impl Fn()) {
         if area.right <= area.left || area.bottom <= area.top {
             return;
         }
-        let mut buffer = std::ptr::null_mut();
+        self.area.set(RECT {
+            left: area.left + origin.x,
+            top: area.top + origin.y,
+            right: area.right + origin.x,
+            bottom: area.bottom + origin.y,
+        });
+        let mut buffer = null_mut();
         let buffered =
             unsafe { BeginBufferedPaint(hdc, &area, BPBF_TOPDOWNDIB, null(), &mut buffer) };
         if buffered == 0 {
+            self.draw_with_gdi(hdc, origin, &content);
             return;
         }
         let mut result = self.render(buffer, area, origin, &content);
@@ -222,7 +258,61 @@ impl Painter {
             self.target.take();
             result = self.render(buffer, area, origin, &content);
         }
-        unsafe { EndBufferedPaint(buffered, result.is_ok().into()) };
+        if result.is_err() {
+            // The next WM_PAINT tries a new target.
+            self.target.take();
+            self.draw_with_gdi(buffer, origin, &content);
+            // GDI leaves alpha at zero, which the backdrop would shine through.
+            unsafe { BufferedPaintSetAlpha(buffered, null(), 255) };
+        }
+        unsafe { EndBufferedPaint(buffered, 1) };
+    }
+
+    /// Draws `content` plainly: opaque rectangles, text and icons.
+    fn draw_with_gdi(&self, hdc: HDC, origin: POINT, content: &impl Fn()) {
+        unsafe {
+            let saved = SaveDC(hdc);
+            OffsetViewportOrgEx(hdc, -origin.x, -origin.y, null_mut());
+            SetBkMode(hdc, TRANSPARENT as i32);
+            self.gdi.set(hdc);
+            self.gdi_fill(self.area.get(), self.palette.get().window);
+            content();
+            self.gdi.set(null_mut());
+            RestoreDC(hdc, saved);
+        }
+    }
+
+    fn gdi_fill(&self, rect: RECT, color: Color) {
+        let hdc = self.gdi.get();
+        unsafe {
+            SetDCBrushColor(hdc, color.colorref());
+            FillRect(hdc, &rect, GetStockObject(DC_BRUSH));
+        }
+    }
+
+    /// `size` is in 96-DPI units.
+    fn gdi_text(
+        &self,
+        text: &[u16],
+        mut rect: RECT,
+        (family, size, weight): (PCWSTR, i32, DWRITE_FONT_WEIGHT),
+        format: u32,
+        color: Color,
+    ) {
+        let hdc = self.gdi.get();
+        let height = -theme::scale(size, self.dpi.get());
+        let charset = DEFAULT_CHARSET as u32;
+        unsafe {
+            let font = CreateFontW(
+                height, 0, 0, 0, weight.0, 0, 0, 0, charset, 0, 0, 0, 0, family.0,
+            );
+            let previous = SelectObject(hdc, font);
+            SetTextColor(hdc, color.colorref());
+            let format = format | DT_NOPREFIX | DT_END_ELLIPSIS;
+            DrawTextW(hdc, text.as_ptr(), text.len() as i32, &mut rect, format);
+            SelectObject(hdc, previous);
+            DeleteObject(font);
+        }
     }
 
     fn render(&self, hdc: HDC, area: RECT, origin: POINT, content: &impl Fn()) -> Result<()> {
@@ -246,7 +336,8 @@ impl Painter {
             target.dc.Clear(Some(&color(self.palette.get().window)));
             content();
             #[cfg(test)]
-            if self.lose_device.take() {
+            if self.failures.get() > 0 {
+                self.failures.set(self.failures.get() - 1);
                 let _ = target.dc.EndDraw(None, None);
                 return Err(D2DERR_RECREATE_TARGET.into());
             }
@@ -280,9 +371,21 @@ impl Painter {
         Ok(target)
     }
 
+    /// The target, when drawing in `rect` would change what is painted now.
+    fn target_for(&self, rect: RECT) -> Option<Target> {
+        let mut common = rect;
+        if unsafe { IntersectRect(&mut common, &rect, &self.area.get()) } == 0 {
+            return None;
+        }
+        self.target().ok()
+    }
+
     /// Draws a panel. Like `bar` and `text`, only for use inside the `content` of `paint`.
     pub fn card(&self, rect: RECT) {
         let palette = self.palette.get();
+        if !self.gdi.get().is_null() {
+            return self.gdi_fill(rect, palette.card_control);
+        }
         self.glass(
             rect,
             theme::RADIUS_CARD,
@@ -294,11 +397,14 @@ impl Painter {
     /// Draws the floating now-playing bar.
     pub fn bar(&self, rect: RECT) {
         let palette = self.palette.get();
+        if !self.gdi.get().is_null() {
+            return self.gdi_fill(rect, palette.bar_control);
+        }
         self.glass(rect, theme::RADIUS_BAR, palette.bar, palette.bar_highlight);
     }
 
     fn glass(&self, rect: RECT, radius: i32, fill: Color, highlight: Color) {
-        let Ok(Target { dc, brush }) = self.target() else {
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
             return;
         };
         let radius = theme::scale(radius, self.dpi.get()) as f32;
@@ -336,7 +442,10 @@ impl Painter {
 
     /// Fills a rounded rectangle. `radius` is in physical pixels.
     pub fn fill(&self, rect: RECT, radius: f32, color: Color) {
-        let Ok(Target { dc, brush }) = self.target() else {
+        if !self.gdi.get().is_null() {
+            return self.gdi_fill(rect, color.over(self.palette.get().card_control));
+        }
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
             return;
         };
         unsafe {
@@ -347,7 +456,16 @@ impl Painter {
 
     /// Draws a line of `width` along the inside of a rounded rectangle, in physical pixels.
     pub fn ring(&self, rect: RECT, radius: f32, width: f32, color: Color) {
-        let Ok(Target { dc, brush }) = self.target() else {
+        let hdc = self.gdi.get();
+        if !hdc.is_null() {
+            let color = color.over(self.palette.get().card_control);
+            unsafe {
+                SetDCBrushColor(hdc, color.colorref());
+                FrameRect(hdc, &rect, GetStockObject(DC_BRUSH));
+            }
+            return;
+        }
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
             return;
         };
         let (rect, half) = (rect_f(rect), width / 2.0);
@@ -365,16 +483,54 @@ impl Painter {
 
     /// Draws text that ends in an ellipsis when it does not fit.
     pub fn text(&self, text: &str, rect: RECT, style: Type, fill: Color) {
-        let Ok(Target { dc, brush }) = self.target() else {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        if !self.gdi.get().is_null() {
+            let (size, weight, wrap) = TYPES[style as usize];
+            let lines = if wrap {
+                DT_WORDBREAK
+            } else {
+                DT_SINGLELINE | DT_VCENTER
+            };
+            let side = match style {
+                _ if CENTRED.contains(&style) => DT_CENTER,
+                _ if RIGHT.contains(&style) => DT_RIGHT,
+                _ => DT_LEFT,
+            };
+            return self.gdi_text(&text, rect, (self.family, size, weight), lines | side, fill);
+        }
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
             return;
         };
-        let text: Vec<u16> = text.encode_utf16().collect();
+        let format = &self.formats.borrow()[style as usize];
+        let bounds = rect_f(rect);
         unsafe {
             brush.SetColor(&color(fill));
+            if style == Type::Heading {
+                let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+                let spaced = || -> Result<IDWriteTextLayout1> {
+                    let layout = self.write.CreateTextLayout(&text, format, width, height)?;
+                    let layout: IDWriteTextLayout1 = layout.cast()?;
+                    let all = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: text.len() as u32,
+                    };
+                    let space = HEADING_SPACING * format.GetFontSize();
+                    layout.SetCharacterSpacing(0.0, space, 0.0, all)?;
+                    Ok(layout)
+                };
+                if let Ok(layout) = spaced() {
+                    let start = D2D_POINT_2F {
+                        x: bounds.left,
+                        y: bounds.top,
+                    };
+                    dc.DrawTextLayout(start, &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    return;
+                }
+            }
             dc.DrawText(
                 &text,
-                &self.formats.borrow()[style as usize],
-                &rect_f(rect),
+                format,
+                &bounds,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 DWRITE_MEASURING_MODE_NATURAL,
@@ -403,7 +559,14 @@ impl Painter {
 
     /// Draws an icon of `size` 96-DPI units in the middle of `rect`.
     pub fn icon(&self, icon: Icon, rect: RECT, size: i32, fill: Color) {
-        let (Ok(Target { dc, brush }), Ok(format)) = (self.target(), self.icon_format(size)) else {
+        if !self.gdi.get().is_null() {
+            let font = (self.icon_family, size, DWRITE_FONT_WEIGHT_NORMAL);
+            let middle = DT_SINGLELINE | DT_VCENTER | DT_CENTER;
+            return self.gdi_text(&[icon as u16], rect, font, middle, fill);
+        }
+        let (Some(Target { dc, brush }), Ok(format)) =
+            (self.target_for(rect), self.icon_format(size))
+        else {
             return;
         };
         unsafe {
@@ -449,11 +612,14 @@ impl Drop for Buffers {
     }
 }
 
-/// `family` when the system has it, otherwise `fallback`.
-fn installed(fonts: &IDWriteFontCollection, family: PCWSTR, fallback: PCWSTR) -> Result<PCWSTR> {
+/// `family` when the system surely has it, otherwise `fallback`.
+fn installed(fonts: Option<&IDWriteFontCollection>, family: PCWSTR, fallback: PCWSTR) -> PCWSTR {
     let (mut index, mut exists) = (0, BOOL(0));
-    unsafe { fonts.FindFamilyName(family, &mut index, &mut exists) }?;
-    Ok(if exists.as_bool() { family } else { fallback })
+    let found = fonts.map(|fonts| unsafe { fonts.FindFamilyName(family, &mut index, &mut exists) });
+    match found {
+        Some(Ok(())) if exists.as_bool() => family,
+        _ => fallback,
+    }
 }
 
 fn color(color: Color) -> D2D1_COLOR_F {
@@ -487,8 +653,8 @@ fn rect_f(rect: RECT) -> D2D_RECT_F {
 pub(super) mod tests {
     use super::*;
     use crate::ui::theme::{Backdrop, BG_TINT, CARD_OPAQUE};
-    use windows::core::{IUnknown, IUnknown_Vtbl, Interface};
-    use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::GetDesktopWindow};
+    use windows::core::{IUnknown, IUnknown_Vtbl};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     /// A 32-bit bitmap that keeps the alpha of what is drawn on it.
     pub(in crate::ui) struct Bitmap {
@@ -588,7 +754,7 @@ pub(super) mod tests {
         assert_eq!(first.pixel(50, 50), 0xff0b1519);
         let before = painter.target().unwrap().dc;
 
-        painter.lose_device.set(true);
+        painter.failures.set(1);
         let second = Bitmap::new(100, 100);
         painter.paint(std::ptr::null_mut(), Some(second.hdc), origin, || {
             painter.card(RECT_20_80)
@@ -617,5 +783,69 @@ pub(super) mod tests {
         // The highlight covers the first line of the card only.
         assert!(bitmap.pixel(40, 10) & 0xff > 0x25);
         assert_eq!(bitmap.pixel(40, 11), 0xff0b1519);
+    }
+
+    #[test]
+    fn plain_opaque_drawing_replaces_a_failed_direct2d() {
+        let painter = painter();
+        let bitmap = Bitmap::new(100, 100);
+        // The first failure and the second try.
+        painter.failures.set(2);
+        let origin = POINT { x: 10, y: 10 };
+        painter.paint(null_mut(), Some(bitmap.hdc), origin, || {
+            painter.card(RECT_20_80);
+            painter.text("YouRandy", RECT_20_80, Type::Title, theme::TEXT_PRIMARY);
+        });
+        assert_eq!(bitmap.pixel(5, 5), 0xff05080a);
+        assert_eq!(bitmap.pixel(95, 95), 0xff05080a);
+        assert_eq!(bitmap.pixel(12, 12), 0xff0b1519);
+        assert_eq!(bitmap.pixel(68, 68), 0xff0b1519);
+        let text = (10..70)
+            .flat_map(|y| (10..70).map(move |x| (x, y)))
+            .filter(|(x, y)| bitmap.pixel(*x, *y) & 0xff > 0xc0)
+            .count();
+        assert!(text > 50, "{text}");
+        // The next paint is glass again.
+        let next = Bitmap::new(100, 100);
+        painter.paint(null_mut(), Some(next.hdc), origin, || {
+            painter.card(RECT_20_80)
+        });
+        assert_eq!(next.pixel(5, 5), TINT);
+    }
+
+    #[test]
+    fn surfaces_outside_the_painted_area_are_skipped() {
+        let painter = painter();
+        let bitmap = Bitmap::new(30, 30);
+        painter.paint(null_mut(), Some(bitmap.hdc), POINT { x: 10, y: 10 }, || {
+            // Painted are 10 to 40.
+            for (left, right, drawn) in [
+                (0, 10, false),
+                (0, 11, true),
+                (39, 50, true),
+                (40, 50, false),
+            ] {
+                let rect = RECT {
+                    left,
+                    right,
+                    ..RECT_20_80
+                };
+                assert_eq!(painter.target_for(rect).is_some(), drawn, "{left} {right}");
+            }
+        });
+    }
+
+    #[test]
+    fn missing_font_list_or_family_gives_the_fallback() {
+        let painter = painter();
+        let mut fonts = None;
+        unsafe { painter.write.GetSystemFontCollection(&mut fonts, false) }.unwrap();
+        let name = |fonts, family| unsafe { installed(fonts, family, w!("Segoe UI")).to_string() };
+        assert_eq!(name(None, w!("Arial")).unwrap(), "Segoe UI");
+        assert_eq!(
+            name(fonts.as_ref(), w!("No such family")).unwrap(),
+            "Segoe UI"
+        );
+        assert_eq!(name(fonts.as_ref(), w!("Arial")).unwrap(), "Arial");
     }
 }

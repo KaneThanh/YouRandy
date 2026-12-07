@@ -10,16 +10,18 @@ use windows_sys::{
     Win32::{
         Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, POINT, RECT},
         Graphics::Gdi::{
-            CreateFontW, DeleteObject, GetStockObject, InvalidateRect, MapWindowPoints,
-            RedrawWindow, SetBkColor, SetDCBrushColor, SetTextColor, CLEARTYPE_QUALITY,
-            CLIP_DEFAULT_PRECIS, DC_BRUSH, DEFAULT_CHARSET, FW_NORMAL, HDC, HFONT,
-            OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+            CreateFontW, DeleteObject, DrawTextW, GetDC, GetStockObject, InvalidateRect,
+            MapWindowPoints, PtInRect, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
+            SetDCBrushColor, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DC_BRUSH,
+            DEFAULT_CHARSET, DT_SINGLELINE, FW_NORMAL, HDC, HFONT, OUT_DEFAULT_PRECIS,
+            RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::*,
+            HiDpi::AdjustWindowRectExForDpi,
             Input::KeyboardAndMouse::{
-                EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus,
+                EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -32,7 +34,7 @@ mod lists;
 pub mod paint;
 pub mod theme;
 
-use paint::{Painter, Type};
+use paint::{Icon, Painter, Type};
 use theme::{scale, Palette, Settings};
 
 use crate::{
@@ -45,17 +47,39 @@ use crate::{
 const WINDOW_CLASS: PCWSTR = w!("YouRandy.PlaylistWindow");
 // The Windows SDK defines TBM_GETPOS as WM_USER.
 const TBM_GETPOS: u32 = WM_USER;
+/// Set for the test process that checks how the first ShowWindow behaves.
+const START_PROBE: &str = "YOURANDY_TEST_START";
 // Sizes are in 96-DPI units, scaled to the DPI of the window.
-const MIN_WIDTH: i32 = 930;
-const MIN_HEIGHT: i32 = 655;
-const MIN_CLIENT_WIDTH: i32 = 900;
-const MIN_CLIENT_HEIGHT: i32 = 610;
+const MIN_CLIENT: (i32, i32) = (900, 610);
+const DEFAULT_CLIENT: (i32, i32) = (1080, 700);
+/// Below this client width the queue is a tab of the centre card.
+const WIDE: i32 = 1000;
+/// In the system menu, where Windows uses the low four bits itself.
+const EXIT_COMMAND: usize = 0x0010;
 const LISTS: [Id; 5] = [
     Id::Playlists,
     Id::Tracks,
     Id::Opening,
     Id::Queue,
     Id::Unavailable,
+];
+const TABS: [Id; 3] = [Id::TracksTab, Id::OpeningTab, Id::QueueTab];
+/// Text fields, whose frames are part of the surface behind them.
+const FIELDS: [Id; 3] = [Id::Input, Id::TracksSearch, Id::QueueSearch];
+const HINTS: [&str; FIELDS.len()] = [
+    "Paste YouTube playlist links",
+    "Search tracks",
+    "Search queue",
+];
+/// Buttons that show only an icon. Their names appear as tooltips.
+const ICON_BUTTONS: [Id; 7] = [
+    Id::Back,
+    Id::PlayPause,
+    Id::Next,
+    Id::Favourite,
+    Id::OpenYouTube,
+    Id::SearchQueue,
+    Id::DismissStatus,
 ];
 
 thread_local! {
@@ -148,6 +172,8 @@ pub struct PlaylistRow {
     /// Tracks available; `None` until known.
     pub count: Option<usize>,
     pub state: PlaylistState,
+    /// False for a line that is no playlist link, so there is nothing to import again.
+    pub can_retry: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -296,9 +322,9 @@ impl Ui {
         );
         let created = Painter::new(window, palette).and_then(|painter| {
             let controls = create_controls(window)?;
-            Ok((painter, controls))
+            Ok((painter, controls, create_tips(window, &controls)?))
         });
-        let (painter, controls) = match created {
+        let (painter, controls, tips) = match created {
             Ok(created) => created,
             Err(error) => {
                 unsafe { DestroyWindow(window) };
@@ -308,11 +334,13 @@ impl Ui {
         let state = Box::new(WindowState {
             window,
             controls,
+            tips,
             font: RefCell::new(Font(null_mut())),
             painter,
             settings: Cell::new(settings),
             layered: Cell::new(false),
             surfaces: Cell::new(unsafe { std::mem::zeroed() }),
+            fields: Cell::new(unsafe { std::mem::zeroed() }),
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
             playlist_rows: RefCell::default(),
@@ -321,8 +349,13 @@ impl Ui {
             hover: Cell::new(None),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
+            queue_total: Cell::new(0),
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
+            searching: Cell::new(false),
+            narrow: Cell::new(false),
+            opening_tab: Cell::new(false),
+            queue_tab: Cell::new(false),
             dragging: Cell::new(false),
             progress: Cell::default(),
             scrubbing: Cell::new(false),
@@ -338,6 +371,9 @@ impl Ui {
                 GWLP_USERDATA,
                 (&*state as *const WindowState) as isize,
             );
+            let menu = GetSystemMenu(window, 0);
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, EXIT_COMMAND, w!("Exit YouRandy"));
             SetWindowSubclass(
                 state[Id::Volume],
                 Some(volume_proc),
@@ -350,6 +386,14 @@ impl Ui {
                 1,
                 &*state as *const WindowState as usize,
             );
+            for (index, id) in FIELDS.into_iter().enumerate() {
+                SetWindowSubclass(
+                    state[id],
+                    Some(field_proc),
+                    index,
+                    &*state as *const WindowState as usize,
+                );
+            }
             for (id, _) in LABELS {
                 SetWindowSubclass(
                     state[id],
@@ -390,6 +434,11 @@ impl Ui {
     pub fn show(&self) {
         let window = self.state.window;
         unsafe {
+            if cfg!(test) && std::env::var_os(START_PROBE).is_none() {
+                // Tests must not take the keyboard from the user or from each other.
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                return;
+            }
             let command = if IsIconic(window) != 0 {
                 SW_RESTORE
             } else {
@@ -417,7 +466,7 @@ impl Ui {
             }
             self.state.saved_playlists.replace(links);
             ShowWindow(combo, SW_SHOW);
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(combo);
+            SetFocus(combo);
             SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
         }
     }
@@ -459,7 +508,7 @@ impl Ui {
         if !state.dragging.get() {
             unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
         }
-        set_text(state[Id::VolumeLabel], &format!("Volume {}%", model.volume));
+        set_text(state[Id::VolumeLabel], &format!("{}%", model.volume));
         state
             .recording_keys
             .replace(Rc::clone(&model.recording_keys));
@@ -483,9 +532,9 @@ impl Ui {
             }
             unsafe { InvalidateRect(list, null(), 0) };
         }
-        if state.unavailable_count.replace(model.unavailable.len) != model.unavailable.len {
-            state.show_unavailable();
-        }
+        state.queue_total.set(model.queue_total);
+        state.unavailable_count.set(model.unavailable.len);
+        state.name_queue();
         if state.queue_cursor.replace(model.queue_cursor) != model.queue_cursor {
             if let Some(cursor) = model
                 .queue_cursor
@@ -501,6 +550,7 @@ impl Ui {
             &model.title
         };
         set_text(state[Id::Title], title);
+        set_text(state[Id::Subtitle], &model.subtitle);
         let names = ["Add to favourites", "Remove from favourites"];
         state.set_on(Id::Favourite, model.favourite, names);
         state.set_on(Id::PlayPause, model.play_requested, ["Play", "Pause"]);
@@ -516,8 +566,15 @@ impl Ui {
             (Id::Favourite, model.can_favourite),
             (Id::OpenYouTube, model.can_open_youtube),
         ] {
+            if !enabled {
+                state.leave(id);
+            }
             unsafe { EnableWindow(state[id], enabled.into()) };
         }
+        // They share one place, and are never both enabled.
+        let replay = model.can_replay && !model.can_resume;
+        state.show(Id::Resume, !replay);
+        state.show(Id::Replay, replay);
     }
 }
 
@@ -558,36 +615,28 @@ pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -
 }
 
 /// Text drawn on the glass by `label_proc`.
-const LABELS: [(Id, Type); 9] = [
+const LABELS: [(Id, Type); 8] = [
+    (Id::LibraryLabel, Type::Heading),
     (Id::InputLabel, Type::Label),
-    (Id::PlaylistsLabel, Type::Label),
-    (Id::TracksLabel, Type::Label),
-    (Id::OpeningLabel, Type::Label),
-    (Id::QueueLabel, Type::Label),
+    (Id::QueueLabel, Type::Heading),
     (Id::Title, Type::Title),
-    (Id::VolumeLabel, Type::Label),
-    (Id::Elapsed, Type::Label),
-    (Id::Total, Type::Label),
+    (Id::Subtitle, Type::Label),
+    (Id::VolumeLabel, Type::Meta),
+    (Id::Elapsed, Type::Elapsed),
+    (Id::Total, Type::Total),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
 #[repr(u16)]
 enum Id {
-    Input = 1,
+    // 1 and 2 are IDOK and IDCANCEL, which IsDialogMessage sends for Enter and Escape.
+    Input = 3,
     Import,
     ConnectSpotify,
     DisconnectSpotify,
-    Exit,
     Playlists,
-    TogglePlaylist,
-    CancelImport,
-    RetryImport,
     Tracks,
-    AddOpening,
     Opening,
-    RemoveOpening,
-    MoveOpeningUp,
-    MoveOpeningDown,
     Queue,
     Recordings,
     Video,
@@ -600,11 +649,10 @@ enum Id {
     Next,
     RetryPlayback,
     Title,
+    Subtitle,
     Status,
+    LibraryLabel,
     InputLabel,
-    PlaylistsLabel,
-    TracksLabel,
-    OpeningLabel,
     QueueLabel,
     RecordingsLabel,
     VideoLabel,
@@ -612,6 +660,7 @@ enum Id {
     ToggleUnavailable,
     Unavailable,
     TracksSearch,
+    SearchQueue,
     QueueSearch,
     VolumeLabel,
     Volume,
@@ -625,6 +674,7 @@ enum Id {
     DismissStatus,
     TracksTab,
     OpeningTab,
+    QueueTab,
     Count,
 }
 
@@ -697,13 +747,18 @@ impl Drop for Font {
 struct WindowState {
     window: HWND,
     controls: Controls,
+    /// The tooltips of `ICON_BUTTONS`.
+    tips: HWND,
     painter: Painter,
     font: RefCell<Font>,
     settings: Cell<Settings>,
     /// Whether `show_layered` has run.
     layered: Cell<bool>,
-    /// The five cards, then the bar, in client pixels.
-    surfaces: Cell<[RECT; 6]>,
+    /// The library, centre and queue cards, then the bar, in client pixels. The queue card is empty
+    /// while the window is narrow.
+    surfaces: Cell<[RECT; 4]>,
+    /// The frames of `FIELDS`, in client pixels; empty for a hidden field.
+    fields: Cell<[RECT; FIELDS.len()]>,
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
     playlist_rows: RefCell<Rc<Vec<PlaylistRow>>>,
@@ -714,9 +769,17 @@ struct WindowState {
     hover: Cell<Option<lists::Hover>>,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
+    queue_total: Cell<usize>,
     unavailable_count: Cell<usize>,
     /// Whether the unavailable list is expanded over the play queue.
     expanded: Cell<bool>,
+    /// Whether the queue search is open.
+    searching: Cell<bool>,
+    narrow: Cell<bool>,
+    /// Opening was chosen over Tracks.
+    opening_tab: Cell<bool>,
+    /// Up next was chosen; it counts only while the window is narrow.
+    queue_tab: Cell<bool>,
     /// The volume thumb is held down: `render` must not move it from the model.
     dragging: Cell<bool>,
     progress: Cell<ProgressState>,
@@ -725,7 +788,7 @@ struct WindowState {
     toast: RefCell<controls::Toast>,
     /// Where the toast rests after its slide, in client pixels.
     toast_area: Cell<RECT>,
-    /// Drawn behind the tabs, in client pixels; empty while they are hidden.
+    /// Drawn behind the tabs, in client pixels.
     tab_strip: Cell<RECT>,
     send: Box<dyn Fn(UiAction)>,
 }
@@ -758,14 +821,30 @@ impl WindowState {
         }
     }
 
+    /// The window size for a client area in 96-DPI units.
+    fn frame_size(&self, (width, height): (i32, i32)) -> (i32, i32) {
+        let dpi = self.painter.dpi();
+        let mut frame = RECT {
+            left: 0,
+            top: 0,
+            right: scale(width, dpi),
+            bottom: scale(height, dpi),
+        };
+        unsafe {
+            AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, WS_EX_APPWINDOW, dpi)
+        };
+        (frame.right - frame.left, frame.bottom - frame.top)
+    }
+
     /// Centres the window in the work area at its default size.
     fn place_window(&self) {
         let mut work: RECT = unsafe { std::mem::zeroed() };
         unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
-        let px = |value| scale(value, self.painter.dpi());
         let (available_width, available_height) = (work.right - work.left, work.bottom - work.top);
-        let width = available_width.clamp(px(MIN_WIDTH), px(1080));
-        let height = available_height.clamp(px(MIN_HEIGHT), px(760));
+        let (min_width, min_height) = self.frame_size(MIN_CLIENT);
+        let (width, height) = self.frame_size(DEFAULT_CLIENT);
+        let width = available_width.clamp(min_width, width);
+        let height = available_height.clamp(min_height, height);
         unsafe {
             SetWindowPos(
                 self.window,
@@ -792,11 +871,11 @@ impl WindowState {
     /// Gives native controls the dark Windows theme, or the system one in high contrast.
     fn style_controls(&self) {
         let high_contrast = self.settings.get().high_contrast;
-        for control in self.controls.iter().filter(|control| !control.is_null()) {
-            let fields = [Id::TracksSearch, Id::QueueSearch, Id::SavedPlaylists];
+        let controls = self.controls.iter().filter(|control| !control.is_null());
+        for control in controls.chain([&self.tips]) {
             let name = if high_contrast {
                 null()
-            } else if fields.iter().any(|id| self[*id] == *control) {
+            } else if self[Id::SavedPlaylists] == *control {
                 w!("DarkMode_CFD")
             } else {
                 w!("DarkMode_Explorer")
@@ -868,17 +947,48 @@ impl WindowState {
 
     /// Draws everything behind the child controls, in client coordinates.
     fn draw_surface(&self) {
+        let painter = &self.painter;
+        let palette = painter.palette();
+        let px = |value| scale(value, painter.dpi());
         let [cards @ .., bar] = self.surfaces.get();
         for card in cards {
-            self.painter.card(card);
+            painter.card(card);
         }
-        self.painter.bar(bar);
-        let strip = self.tab_strip.get();
-        if strip.right > strip.left {
-            let radius = scale(12, self.painter.dpi()) as f32;
-            let fill = self.painter.palette().tab_strip;
-            self.painter.fill(strip, radius, fill);
+        painter.bar(bar);
+        painter.fill(self.tab_strip.get(), px(12) as f32, palette.tab_strip);
+        for (id, frame) in FIELDS.into_iter().zip(self.fields.get()) {
+            let radius = px(theme::RADIUS_CONTROL) as f32;
+            let (edge, width) = if unsafe { GetFocus() } == self[id] {
+                (palette.accent, 2)
+            } else {
+                (palette.field_edge, 1)
+            };
+            painter.fill(frame, radius, palette.card_control);
+            painter.ring(frame, radius, px(width) as f32, edge);
+            if id != Id::Input {
+                let glass = RECT {
+                    left: frame.left + px(12),
+                    right: frame.left + px(26),
+                    ..frame
+                };
+                painter.icon(Icon::Search, glass, 14, palette.text_secondary);
+            }
         }
+        let right = bar.right - px(20);
+        let speaker = RECT {
+            left: right - px(192),
+            top: bar.top + px(12),
+            right: right - px(174),
+            bottom: bar.top + px(60),
+        };
+        painter.icon(Icon::Volume, speaker, 18, palette.text_secondary);
+        let divider = RECT {
+            left: right - px(207),
+            top: bar.top + px(26),
+            right: right - px(207) + px(1),
+            bottom: bar.top + px(46),
+        };
+        painter.fill(divider, 0.0, palette.track);
     }
 
     /// The rectangle of a child in client coordinates.
@@ -896,178 +1006,249 @@ impl WindowState {
         rect
     }
 
+    /// Takes the keyboard focus off a control that is about to be hidden or disabled, where no key
+    /// would reach the window any more.
+    fn leave(&self, id: Id) {
+        unsafe {
+            if GetFocus() == self[id] {
+                SetFocus(self.window);
+            }
+        }
+    }
+
+    fn show(&self, id: Id, visible: bool) {
+        if !visible {
+            self.leave(id);
+        }
+        unsafe { ShowWindow(self[id], if visible { SW_SHOWNA } else { SW_HIDE }) };
+    }
+
+    /// The selected tab.
+    fn tab(&self) -> Id {
+        if self.narrow.get() && self.queue_tab.get() {
+            Id::QueueTab
+        } else if self.opening_tab.get() {
+            Id::OpeningTab
+        } else {
+            Id::TracksTab
+        }
+    }
+
+    /// Shows the controls of the selected tab and places everything.
     fn layout(&self) {
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.window, &mut client) };
         let dpi = self.painter.dpi();
-        let width = (client.right * 96 / dpi as i32).max(MIN_CLIENT_WIDTH);
-        let height = (client.bottom * 96 / dpi as i32).max(MIN_CLIENT_HEIGHT);
-        let margin = 20;
-        let gap = 28;
-        let half = (width - 2 * margin - gap) / 2;
-        let third = (width - 2 * margin - 2 * gap) / 3;
-        let right = margin + half + gap;
+        let width = (client.right * 96 / dpi as i32).max(MIN_CLIENT.0);
+        let height = (client.bottom * 96 / dpi as i32).max(MIN_CLIENT.1);
         let area = |x, y, width, height| RECT {
             left: scale(x, dpi),
             top: scale(y, dpi),
             right: scale(x + width, dpi),
             bottom: scale(y + height, dpi),
         };
-        let place = |id, x, y, width, height| {
-            let to = area(x, y, width, height);
-            unsafe {
-                MoveWindow(
-                    self[id],
-                    to.left,
-                    to.top,
-                    to.right - to.left,
-                    to.bottom - to.top,
-                    1,
-                )
-            };
+        let move_to = |id, to: RECT| unsafe {
+            let (width, height) = (to.right - to.left, to.bottom - to.top);
+            MoveWindow(self[id], to.left, to.top, width, height, 1);
         };
-        let buttons = |ids: &[Id], x, y, width| {
-            let width = (width - 6 * (ids.len() as i32 - 1)) / ids.len() as i32;
-            for (index, id) in ids.iter().enumerate() {
-                place(*id, x + (width + 6) * index as i32, y, width, 25);
-            }
-        };
+        let place = |id, x, y, width, height| move_to(id, area(x, y, width, height));
 
-        // Cards reach 8 past their controls, which leaves a gap of 12 between them.
-        let card = |x, width| area(x - 8, 164, width + 16, height - 311);
+        let narrow = width < WIDE;
+        self.narrow.set(narrow);
+        let tab = self.tab();
+        let queue = !narrow || tab == Id::QueueTab;
+        let expanded = self.expanded.get();
+        let searching = queue && !expanded && self.searching.get();
+        for (id, visible) in [
+            (Id::QueueTab, narrow),
+            (Id::TracksSearch, tab == Id::TracksTab),
+            (Id::Tracks, tab == Id::TracksTab),
+            (Id::Opening, tab == Id::OpeningTab),
+            (Id::QueueLabel, queue),
+            // The search filters the queue only, so it steps aside with it.
+            (Id::SearchQueue, queue && !expanded),
+            (Id::QueueSearch, searching),
+            (Id::Queue, queue && !expanded),
+            (Id::Unavailable, queue && expanded),
+            (Id::ToggleUnavailable, queue),
+        ] {
+            self.show(id, visible);
+        }
+
+        // Cards end 12 above the bar and have a padding of 16.
+        let bar = height - 114;
+        let (top, bottom) = (4, bar - 12);
+        let (first, last) = (top + 16, bottom - 16);
+        let centre = 276;
+        let centre_width = width - 16 - centre - if narrow { 0 } else { 312 };
+        let nothing = area(0, 0, 0, 0);
         self.surfaces.set([
-            area(margin - 8, 4, half + 16, 150),
-            area(right - 8, 4, half + 16, 150),
-            card(margin, third),
-            card(margin + third + gap, third),
-            card(margin + 2 * (third + gap), third),
-            area(margin - 8, height - 137, width - 2 * margin + 16, 127),
+            area(16, top, 248, bottom - top),
+            area(centre, top, centre_width, bottom - top),
+            if narrow {
+                nothing
+            } else {
+                area(width - 316, top, 300, bottom - top)
+            },
+            area(16, bar, width - 32, 98),
         ]);
 
-        place(Id::InputLabel, margin, 12, half, 20);
-        place(Id::Input, margin, 34, half - 133, 82);
-        place(Id::RecallLinks, margin, 121, 100, 25);
-        place(Id::SavedPlaylists, margin + 106, 121, half - 106, 260);
-        place(Id::Import, margin + half - 125, 34, 125, 26);
-        place(Id::PlaylistsLabel, right, 12, half, 20);
-        place(Id::Playlists, right, 34, half, 82);
-        buttons(
-            &[Id::TogglePlaylist, Id::CancelImport, Id::RetryImport],
-            right,
-            121,
-            half,
-        );
-
-        for (index, (label, rows)) in [
-            (Id::TracksLabel, Id::Tracks),
-            (Id::OpeningLabel, Id::Opening),
-            (Id::QueueLabel, Id::Queue),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let left = margin + (third + gap) * index as i32;
-            let label_width = if index == 2 { third - 176 } else { third };
-            place(label, left, 175, label_width, 20);
-            // Tracks and the queue get a search box above the list.
-            match index {
-                0 | 2 => {
-                    let search = if index == 0 {
-                        Id::TracksSearch
-                    } else {
-                        Id::QueueSearch
-                    };
-                    place(search, left, 198, third, 24);
-                    place(rows, left, 226, third, height - 411);
-                }
-                _ => place(rows, left, 198, third, height - 383),
-            }
-            if index == 2 {
-                place(Id::ToggleUnavailable, left + third - 170, 172, 170, 24);
-                place(Id::Unavailable, left, 198, third, height - 383);
-            }
+        place(Id::LibraryLabel, 32, first, 216, 15);
+        place(Id::InputLabel, 32, first + 27, 216, 16);
+        place(Id::Input, 43, first + 56, 194, 54);
+        place(Id::Import, 32, first + 129, 104, 32);
+        place(Id::RecallLinks, 144, first + 129, 104, 32);
+        // The list of saved links drops down from the place of the two buttons.
+        place(Id::SavedPlaylists, 32, first + 129, 216, 260);
+        unsafe {
+            // As high as the buttons, with the 3 pixels that the combo box adds on each side.
+            let inside = scale(32, dpi) as isize - 6;
+            SendMessageW(
+                self[Id::SavedPlaylists],
+                CB_SETITEMHEIGHT,
+                usize::MAX,
+                inside,
+            );
+            // Links that were never imported start alike and differ only at their end.
+            let width = scale(420, dpi) as usize;
+            SendMessageW(self[Id::SavedPlaylists], CB_SETDROPPEDWIDTH, width, 0);
         }
-        self.show_unavailable();
-        buttons(&[Id::AddOpening], margin, height - 180, third);
-        buttons(
-            &[Id::RemoveOpening, Id::MoveOpeningUp, Id::MoveOpeningDown],
-            margin + third + gap,
-            height - 180,
-            third,
-        );
+        place(Id::Playlists, 32, first + 177, 216, last - first - 281);
+        place(Id::Shuffle, 32, last - 92, 216, 44);
+        place(Id::Resume, 32, last - 36, 216, 36);
+        place(Id::Replay, 32, last - 36, 216, 36);
 
-        place(
-            Id::Title,
-            margin,
-            height - 130,
-            width - 2 * margin - 392,
-            24,
-        );
-        place(Id::Favourite, width - margin - 380, height - 129, 30, 25);
-        place(Id::OpenYouTube, width - margin - 344, height - 129, 110, 25);
-        place(Id::VolumeLabel, width - margin - 228, height - 125, 82, 20);
-        place(Id::Volume, width - margin - 146, height - 129, 146, 25);
-        place(Id::Elapsed, margin, height - 101, 44, 18);
-        place(
-            Id::Progress,
-            margin + 48,
-            height - 103,
-            width - 2 * margin - 96,
-            22,
-        );
-        place(Id::Total, width - margin - 44, height - 101, 44, 18);
-        self.place_toast(area(margin, height - 81, width - 2 * margin, 34));
-        buttons(
-            &[
-                Id::Shuffle,
-                Id::Resume,
-                Id::Replay,
-                Id::Back,
-                Id::PlayPause,
-                Id::Next,
-                Id::Exit,
-            ],
-            margin,
-            height - 43,
-            width - 2 * margin,
-        );
+        let (x, inner) = (centre + 16, centre_width - 32);
+        let mut strip = area(x, first, 0, 36);
+        let pad = scale(3, dpi);
+        let mut left = strip.left + pad;
+        for id in TABS.into_iter().take(if narrow { 3 } else { 2 }) {
+            let width = self.painter.width(&get_text(self[id]), Type::Button) + scale(28, dpi);
+            let tab = RECT {
+                left,
+                top: strip.top + pad,
+                right: left + width,
+                bottom: strip.bottom - pad,
+            };
+            move_to(id, tab);
+            strip.right = tab.right + pad;
+            left = tab.right + scale(4, dpi);
+        }
+        self.tab_strip.set(strip);
+        for id in TABS {
+            unsafe { SendMessageW(self[id], BM_SETCHECK, usize::from(id == tab), 0) };
+        }
+        let body = first + 48;
+        let search = |id, x, y, width| {
+            place(id, x + 34, y + 9, width - 46, 18);
+            area(x, y, width, 36)
+        };
+        let tracks_field = search(Id::TracksSearch, x, body, inner);
+        place(Id::Tracks, x, body + 48, inner, last - body - 48);
+        place(Id::Opening, x, body, inner, last - body);
+        // The toast floats over the centre card, clear of the library buttons.
+        self.place_toast(area(x, bottom - 56, inner, 44));
+
+        // The queue has its own card, or the centre card with its heading beside the tabs.
+        let (x, inner, mut body) = if narrow {
+            let mut label = area(x, first, inner - 40, 36);
+            label.left = strip.right + scale(16, dpi);
+            move_to(Id::QueueLabel, label);
+            place(Id::SearchQueue, x + inner - 28, first + 4, 28, 28);
+            (x, inner, body)
+        } else {
+            place(Id::QueueLabel, width - 300, first, 228, 28);
+            place(Id::SearchQueue, width - 60, first, 28, 28);
+            (width - 300, 268, first + 40)
+        };
+        let queue_field = search(Id::QueueSearch, x, body, inner);
+        if searching {
+            body += 48;
+        }
+        place(Id::Queue, x, body, inner, last - 44 - body);
+        place(Id::Unavailable, x, body, inner, last - 44 - body);
+        place(Id::ToggleUnavailable, x, last - 32, inner, 32);
+        self.fields.set([
+            area(32, first + 49, 216, 68),
+            if tab == Id::TracksTab {
+                tracks_field
+            } else {
+                nothing
+            },
+            if searching { queue_field } else { nothing },
+        ]);
+
+        let middle = width / 2;
+        let end = width - 36;
+        place(Id::Title, 36, bar + 15, 300, 25);
+        place(Id::Subtitle, 36, bar + 40, 300, 18);
+        place(Id::Back, middle - 78, bar + 16, 40, 40);
+        place(Id::PlayPause, middle - 32, bar + 4, 64, 64);
+        place(Id::Next, middle + 38, bar + 16, 40, 40);
+        place(Id::Favourite, end - 303, bar + 18, 36, 36);
+        place(Id::OpenYouTube, end - 257, bar + 18, 36, 36);
+        // A track starts 10 inside its slider.
+        place(Id::Volume, end - 174, bar + 26, 140, 20);
+        place(Id::VolumeLabel, end - 34, bar + 28, 34, 16);
+        place(Id::Elapsed, 36, bar + 70, 36, 16);
+        place(Id::Progress, 72, bar + 68, width - 144, 20);
+        place(Id::Total, end - 36, bar + 70, 36, 16);
+        self.name_queue();
         unsafe { InvalidateRect(self.window, null(), 0) };
     }
 
-    /// Swap the play queue and the unavailable list in the third column.
-    fn show_unavailable(&self) {
-        let expanded = self.expanded.get();
-        let (shown, hidden) = if expanded {
-            (Id::Unavailable, Id::Queue)
-        } else {
-            (Id::Queue, Id::Unavailable)
-        };
-        unsafe {
-            ShowWindow(self[hidden], SW_HIDE);
-            ShowWindow(self[shown], SW_SHOW);
-            // The queue search filters the queue only, so it steps aside with it.
-            ShowWindow(
-                self[Id::QueueSearch],
-                if expanded { SW_HIDE } else { SW_SHOW },
-            );
-        }
+    /// Writes the heading of the queue and the toggle below it.
+    fn name_queue(&self) {
         let count = self.unavailable_count.get();
-        set_text(
-            self[Id::QueueLabel],
-            if expanded {
-                "Unavailable on YouTube (skipped)"
-            } else {
-                "Play queue"
-            },
-        );
-        set_text(
-            self[Id::ToggleUnavailable],
-            &if expanded {
-                "Show play queue".into()
-            } else {
-                format!("Show unavailable ({count})")
-            },
-        );
+        let (heading, total, action) = if self.expanded.get() {
+            ("UNAVAILABLE ON YOUTUBE", count, "Hide")
+        } else {
+            ("UP NEXT", self.queue_total.get(), "Show")
+        };
+        let heading = match total {
+            0 => heading.into(),
+            total => format!("{heading} · {total}"),
+        };
+        set_text(self[Id::QueueLabel], &heading);
+        // Drawn at the two ends of the button.
+        let toggle = format!("Unavailable ({count}): {action}");
+        set_text(self[Id::ToggleUnavailable], &toggle);
+    }
+
+    /// Shows a scroll bar once the links need one.
+    fn fit_input(&self) {
+        let input = self[Id::Input];
+        unsafe {
+            let lines = SendMessageW(input, EM_GETLINECOUNT, 0, 0);
+            ShowScrollBar(input, SB_VERT, (lines > 3).into());
+        }
+    }
+
+    fn select_tab(&self, id: Id) {
+        // A radio button reports a click again when it gets the focus.
+        if self.tab() == id {
+            return;
+        }
+        self.queue_tab.set(id == Id::QueueTab);
+        if id != Id::QueueTab {
+            self.opening_tab.set(id == Id::OpeningTab);
+        }
+        self.layout();
+    }
+
+    /// Opens the queue search, or closes it and shows the whole queue again.
+    fn toggle_queue_search(&self) {
+        let open = !self.searching.get();
+        self.searching.set(open);
+        if !open {
+            set_text(self[Id::QueueSearch], "");
+        }
+        let name = if open { "Close search" } else { "Search queue" };
+        set_text(self[Id::SearchQueue], name);
+        self.layout();
+        if open {
+            unsafe { SetFocus(self[Id::QueueSearch]) };
+        }
     }
 
     fn selected(&self, list: Id) -> Option<usize> {
@@ -1089,27 +1270,6 @@ impl WindowState {
         match id {
             id if id == Id::Import as u16 => Some(UiAction::Import(get_text(self[Id::Input]))),
             id if id == Id::RecallLinks as u16 => Some(UiAction::RecallLinks),
-            id if id == Id::TogglePlaylist as u16 => {
-                self.selected(Id::Playlists).map(UiAction::TogglePlaylist)
-            }
-            id if id == Id::CancelImport as u16 => {
-                self.selected(Id::Playlists).map(UiAction::CancelImport)
-            }
-            id if id == Id::RetryImport as u16 => {
-                self.selected(Id::Playlists).map(UiAction::RetryImport)
-            }
-            id if id == Id::AddOpening as u16 => {
-                self.selected(Id::Tracks).map(UiAction::AddOpening)
-            }
-            id if id == Id::RemoveOpening as u16 => {
-                self.selected(Id::Opening).map(UiAction::RemoveOpening)
-            }
-            id if id == Id::MoveOpeningUp as u16 => self
-                .selected(Id::Opening)
-                .and_then(|row| self.move_opening(row, -1)),
-            id if id == Id::MoveOpeningDown as u16 => self
-                .selected(Id::Opening)
-                .and_then(|row| self.move_opening(row, 1)),
             id if id == Id::ConfirmRecording as u16 => self.confirm_recording(),
             id if id == Id::Shuffle as u16 => Some(UiAction::Shuffle),
             id if id == Id::Resume as u16 => Some(UiAction::Resume),
@@ -1120,16 +1280,24 @@ impl WindowState {
             id if id == Id::RetryPlayback as u16 => Some(UiAction::RetryPlayback),
             id if id == Id::ConnectSpotify as u16 => Some(UiAction::ConnectSpotify),
             id if id == Id::DisconnectSpotify as u16 => Some(UiAction::DisconnectSpotify),
-            id if id == Id::Exit as u16 => Some(UiAction::Exit),
             id if id == Id::Favourite as u16 => Some(UiAction::ToggleFavourite),
             id if id == Id::OpenYouTube as u16 => Some(UiAction::OpenOnYouTube),
             id if id == Id::DismissStatus as u16 => Some(self.dismiss_status()),
             id if id == Id::ToggleUnavailable as u16 => {
                 self.expanded.set(!self.expanded.get());
-                self.show_unavailable();
+                self.layout();
                 None
             }
-            _ => None,
+            id if id == Id::SearchQueue as u16 => {
+                self.toggle_queue_search();
+                None
+            }
+            id => {
+                if let Some(tab) = TABS.into_iter().find(|tab| *tab as u16 == id) {
+                    self.select_tab(tab);
+                }
+                None
+            }
         }
     }
 
@@ -1220,19 +1388,20 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Status, TEXT, "", WS_CLIPCHILDREN),
         (Id::RetryPlayback, BUTTON, "Retry playback", 0),
         (Id::DismissStatus, BUTTON, "Dismiss", 0),
+        (Id::LibraryLabel, TEXT, "LIBRARY", 0),
         (
             Id::InputLabel,
             TEXT,
-            "Playlist links or IDs (one per line)",
+            "Playlist links or IDs, one per line",
             0,
         ),
         (
             Id::Input,
             EDIT,
             "",
-            (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32 | WS_VSCROLL,
+            (ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_WANTRETURN) as u32,
         ),
-        (Id::Import, BUTTON, "Import playlists", 0),
+        (Id::Import, BUTTON, "Import", 0),
         (Id::RecallLinks, BUTTON, "Saved links", 0),
         (
             Id::SavedPlaylists,
@@ -1242,13 +1411,11 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         ),
         (Id::ConnectSpotify, BUTTON, "Connect Spotify", 0),
         (Id::DisconnectSpotify, BUTTON, "Disconnect Spotify", 0),
-        (Id::PlaylistsLabel, TEXT, "Playlists and import status", 0),
-        (Id::Playlists, LIST, "", OWNER_DATA),
-        (Id::TogglePlaylist, BUTTON, "Select / Deselect", 0),
-        (Id::CancelImport, BUTTON, "Cancel import", 0),
-        (Id::RetryImport, BUTTON, "Retry import", 0),
-        // Hidden until the layout has one place for both lists. A group of radio buttons gives
-        // them arrow keys and a selected state.
+        (Id::Playlists, LIST, "Playlists", OWNER_DATA),
+        (Id::Shuffle, BUTTON, "Shuffle", 0),
+        (Id::Resume, BUTTON, "Resume last session", 0),
+        (Id::Replay, BUTTON, "Replay this order", 0),
+        // A group of radio buttons has arrow keys and a selected state.
         (
             Id::TracksTab,
             BUTTON,
@@ -1256,21 +1423,16 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             BS_AUTORADIOBUTTON as u32 | WS_GROUP,
         ),
         (Id::OpeningTab, BUTTON, "Opening", BS_AUTORADIOBUTTON as u32),
-        (
-            Id::TracksLabel,
-            TEXT,
-            "Tracks in selected playlists",
-            WS_GROUP,
-        ),
-        (Id::Tracks, LIST, "", OWNER_DATA),
-        (Id::AddOpening, BUTTON, "Add to opening tracks", 0),
-        (Id::OpeningLabel, TEXT, "Opening tracks (in order)", 0),
-        (Id::Opening, LIST, "", OWNER_DATA),
-        (Id::RemoveOpening, BUTTON, "Remove", 0),
-        (Id::MoveOpeningUp, BUTTON, "Move up", 0),
-        (Id::MoveOpeningDown, BUTTON, "Move down", 0),
-        (Id::QueueLabel, TEXT, "Play queue", 0),
-        (Id::Queue, LIST, "", OWNER_DATA),
+        (Id::QueueTab, BUTTON, "Up next", BS_AUTORADIOBUTTON as u32),
+        (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32 | WS_GROUP),
+        (Id::Tracks, LIST, "Tracks", OWNER_DATA),
+        (Id::Opening, LIST, "Opening tracks", OWNER_DATA),
+        (Id::QueueLabel, TEXT, "UP NEXT", 0),
+        (Id::SearchQueue, BUTTON, "Search queue", 0),
+        (Id::QueueSearch, EDIT, "", ES_AUTOHSCROLL as u32),
+        (Id::Queue, LIST, "Up next", OWNER_DATA),
+        (Id::Unavailable, LIST, "Unavailable on YouTube", OWNER_DATA),
+        (Id::ToggleUnavailable, BUTTON, "", 0),
         (
             Id::RecordingsLabel,
             TEXT,
@@ -1283,8 +1445,14 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::ConfirmRecording, BUTTON, "Confirm recording", 0),
         (Id::RecordingFeedback, TEXT, "", 0),
         (Id::Title, TEXT, "", 0),
-        (Id::VolumeLabel, TEXT, "Volume", 0),
+        (Id::Subtitle, TEXT, "", 0),
+        (Id::Back, BUTTON, "Back", 0),
+        (Id::PlayPause, BUTTON, "Play", 0),
+        (Id::Next, BUTTON, "Next", 0),
+        (Id::Favourite, BUTTON, "Add to favourites", 0),
+        (Id::OpenYouTube, BUTTON, "Open on YouTube", 0),
         (Id::Volume, ControlClass::Slider, "Volume", TBS_NOTICKS),
+        (Id::VolumeLabel, TEXT, "", 0),
         (Id::Elapsed, TEXT, "0:00", 0),
         (
             Id::Progress,
@@ -1293,19 +1461,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             TBS_NOTICKS | WS_DISABLED,
         ),
         (Id::Total, TEXT, "--:--", 0),
-        (Id::Shuffle, BUTTON, "New Shuffle", 0),
-        (Id::Resume, BUTTON, "Resume", 0),
-        (Id::Replay, BUTTON, "Replay this order", 0),
-        (Id::Back, BUTTON, "Back", 0),
-        (Id::PlayPause, BUTTON, "Play", 0),
-        (Id::Next, BUTTON, "Next", 0),
-        (Id::Exit, BUTTON, "Exit", 0),
-        (Id::ToggleUnavailable, BUTTON, "Show unavailable (0)", 0),
-        (Id::Unavailable, LIST, "", OWNER_DATA),
-        (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32),
-        (Id::QueueSearch, EDIT, "", ES_AUTOHSCROLL as u32),
-        (Id::Favourite, BUTTON, "Add to favourites", 0),
-        (Id::OpenYouTube, BUTTON, "Open on YouTube", 0),
     ] {
         // Keep the Spotify integration dormant; these controls have no HWND or tab stop.
         if matches!(
@@ -1327,7 +1482,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             // The toast floats above layered lists, and Tab goes into it.
             TEXT if matches!(id, Id::Status) => WS_EX_LAYERED | WS_EX_CONTROLPARENT,
             TEXT | BUTTON | ControlClass::Slider => 0,
-            EDIT => WS_EX_LAYERED | WS_EX_CLIENTEDGE,
             _ => WS_EX_LAYERED,
         };
         let style = style
@@ -1369,8 +1523,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         if control.is_null() {
             return Err(Error::from_win32());
         }
-        if class == ControlClass::Combo || matches!(id, Id::Status | Id::TracksTab | Id::OpeningTab)
-        {
+        if class == ControlClass::Combo || id == Id::Status {
             unsafe { ShowWindow(control, SW_HIDE) };
         }
         if class == ControlClass::Slider {
@@ -1393,18 +1546,79 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         }
         controls[id as usize] = control;
     }
-    let hint = wide("Search: all words, accents optional");
-    for id in [Id::TracksSearch, Id::QueueSearch] {
-        unsafe {
-            SendMessageW(
-                controls[id as usize],
-                EM_SETCUEBANNER,
-                1,
-                hint.as_ptr() as isize,
-            )
-        };
+    for (id, message, hint) in [
+        (Id::TracksSearch, EM_SETCUEBANNER, HINTS[1]),
+        (Id::QueueSearch, EM_SETCUEBANNER, HINTS[2]),
+        (Id::SavedPlaylists, CB_SETCUEBANNER, "Choose a saved link"),
+    ] {
+        let (control, hint) = (controls[id as usize], wide(hint));
+        unsafe { SendMessageW(control, message, 1, hint.as_ptr() as isize) };
     }
     Ok(controls)
+}
+
+/// Creates the tooltips of the icon buttons, which ask for their text when they open.
+fn create_tips(window: HWND, controls: &Controls) -> Result<HWND, HostError> {
+    let tips = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            null(),
+            WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
+            0,
+            0,
+            0,
+            0,
+            window,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if tips.is_null() {
+        return Err(Error::from_win32());
+    }
+    for id in ICON_BUTTONS {
+        let mut tool: TTTOOLINFOW = unsafe { std::mem::zeroed() };
+        tool.cbSize = size_of::<TTTOOLINFOW>() as u32;
+        tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        tool.hwnd = window;
+        tool.uId = controls[id as usize] as usize;
+        // LPSTR_TEXTCALLBACK
+        tool.lpszText = -1isize as *mut u16;
+        unsafe { SendMessageW(tips, TTM_ADDTOOLW, 0, &tool as *const _ as isize) };
+    }
+    Ok(tips)
+}
+
+/// Draws the hint in an empty field. The cue banner of Windows is too dark on the card, and a field
+/// of several lines has none.
+unsafe extern "system" fn field_proc(
+    field: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    index: usize,
+    state: usize,
+) -> isize {
+    let state = unsafe { &*(state as *const WindowState) };
+    let result = unsafe { DefSubclassProc(field, message, wparam, lparam) };
+    if message == WM_PAINT && unsafe { GetWindowTextLengthW(field) } == 0 {
+        let hint = wide(HINTS[index]);
+        let palette = state.painter.palette();
+        unsafe {
+            let mut area: RECT = std::mem::zeroed();
+            SendMessageW(field, EM_GETRECT, 0, &mut area as *mut _ as isize);
+            let hdc = GetDC(field);
+            let font = SelectObject(hdc, state.font.borrow().0);
+            SetTextColor(hdc, palette.text_secondary.colorref());
+            SetBkColor(hdc, palette.card_control.colorref());
+            DrawTextW(hdc, hint.as_ptr(), -1, &mut area, DT_SINGLELINE);
+            SelectObject(hdc, font);
+            ReleaseDC(field, hdc);
+        }
+    }
+    result
 }
 
 /// Draws a STATIC control with its text directly on the glass behind it.
@@ -1547,8 +1761,8 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_GETMINMAXINFO => {
             let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-            info.ptMinTrackSize.x = scale(MIN_WIDTH, state.painter.dpi());
-            info.ptMinTrackSize.y = scale(MIN_HEIGHT, state.painter.dpi());
+            let (x, y) = state.frame_size(MIN_CLIENT);
+            info.ptMinTrackSize = POINT { x, y };
         }
         WM_PAINT | WM_PRINTCLIENT => {
             let printed = (message == WM_PRINTCLIENT).then_some(wparam as HDC);
@@ -1590,21 +1804,33 @@ unsafe extern "system" fn window_proc(
             }
             state.apply_settings(Settings::read());
         }
-        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => {
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
             let palette = state.painter.palette();
-            let in_bar = state.child_rect(lparam as HWND).top >= state.surfaces.get()[5].top;
-            let fill = if in_bar && message != WM_CTLCOLORLISTBOX {
-                palette.bar_control
-            } else {
-                palette.card_control
-            };
+            let fill = palette.card_control.colorref();
             unsafe {
                 SetTextColor(wparam as HDC, palette.text.colorref());
-                SetBkColor(wparam as HDC, fill.colorref());
-                SetDCBrushColor(wparam as HDC, fill.colorref());
+                SetBkColor(wparam as HDC, fill);
+                SetDCBrushColor(wparam as HDC, fill);
                 return GetStockObject(DC_BRUSH) as isize;
             }
         }
+        // The frame of a text field is wider than the field itself.
+        WM_LBUTTONDOWN => {
+            let point = POINT {
+                x: lparam as i16 as i32,
+                y: (lparam >> 16) as i16 as i32,
+            };
+            let mut fields = FIELDS.into_iter().zip(state.fields.get());
+            if let Some((id, _)) = fields.find(|(_, frame)| unsafe { PtInRect(frame, point) } != 0)
+            {
+                unsafe { SetFocus(state[id]) };
+            }
+        }
+        WM_SYSCOMMAND if wparam & 0xfff0 == EXIT_COMMAND => (state.send)(UiAction::Exit),
+        // A field of several lines keeps the Tab key and asks its dialog to go on.
+        WM_NEXTDLGCTL if lparam == 0 => unsafe {
+            SetFocus(GetNextDlgTabItem(window, GetFocus(), wparam as i32));
+        },
         WM_HSCROLL if lparam as HWND == state[Id::Progress] => {
             if matches!(
                 wparam as u16 as u32,
@@ -1652,12 +1878,17 @@ unsafe extern "system" fn window_proc(
                             }
                             draft.push_str(&link.id.provider_link());
                             set_text(input, &draft);
+                            // A field of several lines does not report this change.
+                            state.fit_input();
                         }
                     }
                 }
-                CBN_CLOSEUP => unsafe {
-                    ShowWindow(combo, SW_HIDE);
-                },
+                CBN_CLOSEUP => {
+                    if unsafe { GetFocus() } == combo {
+                        unsafe { SetFocus(state[Id::RecallLinks]) };
+                    }
+                    state.show(Id::SavedPlaylists, false);
+                }
                 _ => {}
             }
         }
@@ -1666,15 +1897,35 @@ unsafe extern "system" fn window_proc(
                 (state.send)(action);
             }
         }
+        WM_COMMAND if matches!((wparam >> 16) as u32, EN_SETFOCUS | EN_KILLFOCUS) => {
+            for frame in state.fields.get() {
+                unsafe { InvalidateRect(window, &frame, 0) };
+            }
+        }
         WM_COMMAND if wparam >> 16 == EN_CHANGE as usize => {
             let id = wparam as u16;
-            if id == Id::TracksSearch as u16 {
+            // The hint comes and goes with the text.
+            unsafe { InvalidateRect(lparam as HWND, null(), 1) };
+            if id == Id::Input as u16 {
+                state.fit_input();
+            } else if id == Id::TracksSearch as u16 {
                 (state.send)(UiAction::SearchTracks(get_text(state[Id::TracksSearch])));
             } else if id == Id::QueueSearch as u16 {
                 (state.send)(UiAction::SearchQueue(get_text(state[Id::QueueSearch])));
             }
         }
-        WM_NOTIFY if lparam != 0 => return unsafe { state.list_notify(lparam) },
+        WM_NOTIFY if lparam != 0 => {
+            let header = unsafe { &*(lparam as *const NMHDR) };
+            if header.hwndFrom != state.tips || header.code != TTN_GETDISPINFOW {
+                return unsafe { state.list_notify(lparam) };
+            }
+            // With TTF_IDISHWND the id is the button.
+            let name = get_text(header.idFrom as HWND);
+            let tip = unsafe { &mut *(lparam as *mut NMTTDISPINFOW) };
+            let space = tip.szText.len() as i32;
+            tip.lpszText = tip.szText.as_mut_ptr();
+            unsafe { lists::copy_text(&name, tip.lpszText, space) };
+        }
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     0
@@ -1698,14 +1949,67 @@ fn get_text(window: HWND) -> String {
 mod tests {
     use super::*;
     use paint::tests::{references, Bitmap};
+    use std::collections::BTreeSet;
     use windows_sys::Win32::{
         Graphics::{
             Dwm::{DwmGetWindowAttribute, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE},
-            Gdi::{GetObjectW, GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT, LOGFONTW},
+            Gdi::{
+                GetObjectW, GetSysColor, IntersectRect, COLOR_WINDOW, COLOR_WINDOWTEXT, LOGFONTW,
+            },
         },
-        UI::HiDpi::{AdjustWindowRectExForDpi, GetAwarenessFromDpiAwarenessContext},
-        UI::HiDpi::{GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE},
+        UI::HiDpi::{
+            GetAwarenessFromDpiAwarenessContext, GetWindowDpiAwarenessContext,
+            DPI_AWARENESS_PER_MONITOR_AWARE,
+        },
+        UI::Input::KeyboardAndMouse::{
+            VK_DELETE, VK_DOWN, VK_F5, VK_H, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+        },
     };
+
+    /// Gives the window a client area of `width` x `height` 96-DPI units at `dpi`.
+    pub(super) fn resize(ui: &Ui, width: i32, height: i32, dpi: u32) {
+        ui.state.painter.set_dpi(dpi).unwrap();
+        let (right, bottom) = ui.state.frame_size((width, height));
+        let wanted = (scale(width, dpi), scale(height, dpi));
+        let mut to = RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom,
+        };
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        // The real frame is as thick as the DPI of the screen asks, so the first size can be off.
+        for _ in 0..2 {
+            to.right += if client.right > 0 {
+                wanted.0 - client.right
+            } else {
+                0
+            };
+            to.bottom += if client.right > 0 {
+                wanted.1 - client.bottom
+            } else {
+                0
+            };
+            unsafe {
+                SendMessageW(
+                    ui.state.window,
+                    WM_DPICHANGED,
+                    (dpi << 16 | dpi) as usize,
+                    &to as *const _ as isize,
+                );
+                GetClientRect(ui.state.window, &mut client);
+            }
+        }
+        assert_eq!((client.right, client.bottom), wanted);
+    }
+
+    pub(super) fn visible(ui: &Ui, id: Id) -> bool {
+        unsafe { IsWindowVisible(ui.state[id]) != 0 }
+    }
+
+    pub(super) fn press(ui: &Ui, id: Id) {
+        unsafe { SendMessageW(ui.state[id], BM_CLICK, 0, 0) };
+    }
 
     /// What the window draws behind its controls.
     fn surface(ui: &Ui) -> Bitmap {
@@ -1818,7 +2122,7 @@ mod tests {
             process::Command,
             time::{Duration, Instant},
         };
-        const PROBE: &str = "YOURANDY_TEST_START";
+
         let pump = |time| {
             let end = Instant::now() + Duration::from_millis(time);
             while Instant::now() < end {
@@ -1829,19 +2133,23 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        if let Ok(start) = std::env::var(PROBE) {
+        if let Ok(start) = std::env::var(START_PROBE) {
             let mut ui = Ui::open(|_| {}).unwrap();
-            // The heart is drawn only with a track.
-            ui.render(&ViewState {
+            // The heart is drawn only with a track, and the progress line is faint without one.
+            let model = || ViewState {
                 can_favourite: true,
+                duration_ms: Some(60_000),
+                position_ms: 30_000,
+                seek_generation: Some(1),
                 ..ViewState::default()
-            });
+            };
+            ui.render(&model());
             let window = ui.state.window;
             pump(300);
-            let (visible, iconic) =
+            let (on_screen, iconic) =
                 unsafe { (IsWindowVisible(window) != 0, IsIconic(window) != 0) };
             assert_eq!(
-                (visible, iconic),
+                (on_screen, iconic),
                 match start.parse().unwrap() {
                     SW_HIDE => (false, false),
                     SW_SHOWMINNOACTIVE => (true, true),
@@ -1850,15 +2158,35 @@ mod tests {
             );
             // The taskbar restores the window without `Ui::show`.
             unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
-            let end = Instant::now() + Duration::from_secs(3);
-            loop {
-                pump(200);
-                let blank = blank_controls(&ui);
-                if blank.is_empty() {
-                    return;
+            let drawn = |ui: &Ui, what: &str| {
+                let end = Instant::now() + Duration::from_secs(3);
+                loop {
+                    pump(200);
+                    let blank = blank_controls(ui);
+                    if blank.is_empty() {
+                        return;
+                    }
+                    assert!(Instant::now() < end, "{what}: blank controls: {blank:?}");
                 }
-                assert!(Instant::now() < end, "blank controls: {blank:?}");
+            };
+            drawn(&ui, "first");
+            // These were hidden when the window first came on screen.
+            press(&ui, Id::OpeningTab);
+            press(&ui, Id::SearchQueue);
+            drawn(&ui, "opening and queue search");
+            press(&ui, Id::ToggleUnavailable);
+            for (retry, button) in [(false, Id::DismissStatus), (true, Id::RetryPlayback)] {
+                ui.render(&ViewState {
+                    status: "Playback failed".into(),
+                    status_error: true,
+                    can_retry_playback: retry,
+                    ..model()
+                });
+                assert!(visible(&ui, Id::Unavailable) && visible(&ui, Id::Status));
+                assert!(visible(&ui, button));
+                drawn(&ui, "unavailable list and toast");
             }
+            return;
         }
         // Only the first ShowWindow of a process follows its launcher, so each start needs one.
         let failed: Vec<_> = [SW_SHOWNORMAL, SW_SHOWMINNOACTIVE, SW_HIDE]
@@ -1867,12 +2195,15 @@ mod tests {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "--nocapture"])
                     .arg("ui::tests::native_controls_draw_after_a_normal_minimised_or_hidden_start")
-                    .env(PROBE, start.to_string())
+                    .env(START_PROBE, start.to_string())
                     .show_window(start as u16)
                     .output()
                     .unwrap();
-                let log = String::from_utf8_lossy(&output.stderr).into_owned();
-                (!output.status.success()).then_some((start, log))
+                let log = String::from_utf8_lossy(&output.stdout).into_owned()
+                    + &String::from_utf8_lossy(&output.stderr);
+                // A renamed test would succeed without running.
+                let passed = output.status.success() && log.contains("1 passed");
+                (!passed).then_some((start, log))
             })
             .collect();
         assert!(failed.is_empty(), "{failed:#?}");
@@ -1881,9 +2212,7 @@ mod tests {
     #[test]
     fn dpi_change_rescales_layout() {
         let ui = Ui::open(|_| {}).unwrap();
-        for (dpi, input_left, input_top, font_height, min_width) in
-            [(96, 20, 34, -13, 930), (144, 30, 51, -20, 1395)]
-        {
+        for (dpi, input_left, input_top, font_height) in [(96, 43, 76, -13), (144, 65, 114, -20)] {
             let suggested = RECT {
                 left: 10,
                 top: 20,
@@ -1932,7 +2261,9 @@ mod tests {
             }
             assert_eq!((input.left, input.top), (input_left, input_top));
             assert_eq!(font.lfHeight, font_height);
-            assert_eq!(limits.ptMinTrackSize.x, min_width);
+            let client = (limits.ptMinTrackSize.x, limits.ptMinTrackSize.y);
+            assert_eq!(client, ui.state.frame_size((900, 610)));
+            assert!(client.0 >= scale(900, dpi as u32) && client.1 > scale(610, dpi as u32));
         }
     }
 
@@ -2022,7 +2353,7 @@ mod tests {
             assert_eq!(SendMessageW(slider, TBM_GETRANGEMIN, 0, 0), 0);
             assert_eq!(SendMessageW(slider, TBM_GETRANGEMAX, 0, 0), 100);
             assert_eq!(SendMessageW(slider, TBM_GETPOS, 0, 0), 36);
-            assert_eq!(get_text(ui.state[Id::VolumeLabel]), "Volume 36%");
+            assert_eq!(get_text(ui.state[Id::VolumeLabel]), "36%");
             SendMessageW(slider, TBM_SETPOS, 1, 8);
             SendMessageW(ui.state.window, WM_HSCROLL, 0, slider as isize);
         }
@@ -2201,60 +2532,446 @@ mod tests {
     }
 
     #[test]
-    fn bottom_controls_do_not_overlap_at_minimum_size_and_status_keeps_two_lines() {
-        let ui = Ui::open(|_| {}).unwrap();
-        let mut frame = RECT {
-            left: 0,
-            top: 0,
-            right: MIN_CLIENT_WIDTH,
-            bottom: MIN_CLIENT_HEIGHT,
-        };
-        let dpi = ui.state.painter.dpi();
-        frame.right = scale(frame.right, dpi);
-        frame.bottom = scale(frame.bottom, dpi);
-        unsafe {
-            AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
-            MoveWindow(
-                ui.state.window,
-                0,
-                0,
-                frame.right - frame.left,
-                frame.bottom - frame.top,
-                1,
-            );
-        }
-        ui.state.layout();
-        let rect = |id| {
-            let mut rect: RECT = unsafe { std::mem::zeroed() };
-            unsafe { GetWindowRect(ui.state[id], &mut rect) };
-            rect
-        };
-        let status = rect(Id::Status);
-        assert!(status.bottom - status.top >= scale(34, dpi));
-        let ids = [
-            Id::AddOpening,
-            Id::MoveOpeningDown,
-            Id::Title,
-            Id::Favourite,
-            Id::OpenYouTube,
-            Id::VolumeLabel,
-            Id::Volume,
-            Id::Elapsed,
-            Id::Progress,
-            Id::Total,
-            Id::Status,
-            Id::Shuffle,
-            Id::Exit,
-        ];
-        for (index, first) in ids.into_iter().enumerate() {
-            for second in ids.into_iter().skip(index + 1) {
-                let (a, b) = (rect(first), rect(second));
-                let apart = a.right <= b.left
-                    || b.right <= a.left
-                    || a.bottom <= b.top
-                    || b.bottom <= a.top;
-                assert!(apart, "{} overlaps {}", first as usize, second as usize);
+    fn controls_stay_apart_and_inside_the_client_area() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        ui.render(&ViewState {
+            status: "Playback failed".into(),
+            status_error: true,
+            ..ViewState::default()
+        });
+        let overlap = |a: RECT, b: RECT| unsafe { IntersectRect(&mut a.clone(), &a, &b) } != 0;
+        let mut checked = BTreeSet::new();
+        for dpi in [96, 144] {
+            for (width, height) in [MIN_CLIENT, DEFAULT_CLIENT] {
+                resize(&ui, width, height, dpi);
+                for step in [
+                    Id::TracksTab,
+                    Id::OpeningTab,
+                    Id::QueueTab,
+                    Id::SearchQueue,
+                    Id::ToggleUnavailable,
+                    // Back to the start.
+                    Id::ToggleUnavailable,
+                    Id::SearchQueue,
+                ] {
+                    if !visible(&ui, step) {
+                        assert!(step == Id::QueueTab && width >= WIDE);
+                        continue;
+                    }
+                    press(&ui, step);
+                    let state = &ui.state;
+                    let mut client: RECT = unsafe { std::mem::zeroed() };
+                    unsafe { GetClientRect(state.window, &mut client) };
+                    let surfaces = state.surfaces.get();
+                    let bar = surfaces[3];
+                    let toast = state.child_rect(state[Id::Status]);
+                    assert!(toast.bottom <= bar.top && toast.bottom - toast.top >= scale(34, dpi));
+                    assert!(!overlap(toast, surfaces[0]), "the library stays free");
+                    let shown: Vec<_> = (0..Id::Count as usize)
+                        .filter(|id| {
+                            let control = state.controls[*id];
+                            // The toast floats, with its button inside it.
+                            ![Id::Status, Id::DismissStatus]
+                                .map(|id| id as usize)
+                                .contains(id)
+                                && !control.is_null()
+                                && unsafe { IsWindowVisible(control) } != 0
+                        })
+                        .map(|id| (id, state.child_rect(state.controls[id])))
+                        .collect();
+                    for (index, (id, rect)) in shown.iter().enumerate() {
+                        checked.insert(*id);
+                        let what = format!("{id} at {width} x {height}, {dpi} DPI");
+                        assert!(rect.right > rect.left && rect.bottom > rect.top, "{what}");
+                        // One surface holds the whole control, and the client area the surface.
+                        let home = surfaces.iter().find(|surface| {
+                            surface.left <= rect.left
+                                && surface.top <= rect.top
+                                && surface.right >= rect.right
+                                && surface.bottom >= rect.bottom
+                        });
+                        let home = home.unwrap_or_else(|| panic!("{what} is outside"));
+                        assert!(home.left >= 0 && home.right <= client.right, "{what}");
+                        assert!(home.top >= 0 && home.bottom <= client.bottom, "{what}");
+                        for (other, place) in &shown[index + 1..] {
+                            assert!(!overlap(*rect, *place), "{what} overlaps {other}");
+                        }
+                    }
+                }
             }
+        }
+        // Everything was seen but the toast, the saved links, Replay and the Spotify controls.
+        assert_eq!(checked.len(), Id::Count as usize - 3 - 3 - 1 - 1 - 8);
+    }
+
+    #[test]
+    fn narrow_width_moves_queue_into_tab() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let mut ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+        ui.render(&ViewState {
+            queue: Rows::new(3, |_| String::new()),
+            queue_total: 412,
+            unavailable: Rows::new(2, |_| String::new()),
+            ..ViewState::default()
+        });
+        let shown = |ui: &Ui| {
+            [Id::Tracks, Id::Opening, Id::Queue, Id::Unavailable].map(|id| visible(ui, id))
+        };
+        let checked =
+            |ui: &Ui| TABS.map(|id| unsafe { SendMessageW(ui.state[id], BM_GETCHECK, 0, 0) } == 1);
+        let focus = |id| unsafe { SetFocus(ui.state[id]) };
+        let focused = || unsafe { GetFocus() };
+        assert_eq!(get_text(ui.state[Id::QueueLabel]), "UP NEXT · 412");
+
+        resize(&ui, 1080, 700, 96);
+        assert_eq!(shown(&ui), [true, false, true, false]);
+        assert!(!visible(&ui, Id::QueueTab));
+        press(&ui, Id::OpeningTab);
+        assert_eq!(shown(&ui), [false, true, true, false]);
+        press(&ui, Id::SearchQueue);
+        assert_eq!(focused(), ui.state[Id::QueueSearch]);
+        set_text(ui.state[Id::QueueSearch], "rain");
+        assert_eq!(receive.try_recv(), Ok(UiAction::SearchQueue("rain".into())));
+        set_text(ui.state[Id::TracksSearch], "sea");
+        assert_eq!(receive.try_recv(), Ok(UiAction::SearchTracks("sea".into())));
+
+        // The queue disappears behind its tab, and the keyboard focus leaves it.
+        resize(&ui, 980, 700, 96);
+        assert_eq!(shown(&ui), [false, true, false, false]);
+        assert_eq!(checked(&ui), [false, true, false]);
+        assert!(visible(&ui, Id::QueueTab) && !visible(&ui, Id::QueueSearch));
+        assert!(!visible(&ui, Id::QueueLabel) && !visible(&ui, Id::ToggleUnavailable));
+        assert_eq!(focused(), ui.state.window);
+        press(&ui, Id::QueueTab);
+        assert_eq!(shown(&ui), [false, false, true, false]);
+        assert_eq!(checked(&ui), [false, false, true]);
+        assert!(visible(&ui, Id::QueueSearch) && !visible(&ui, Id::TracksSearch));
+        press(&ui, Id::ToggleUnavailable);
+        assert_eq!(shown(&ui), [false, false, false, true]);
+        assert!(!visible(&ui, Id::QueueSearch) && !visible(&ui, Id::SearchQueue));
+
+        // Wide again: the centre shows the tab chosen before, and the rest is as it was.
+        focus(Id::QueueTab);
+        resize(&ui, 1080, 700, 96);
+        assert_eq!(shown(&ui), [false, true, false, true]);
+        assert_eq!(checked(&ui), [false, true, false]);
+        assert_eq!(focused(), ui.state.window);
+        resize(&ui, 900, 610, 144);
+        assert_eq!(checked(&ui), [false, false, true]);
+        assert_eq!(shown(&ui), [false, false, false, true]);
+        press(&ui, Id::ToggleUnavailable);
+        assert!(visible(&ui, Id::QueueSearch));
+        assert_eq!(get_text(ui.state[Id::QueueSearch]), "rain");
+        assert_eq!(get_text(ui.state[Id::TracksSearch]), "sea");
+        assert!(receive.try_recv().is_err(), "a resize sends nothing");
+
+        // A closed search must not go on filtering.
+        press(&ui, Id::SearchQueue);
+        assert!(!visible(&ui, Id::QueueSearch));
+        assert_eq!(receive.try_recv(), Ok(UiAction::SearchQueue("".into())));
+    }
+
+    #[test]
+    fn resume_and_replay_share_one_place() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        for (can_resume, can_replay, shown, enabled) in [
+            (true, false, Id::Resume, true),
+            (false, false, Id::Resume, false),
+            (false, true, Id::Replay, true),
+        ] {
+            unsafe {
+                EnableWindow(ui.state[Id::Resume], 1);
+                SetFocus(ui.state[Id::Resume]);
+            }
+            ui.render(&ViewState {
+                can_resume,
+                can_replay,
+                ..ViewState::default()
+            });
+            assert_eq!(visible(&ui, Id::Resume), shown == Id::Resume);
+            assert_eq!(visible(&ui, Id::Replay), shown == Id::Replay);
+            let state = unsafe { GetWindowLongPtrW(ui.state[shown], GWL_STYLE) } as u32;
+            assert_eq!(state & WS_DISABLED == 0, enabled);
+            // No key reaches a window whose focus is on a hidden or disabled control.
+            let kept = shown == Id::Resume && enabled;
+            let expected = if kept {
+                ui.state[Id::Resume]
+            } else {
+                ui.state.window
+            };
+            assert_eq!(unsafe { GetFocus() }, expected);
+        }
+    }
+
+    #[test]
+    fn icon_buttons_show_their_names_as_tips() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        ui.render(&ViewState {
+            play_requested: true,
+            favourite: true,
+            ..ViewState::default()
+        });
+        let tips = ui.state.tips;
+        let count = unsafe { SendMessageW(tips, TTM_GETTOOLCOUNT, 0, 0) };
+        let mut names = Vec::new();
+        for index in 0..count as usize {
+            let mut text = [0u16; 80];
+            let mut tool: TTTOOLINFOW = unsafe { std::mem::zeroed() };
+            tool.cbSize = size_of::<TTTOOLINFOW>() as u32;
+            unsafe {
+                let info = &mut tool as *mut _ as isize;
+                assert_ne!(SendMessageW(tips, TTM_ENUMTOOLSW, index, info), 0);
+                tool.lpszText = text.as_mut_ptr();
+                // Asks the window for the text, as when the tip opens.
+                let info = &mut tool as *mut _ as isize;
+                SendMessageW(tips, TTM_GETTEXTW, text.len(), info);
+            }
+            let len = text.iter().position(|unit| *unit == 0).unwrap();
+            names.push(String::from_utf16(&text[..len]).unwrap());
+        }
+        assert_eq!(
+            names,
+            [
+                "Back",
+                "Pause",
+                "Next",
+                "Remove from favourites",
+                "Open on YouTube",
+                "Search queue",
+                "Dismiss"
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_links_drop_down_inside_the_library_and_return_the_focus() {
+        let ui = Ui::open(|_| {}).unwrap();
+        ui.show_saved_links(vec![SavedPlaylist {
+            id: crate::catalog::PlaylistId::YouTube("PLone".into()),
+            details: None,
+        }]);
+        let combo = ui.state[Id::SavedPlaylists];
+        assert!(visible(&ui, Id::SavedPlaylists));
+        let (field, card) = (ui.state.child_rect(combo), ui.state.surfaces.get()[0]);
+        assert!(field.left >= card.left && field.right <= card.right);
+        let buttons = ui.state.child_rect(ui.state[Id::Import]);
+        assert_eq!((field.top, field.left), (buttons.top, buttons.left));
+        let height = field.bottom - field.top;
+        assert!(
+            (height - (buttons.bottom - buttons.top)).abs() <= 2,
+            "{height}"
+        );
+        unsafe { SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0) };
+        assert!(!visible(&ui, Id::SavedPlaylists));
+        assert_eq!(unsafe { GetFocus() }, ui.state[Id::RecallLinks]);
+    }
+
+    #[test]
+    fn link_field_scrolls_from_the_fourth_line() {
+        let ui = Ui::open(|_| {}).unwrap();
+        let input = ui.state[Id::Input];
+        for (key, lines, bar) in [('\r', 3, false), ('\r', 4, true), ('\u{8}', 3, false)] {
+            while unsafe { SendMessageW(input, EM_GETLINECOUNT, 0, 0) } != lines {
+                unsafe { SendMessageW(input, WM_CHAR, key as usize, 0) };
+            }
+            let style = unsafe { GetWindowLongPtrW(input, GWL_STYLE) } as u32;
+            assert_eq!(style & WS_VSCROLL != 0, bar, "{lines}");
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_frame_of_a_field_focuses_it() {
+        let ui = Ui::open(|_| {}).unwrap();
+        press(&ui, Id::SearchQueue);
+        for (id, frame) in FIELDS.into_iter().zip(ui.state.fields.get()) {
+            unsafe {
+                SetFocus(ui.state.window);
+                let point = (frame.top + 2) << 16 | (frame.left + 8);
+                SendMessageW(ui.state.window, WM_LBUTTONDOWN, 1, point as isize);
+                assert_eq!(GetFocus(), ui.state[id]);
+            }
+            // The edge takes the accent colour.
+            let edge = surface(&ui).pixel((frame.left + frame.right) / 2, frame.bottom - 1);
+            assert_eq!(edge, 0xff22d3ee);
+        }
+    }
+
+    /// What a user can do; `None` for the dormant Spotify actions.
+    fn name(action: &UiAction) -> Option<&'static str> {
+        // No wildcard: a new action must be given a place here.
+        Some(match action {
+            UiAction::RecallLinks => "RecallLinks",
+            UiAction::Import(_) => "Import",
+            UiAction::TogglePlaylist(_) => "TogglePlaylist",
+            UiAction::CancelImport(_) => "CancelImport",
+            UiAction::RetryImport(_) => "RetryImport",
+            UiAction::AddOpening(_) => "AddOpening",
+            UiAction::RemoveOpening(_) => "RemoveOpening",
+            UiAction::MoveOpeningUp(_) => "MoveOpeningUp",
+            UiAction::MoveOpeningDown(_) => "MoveOpeningDown",
+            UiAction::Shuffle => "Shuffle",
+            UiAction::Resume => "Resume",
+            UiAction::PlayQueueRow(_) => "PlayQueueRow",
+            UiAction::PlayPause => "PlayPause",
+            UiAction::SetVolume(_) => "SetVolume",
+            UiAction::Seek { .. } => "Seek",
+            UiAction::Next => "Next",
+            UiAction::Back => "Back",
+            UiAction::Replay => "Replay",
+            UiAction::RetryPlayback => "RetryPlayback",
+            UiAction::Exit => "Exit",
+            UiAction::Close => "Close",
+            UiAction::SearchTracks(_) => "SearchTracks",
+            UiAction::SearchQueue(_) => "SearchQueue",
+            UiAction::ToggleFavourite => "ToggleFavourite",
+            UiAction::ToggleFavouriteTrack(_) => "ToggleFavouriteTrack",
+            UiAction::ToggleFavouriteQueueRow(_) => "ToggleFavouriteQueueRow",
+            UiAction::OpenOnYouTube => "OpenOnYouTube",
+            UiAction::DismissStatus(_) => "DismissStatus",
+            UiAction::ConnectSpotify
+            | UiAction::DisconnectSpotify
+            | UiAction::ConfirmRecording(..) => return None,
+        })
+    }
+
+    #[test]
+    fn every_action_is_reachable_at_both_widths() {
+        for width in [900, 1080] {
+            let (send, receive) = std::sync::mpsc::channel();
+            let mut ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+            resize(&ui, width, 610, 96);
+            let model = |can_replay: bool, can_retry_playback| ViewState {
+                playlists: Rows::new(2, |_| String::new()),
+                tracks: Rows::new(3, |_| String::new()),
+                opening: Rows::new(3, |_| String::new()),
+                queue: Rows::new(3, |_| String::new()),
+                status: "Offline".into(),
+                status_error: true,
+                can_shuffle: true,
+                can_resume: !can_replay,
+                can_replay,
+                can_next: true,
+                can_back: true,
+                can_play_pause: true,
+                can_retry_playback,
+                can_favourite: true,
+                can_open_youtube: true,
+                duration_ms: Some(60_000),
+                seek_generation: Some(1),
+                ..ViewState::default()
+            };
+            // Only what is visible and enabled counts.
+            let usable = |ui: &Ui, id| {
+                let disabled = unsafe { GetWindowLongPtrW(ui.state[id], GWL_STYLE) } as u32;
+                assert!(
+                    visible(ui, id) && disabled & WS_DISABLED == 0,
+                    "{}",
+                    id as u16
+                );
+            };
+            let use_button = |ui: &Ui, id| {
+                usable(ui, id);
+                press(ui, id);
+            };
+            let keys = |ui: &Ui, id, keys: &[(u32, u16)]| {
+                usable(ui, id);
+                let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+                item.stateMask = LVIS_FOCUSED;
+                item.state = LVIS_FOCUSED;
+                for (message, key) in keys {
+                    let item = &item as *const _ as isize;
+                    unsafe {
+                        SendMessageW(ui.state[id], LVM_SETITEMSTATE, 1, item);
+                        SendMessageW(ui.state[id], *message, *key as usize, 0);
+                    }
+                }
+            };
+
+            ui.render(&model(false, false));
+            for id in [
+                Id::Import,
+                Id::RecallLinks,
+                Id::Shuffle,
+                Id::Resume,
+                Id::Back,
+                Id::PlayPause,
+                Id::Next,
+                Id::Favourite,
+                Id::OpenYouTube,
+                Id::DismissStatus,
+            ] {
+                use_button(&ui, id);
+            }
+            let list = [VK_SPACE, VK_DELETE, VK_F5].map(|key| (WM_KEYDOWN, key));
+            keys(&ui, Id::Playlists, &list);
+            use_button(&ui, Id::TracksTab);
+            usable(&ui, Id::TracksSearch);
+            set_text(ui.state[Id::TracksSearch], "a");
+            let row = [VK_RETURN, VK_H].map(|key| (WM_KEYDOWN, key));
+            keys(&ui, Id::Tracks, &row);
+            use_button(&ui, Id::OpeningTab);
+            let moves = [(WM_SYSKEYDOWN, VK_UP), (WM_SYSKEYDOWN, VK_DOWN)];
+            keys(&ui, Id::Opening, &moves);
+            keys(&ui, Id::Opening, &[(WM_KEYDOWN, VK_DELETE)]);
+            if width < WIDE {
+                use_button(&ui, Id::QueueTab);
+            }
+            keys(&ui, Id::Queue, &row);
+            use_button(&ui, Id::SearchQueue);
+            usable(&ui, Id::QueueSearch);
+            set_text(ui.state[Id::QueueSearch], "a");
+            for id in [Id::Volume, Id::Progress] {
+                usable(&ui, id);
+                unsafe { SendMessageW(ui.state[id], WM_KEYDOWN, VK_RIGHT as usize, 0) };
+            }
+            ui.render(&model(true, true));
+            use_button(&ui, Id::Replay);
+            use_button(&ui, Id::RetryPlayback);
+            unsafe {
+                // The item in the system menu.
+                let menu = GetSystemMenu(ui.state.window, 0);
+                let mut text = [0u16; 40];
+                let exit = EXIT_COMMAND as u32;
+                let len = GetMenuStringW(menu, exit, text.as_mut_ptr(), 40, MF_BYCOMMAND);
+                assert_eq!(
+                    String::from_utf16_lossy(&text[..len as usize]),
+                    "Exit YouRandy"
+                );
+                SendMessageW(ui.state.window, WM_SYSCOMMAND, EXIT_COMMAND, 0);
+                SendMessageW(ui.state.window, WM_CLOSE, 0, 0);
+            }
+            let sent: BTreeSet<_> = receive.try_iter().filter_map(|sent| name(&sent)).collect();
+            let all = BTreeSet::from([
+                "RecallLinks",
+                "Import",
+                "TogglePlaylist",
+                "CancelImport",
+                "RetryImport",
+                "AddOpening",
+                "RemoveOpening",
+                "MoveOpeningUp",
+                "MoveOpeningDown",
+                "Shuffle",
+                "Resume",
+                "PlayQueueRow",
+                "PlayPause",
+                "SetVolume",
+                "Seek",
+                "Next",
+                "Back",
+                "Replay",
+                "RetryPlayback",
+                "Exit",
+                "Close",
+                "SearchTracks",
+                "SearchQueue",
+                "ToggleFavourite",
+                "ToggleFavouriteTrack",
+                "ToggleFavouriteQueueRow",
+                "OpenOnYouTube",
+                "DismissStatus",
+            ]);
+            assert_eq!(sent, all);
         }
     }
 
@@ -2328,11 +3045,11 @@ mod tests {
         });
         let toggle = ui.state[Id::ToggleUnavailable];
         let visible = |id| unsafe { IsWindowVisible(ui.state[id]) } != 0;
-        assert_eq!(get_text(toggle), "Show unavailable (2)");
+        assert_eq!(get_text(toggle), "Unavailable (2): Show");
         assert!(visible(Id::Queue) && !visible(Id::Unavailable));
         unsafe { SendMessageW(toggle, BM_CLICK, 0, 0) };
         assert!(!visible(Id::Queue) && visible(Id::Unavailable));
-        assert_eq!(get_text(toggle), "Show play queue");
+        assert_eq!(get_text(toggle), "Unavailable (2): Hide");
         assert_eq!(
             unsafe { SendMessageW(ui.state[Id::Unavailable], LVM_GETITEMCOUNT, 0, 0) },
             2

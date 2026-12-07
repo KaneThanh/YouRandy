@@ -12,7 +12,7 @@ use windows_sys::Win32::{
         Accessibility::NotifyWinEvent,
         Controls::{BST_CHECKED, TBM_GETCHANNELRECT, TBM_GETRANGEMAX, WM_MOUSELEAVE},
         Input::KeyboardAndMouse::{
-            GetFocus, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+            GetFocus, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -31,32 +31,28 @@ use super::{
 enum Look {
     /// The filled accent pill.
     Primary,
-    /// An accent pill with an icon, or a glowing circle when there is `GLOW` around it.
+    /// The accent circle, with `GLOW` around it.
     Play,
     Quiet,
     Ghost,
     Transport(Icon),
     Icon(Icon),
+    /// A small icon on a square.
+    Small(Icon),
     Heart,
     Tab,
+    /// The name at the left end and, after a colon, what a click does at the right end.
+    Footer,
 }
 
-const LOOKS: [(Id, Look); 23] = [
+const LOOKS: [(Id, Look); 17] = [
     (Id::Import, Look::Quiet),
     (Id::RecallLinks, Look::Quiet),
-    (Id::TogglePlaylist, Look::Quiet),
-    (Id::CancelImport, Look::Quiet),
-    (Id::RetryImport, Look::Quiet),
-    (Id::AddOpening, Look::Quiet),
-    (Id::RemoveOpening, Look::Quiet),
-    (Id::MoveOpeningUp, Look::Quiet),
-    (Id::MoveOpeningDown, Look::Quiet),
-    (Id::ToggleUnavailable, Look::Quiet),
+    (Id::ToggleUnavailable, Look::Footer),
     (Id::RetryPlayback, Look::Quiet),
     (Id::Shuffle, Look::Primary),
     (Id::Resume, Look::Ghost),
     (Id::Replay, Look::Ghost),
-    (Id::Exit, Look::Ghost),
     (Id::Back, Look::Transport(Icon::Back)),
     (Id::PlayPause, Look::Play),
     (Id::Next, Look::Transport(Icon::Next)),
@@ -65,16 +61,17 @@ const LOOKS: [(Id, Look); 23] = [
     (Id::Favourite, Look::Heart),
     (Id::TracksTab, Look::Tab),
     (Id::OpeningTab, Look::Tab),
+    (Id::QueueTab, Look::Tab),
+    (Id::SearchQueue, Look::Small(Icon::Search)),
 ];
 
 // Sizes are in 96-DPI units.
 const PLAY_SIZE: i32 = 48;
 /// The room around the play circle for its glow.
-const GLOW: i32 = 12;
+const GLOW: i32 = 8;
 const RING: i32 = 2;
 const RING_OFFSET: i32 = 2;
-const THUMB: i32 = 8;
-const THUMB_ACTIVE: i32 = 12;
+const THUMB: i32 = 12;
 const TRACK_HEIGHT: i32 = 4;
 const TOAST_RADIUS: i32 = 12;
 const TOAST_SLIDE: i32 = 16;
@@ -146,7 +143,7 @@ impl Toast {
 fn track(slider: HWND, dpi: u32) -> RECT {
     let mut client: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(slider, &mut client) };
-    let side = scale(THUMB_ACTIVE / 2 + RING_OFFSET + RING, dpi);
+    let side = scale(THUMB / 2 + RING_OFFSET + RING, dpi);
     let height = scale(TRACK_HEIGHT, dpi);
     let top = (client.bottom - height) / 2;
     RECT {
@@ -283,16 +280,9 @@ impl WindowState {
         let shown = next.shown();
         let previous = self.toast.replace(next);
         let toast = self[Id::Status];
-        let show = |id, visible: bool| unsafe {
-            // A hidden control would keep the keyboard focus.
-            if !visible && GetFocus() == self[id] {
-                SetFocus(self.window);
-            }
-            ShowWindow(self[id], if visible { SW_SHOWNA } else { SW_HIDE });
-        };
         set_text(toast, text);
-        show(Id::RetryPlayback, retry);
-        show(Id::DismissStatus, shown && error && !retry);
+        self.show(Id::RetryPlayback, retry);
+        self.show(Id::DismissStatus, shown && error && !retry);
         unsafe {
             if shown && !error && !retry {
                 SetTimer(toast, EXPIRE_TIMER, EXPIRE_MS, None);
@@ -304,7 +294,7 @@ impl WindowState {
             self.play_once(Id::Status, SLIDE);
             self.move_toast();
         }
-        show(Id::Status, shown);
+        self.show(Id::Status, shown);
         unsafe {
             InvalidateRect(toast, null(), 0);
             if !text.is_empty() && previous.text != text {
@@ -424,6 +414,7 @@ impl WindowState {
             let rest = match look {
                 _ if checked => palette.selected,
                 Look::Quiet => palette.quiet,
+                Look::Footer => palette.footer,
                 _ => palette.hover.faded(0.0),
             };
             let under_pointer = if checked { rest } else { palette.hover };
@@ -431,7 +422,9 @@ impl WindowState {
                 _ if !enabled => palette.disabled,
                 _ if checked => palette.on_selected,
                 Look::Heart if visual.on => palette.accent,
-                Look::Heart | Look::Icon(_) | Look::Tab => palette.text_secondary,
+                Look::Heart | Look::Icon(_) | Look::Small(_) | Look::Tab | Look::Footer => {
+                    palette.text_secondary
+                }
                 _ => palette.text,
             };
             let lit = match look {
@@ -447,7 +440,7 @@ impl WindowState {
             )
         };
 
-        let round = look == Look::Play && rect.bottom - rect.top >= px(PLAY_SIZE + 2 * GLOW);
+        let round = look == Look::Play;
         let mut body = rect;
         if round {
             let size = px(PLAY_SIZE);
@@ -473,6 +466,8 @@ impl WindowState {
         }
         let radius = |rect: RECT| match look {
             Look::Tab => px(9) as f32,
+            Look::Small(_) => px(8) as f32,
+            Look::Footer => px(theme::RADIUS_CONTROL) as f32,
             _ => (rect.bottom - rect.top).min(rect.right - rect.left) as f32 / 2.0,
         };
         let icon = match look {
@@ -480,6 +475,7 @@ impl WindowState {
             Look::Play => Some((Icon::Play, 20)),
             Look::Transport(icon) => Some((icon, 20)),
             Look::Icon(icon) => Some((icon, 16)),
+            Look::Small(icon) => Some((icon, 14)),
             Look::Heart => {
                 let pop = 1.0 + 0.2 * (visual.once.value() * std::f32::consts::PI).sin();
                 let icon = if visual.on {
@@ -517,6 +513,26 @@ impl WindowState {
             }
             match icon {
                 Some((icon, size)) => painter.icon(icon, body, size, ink),
+                None if look == Look::Footer => {
+                    let (name, action) = text.split_once(": ").unwrap_or((&text, ""));
+                    let middle = (rect.top + rect.bottom) / 2;
+                    let dot = RECT {
+                        left: rect.left + px(10),
+                        top: middle - px(3),
+                        right: rect.left + px(16),
+                        bottom: middle + px(3),
+                    };
+                    let inside = RECT {
+                        left: rect.left + px(24),
+                        right: rect.right - px(10),
+                        ..rect
+                    };
+                    if self.unavailable_count.get() > 0 {
+                        painter.fill(dot, px(3) as f32, palette.danger);
+                    }
+                    painter.text(name, inside, Type::Label, ink);
+                    painter.text(action, inside, Type::Meta, ink);
+                }
                 None => {
                     let style = if primary { Type::Primary } else { Type::Button };
                     painter.text(&text, rect, style, ink);
@@ -539,12 +555,9 @@ impl WindowState {
         track.right += rect.left;
         track.top += rect.top;
         track.bottom += rect.top;
-        let held = if id == Id::Volume as usize {
-            &self.dragging
-        } else {
-            &self.scrubbing
-        };
-        let grown = if held.get() {
+        let focused = self.focused(slider);
+        // The thumb of the progress line shows only while someone may use it.
+        let shown = if id == Id::Volume as usize || self.scrubbing.get() || focused {
             1.0
         } else {
             self.visuals[id].get().hover.value()
@@ -558,20 +571,18 @@ impl WindowState {
         };
         let x = rect.left + self.thumb_x(slider);
         let y = (track.top + track.bottom) / 2;
-        let size = px(THUMB) as f32 + (px(THUMB_ACTIVE) - px(THUMB)) as f32 * grown;
-        let half = (size / 2.0).round() as i32;
+        let half = px(THUMB) / 2;
         let thumb = RECT {
             left: x - half,
             top: y - half,
             right: x + half,
             bottom: y + half,
         };
-        let focused = self.focused(slider);
         self.paint_control(id, message, wparam, rect, || {
             let radius = (track.bottom - track.top) as f32 / 2.0;
             painter.fill(track, radius, shade(palette.track));
             painter.fill(RECT { right: x, ..track }, radius, shade(palette.accent));
-            painter.fill(thumb, half as f32, shade(palette.text));
+            painter.fill(thumb, half as f32, shade(palette.text).faded(shown));
             if focused {
                 let around = px(RING) + px(RING_OFFSET);
                 let radius = (half + around) as f32;
@@ -764,7 +775,12 @@ unsafe extern "system" fn toast_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::{paint::tests::Bitmap, theme::Settings, Ui, ViewState};
+    use crate::ui::{
+        paint::tests::Bitmap,
+        tests::{press as click, resize, visible},
+        theme::Settings,
+        Ui, ViewState, TABS,
+    };
     use std::{cell::RefCell, rc::Rc};
     use windows_sys::Win32::{
         Graphics::Gdi::{
@@ -772,7 +788,9 @@ mod tests {
         },
         Graphics::Gdi::{COLOR_HIGHLIGHT, COLOR_WINDOW},
         UI::Controls::{TBM_SETPOS, TBM_SETRANGEMAX},
-        UI::Input::KeyboardAndMouse::{EnableWindow, VK_RIGHT, VK_SPACE, VK_TAB},
+        UI::Input::KeyboardAndMouse::{
+            EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+        },
     };
 
     const FOCUS: u32 = 0xff67e8f9;
@@ -815,15 +833,6 @@ mod tests {
         }
     }
 
-    fn show_tabs(ui: &Ui) {
-        for (id, x) in [(Id::TracksTab, 20), (Id::OpeningTab, 120)] {
-            unsafe {
-                MoveWindow(ui.state[id], x, 20, 90, 40, 0);
-                ShowWindow(ui.state[id], SW_SHOWNA);
-            }
-        }
-    }
-
     fn picture(ui: &Ui, id: Id) -> (Bitmap, i32, i32) {
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(ui.state[id], &mut client) };
@@ -844,10 +853,6 @@ mod tests {
         pixels.iter().filter(|pixel| **pixel == color).count()
     }
 
-    fn click(ui: &Ui, id: Id) {
-        unsafe { SendMessageW(ui.state[id], BM_CLICK, 0, 0) };
-    }
-
     fn key(ui: &Ui, key: u16) {
         let mut message: windows::Win32::UI::WindowsAndMessaging::MSG = Default::default();
         message.hwnd.0 = unsafe { GetFocus() };
@@ -866,58 +871,67 @@ mod tests {
     #[test]
     fn tab_order_reaches_every_control() {
         let (mut ui, _) = open();
-        show_tabs(&ui);
-        click(&ui, Id::TracksTab);
-        for (retry, toast_button) in [(true, Id::RetryPlayback), (false, Id::DismissStatus)] {
-            ui.render(&model(retry));
-            let window = ui.state.window;
-            let mut reached = Vec::new();
-            let mut control = null_mut();
-            loop {
-                control = unsafe { GetNextDlgTabItem(window, control, 0) };
-                if control.is_null() || reached.contains(&control) || reached.len() > 60 {
-                    break;
+        let mut check = |width, tab: Id, centre: &[Id]| {
+            resize(&ui, width, 700, 96);
+            click(&ui, tab);
+            for (retry, toast_button) in [(true, Id::RetryPlayback), (false, Id::DismissStatus)] {
+                ui.render(&model(retry));
+                let window = ui.state.window;
+                let mut reached = Vec::new();
+                let mut control = null_mut();
+                loop {
+                    control = unsafe { GetNextDlgTabItem(window, control, 0) };
+                    if control.is_null() || reached.contains(&control) || reached.len() > 60 {
+                        break;
+                    }
+                    reached.push(control);
                 }
-                reached.push(control);
+                let library = [
+                    // Before the library, which is also after the bar.
+                    toast_button,
+                    Id::Input,
+                    Id::Import,
+                    Id::RecallLinks,
+                    Id::Playlists,
+                    Id::Shuffle,
+                    Id::Resume,
+                    // The arrow keys go on to the other tabs.
+                    tab,
+                ];
+                let bar = [
+                    Id::Back,
+                    Id::PlayPause,
+                    Id::Next,
+                    Id::Favourite,
+                    Id::OpenYouTube,
+                    Id::Volume,
+                    Id::Progress,
+                ];
+                let expected = library.iter().chain(centre).chain(&bar);
+                let ids: Vec<_> = reached
+                    .iter()
+                    .map(|control| unsafe { GetDlgCtrlID(*control) })
+                    .collect();
+                assert_eq!(ids, expected.map(|id| *id as i32).collect::<Vec<_>>());
             }
-            let expected = [
-                toast_button,
-                Id::Input,
-                Id::Import,
-                Id::RecallLinks,
-                Id::Playlists,
-                Id::TogglePlaylist,
-                Id::CancelImport,
-                Id::RetryImport,
-                // The arrow keys go on to the other tab.
-                Id::TracksTab,
-                Id::Tracks,
-                Id::AddOpening,
-                Id::Opening,
-                Id::RemoveOpening,
-                Id::MoveOpeningUp,
-                Id::MoveOpeningDown,
-                Id::Queue,
-                Id::Volume,
-                Id::Progress,
-                Id::Shuffle,
-                Id::Resume,
-                Id::Replay,
-                Id::Back,
-                Id::PlayPause,
-                Id::Next,
-                Id::Exit,
-                Id::ToggleUnavailable,
-                Id::TracksSearch,
-                Id::QueueSearch,
-                Id::Favourite,
-                Id::OpenYouTube,
-            ];
-            let ids: Vec<_> = reached
-                .iter()
-                .map(|control| unsafe { GetDlgCtrlID(*control) })
-                .collect();
-            assert_eq!(ids, expected.map(|id| id as i32));
+        };
+        let queue = [Id::SearchQueue, Id::Queue, Id::ToggleUnavailable];
+        let tracks = [Id::TracksSearch, Id::Tracks];
+        check(1080, Id::TracksTab, &[&tracks[..], &queue].concat());
+        check(1080, Id::OpeningTab, &[&[Id::Opening][..], &queue].concat());
+        check(900, Id::TracksTab, &tracks);
+        check(900, Id::OpeningTab, &[Id::Opening]);
+        check(900, Id::QueueTab, &queue);
+    }
+
+    #[test]
+    fn tab_key_goes_round_past_a_visible_toast() {
+        let (mut ui, _) = open();
+        ui.render(&model(true));
+        unsafe { SetFocus(ui.state[Id::Progress]) };
+        for id in [Id::RetryPlayback, Id::Input, Id::Import] {
+            key(&ui, VK_TAB);
+            assert_eq!(unsafe { GetDlgCtrlID(GetFocus()) }, id as i32);
         }
     }
 
@@ -926,15 +940,13 @@ mod tests {
         let (mut ui, sent) = open();
         ui.render(&model(true));
         for (id, name, action) in [
-            (Id::Import, "Import playlists", UiAction::Import("".into())),
+            (Id::Import, "Import", UiAction::Import("".into())),
             (Id::RecallLinks, "Saved links", UiAction::RecallLinks),
-            (Id::Shuffle, "New Shuffle", UiAction::Shuffle),
-            (Id::Resume, "Resume", UiAction::Resume),
-            (Id::Replay, "Replay this order", UiAction::Replay),
+            (Id::Shuffle, "Shuffle", UiAction::Shuffle),
+            (Id::Resume, "Resume last session", UiAction::Resume),
             (Id::Back, "Back", UiAction::Back),
             (Id::PlayPause, "Play", UiAction::PlayPause),
             (Id::Next, "Next", UiAction::Next),
-            (Id::Exit, "Exit", UiAction::Exit),
             (
                 Id::Favourite,
                 "Add to favourites",
@@ -1009,6 +1021,48 @@ mod tests {
     }
 
     #[test]
+    fn progress_shows_its_thumb_only_in_use() {
+        let (mut ui, _) = open();
+        ui.render(&ViewState {
+            position_ms: 100_000,
+            volume: 50,
+            ..model(false)
+        });
+        let thumb = |id| count(&pixels(&ui, id), TEXT) > 60;
+        let hide = |action| unsafe {
+            let hide = (UISF_HIDEFOCUS << 16 | action) as usize;
+            SendMessageW(ui.state.window, WM_CHANGEUISTATE, hide, 0);
+        };
+        let progress = ui.state[Id::Progress];
+        hide(UIS_SET);
+        assert!(thumb(Id::Volume) && !thumb(Id::Progress));
+        unsafe {
+            SendMessageW(progress, WM_MOUSEMOVE, 0, 0);
+            assert!(thumb(Id::Progress));
+            SendMessageW(progress, WM_MOUSELEAVE, 0, 0);
+            assert!(!thumb(Id::Progress));
+            SetFocus(progress);
+        }
+        assert!(!thumb(Id::Progress), "a click gives the focus too");
+        hide(UIS_CLEAR);
+        assert!(thumb(Id::Progress));
+    }
+
+    #[test]
+    fn unavailable_toggle_marks_removed_tracks() {
+        let (mut ui, _) = open();
+        let mut danger = |count_of: usize| {
+            ui.render(&ViewState {
+                unavailable: crate::ui::Rows::new(count_of, |_| String::new()),
+                ..model(false)
+            });
+            count(&pixels(&ui, Id::ToggleUnavailable), 0xffff6b81)
+        };
+        assert_eq!(danger(0), 0);
+        assert!(danger(3) > 10);
+    }
+
+    #[test]
     fn volume_follows_the_pointer_until_release() {
         let (mut ui, sent) = open();
         ui.render(&ViewState {
@@ -1035,17 +1089,24 @@ mod tests {
     #[test]
     fn every_custom_control_shows_keyboard_focus() {
         let (mut ui, _) = open();
-        show_tabs(&ui);
         let window = ui.state.window;
-        for retry in [true, false] {
-            ui.render(&model(retry));
+        resize(&ui, 900, 610, 96);
+        let mut seen = std::collections::BTreeSet::new();
+        for (retry, can_resume, tab) in [(true, true, Id::TracksTab), (false, false, Id::QueueTab)]
+        {
+            ui.render(&ViewState {
+                can_resume,
+                ..model(retry)
+            });
+            click(&ui, tab);
             let ids = LOOKS.map(|(id, _)| id);
             for id in ids.into_iter().chain([Id::Volume, Id::Progress]) {
                 let control = ui.state[id];
-                if unsafe { IsWindowVisible(control) } == 0 {
-                    assert!(matches!(id, Id::RetryPlayback | Id::DismissStatus));
+                // The focus selects a tab.
+                if !visible(&ui, id) || TABS.contains(&id) && id != tab {
                     continue;
                 }
+                seen.insert(id as u16);
                 unsafe {
                     SetFocus(control);
                     assert_eq!(GetFocus(), control);
@@ -1058,6 +1119,11 @@ mod tests {
                 }
             }
         }
+        assert_eq!(
+            seen.len(),
+            LOOKS.len() + 2 - 1,
+            "all but one tab of the same look"
+        );
     }
 
     #[test]
@@ -1072,6 +1138,30 @@ mod tests {
         key(&ui, VK_TAB);
         assert_eq!(unsafe { GetFocus() }, ui.state[Id::RetryPlayback]);
         assert!(ui.state.focused(ui.state[Id::RetryPlayback]));
+    }
+
+    #[test]
+    fn escape_and_enter_in_a_field_start_nothing() {
+        let (ui, sent) = open();
+        for id in [Id::TracksSearch, Id::Input] {
+            unsafe { SetFocus(ui.state[id]) };
+            key(&ui, VK_ESCAPE);
+            key(&ui, VK_RETURN);
+            unsafe {
+                let mut message = std::mem::zeroed();
+                while PeekMessageW(
+                    &mut message,
+                    ui.state.window,
+                    WM_COMMAND,
+                    WM_COMMAND,
+                    PM_REMOVE,
+                ) != 0
+                {
+                    DispatchMessageW(&message);
+                }
+            }
+            assert_eq!(sent.take(), []);
+        }
     }
 
     #[test]
@@ -1095,12 +1185,16 @@ mod tests {
     }
 
     #[test]
-    fn play_is_a_glowing_circle_when_there_is_room() {
+    fn play_is_a_glowing_circle() {
         let (mut ui, _) = open();
         ui.render(&model(false));
         let px = |value| scale(value, ui.state.painter.dpi());
         let size = px(PLAY_SIZE + 2 * GLOW);
-        unsafe { MoveWindow(ui.state[Id::PlayPause], 20, 20, size, size, 0) };
+        let place = ui.state.child_rect(ui.state[Id::PlayPause]);
+        assert_eq!(
+            (place.right - place.left, place.bottom - place.top),
+            (size, size)
+        );
         let glow = || {
             let (bitmap, _, _) = picture(&ui, Id::PlayPause);
             assert_eq!(bitmap.pixel(px(GLOW + 6), size / 2), ACCENT);
@@ -1114,7 +1208,6 @@ mod tests {
     #[test]
     fn information_expires_and_errors_wait_for_the_user() {
         let (mut ui, sent) = open();
-        let visible = |ui: &Ui, id| unsafe { IsWindowVisible(ui.state[id]) } != 0;
         assert!(!visible(&ui, Id::Status));
         let information = ViewState {
             status: "Queue finished".into(),
@@ -1203,10 +1296,6 @@ mod tests {
     #[test]
     fn tabs_select_by_click_and_arrow_keys() {
         let (ui, _) = open();
-        for id in [Id::TracksTab, Id::OpeningTab] {
-            assert_eq!(unsafe { IsWindowVisible(ui.state[id]) }, 0);
-        }
-        show_tabs(&ui);
         let selected = |id| unsafe { SendMessageW(ui.state[id], BM_GETCHECK, 0, 0) } == 1;
         let middle_left = |id| {
             let (bitmap, _, height) = picture(&ui, id);
@@ -1220,13 +1309,15 @@ mod tests {
         key(&ui, VK_RIGHT);
         assert!(!selected(Id::TracksTab) && selected(Id::OpeningTab));
         assert_eq!(unsafe { GetFocus() }, ui.state[Id::OpeningTab]);
-        // The group has no other members.
+        assert!(visible(&ui, Id::Opening) && !visible(&ui, Id::Tracks));
+        // The group has no other members, until the window is narrow.
         key(&ui, VK_RIGHT);
         assert!(selected(Id::TracksTab));
-
-        let empty = ui.state.child_rect(ui.state[Id::TracksTab]);
-        ui.state.tab_strip.set(inset(empty, -3));
-        assert!(middle_left(Id::OpeningTab) == off && middle_left(Id::TracksTab) != on);
+        resize(&ui, 900, 610, 96);
+        for id in [Id::OpeningTab, Id::QueueTab, Id::TracksTab] {
+            key(&ui, VK_RIGHT);
+            assert!(selected(id) && unsafe { GetFocus() } == ui.state[id]);
+        }
     }
 
     #[test]
@@ -1254,7 +1345,6 @@ mod tests {
     fn native_classes_draw_nothing_outside_wm_paint() {
         let (mut ui, _) = open();
         ui.render(&model(false));
-        show_tabs(&ui);
         let on_window = |id| {
             let mut client: RECT = unsafe { std::mem::zeroed() };
             unsafe {

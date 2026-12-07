@@ -1318,6 +1318,31 @@ fn progress_does_not_mark_view_dirty_without_second_change() {
 }
 
 #[test]
+fn progress_that_counts_a_listen_asks_for_one_full_render() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, generation) = loaded_pair(directory.path(), now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    desktop.take_dirty();
+    let mut at = |ms| {
+        let now = now + Duration::from_millis(ms);
+        progress(&mut desktop, generation, ms, now);
+        (
+            desktop.take_dirty(),
+            (desktop.view().queue_row)(0).unwrap().listens,
+        )
+    };
+    assert_eq!(at(4_900), (false, Some(0)));
+    assert_eq!(at(5_100), (true, Some(1)));
+    assert_eq!(at(6_000), (false, Some(1)));
+    // The next regular checkpoint changes no row.
+    assert_eq!(at(10_500), (false, Some(1)));
+}
+
+#[test]
 fn progress_resets_on_track_change() {
     let directory = tempfile::tempdir().unwrap();
     let now = Instant::now();
@@ -1655,6 +1680,7 @@ fn playlist_rows_carry_name_selection_count_and_every_state() {
     action(&mut desktop, UiAction::TogglePlaylist(five), now);
 
     let expected = |name: &str, selected, count, state| PlaylistRow {
+        can_retry: name != "Line 4",
         name: name.into(),
         favourites: name == "Favourites",
         selected,

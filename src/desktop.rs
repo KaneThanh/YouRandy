@@ -994,6 +994,8 @@ impl Desktop {
 
     fn update_session(&mut self, input: Input, now: Instant, output: &mut Vec<DesktopEffect>) {
         let before = self.snapshot().map(|s| (s.session_id, s.cursor));
+        let counted = |s: &SessionSnapshot| s.entries.get(s.cursor).is_some_and(|e| e.counted);
+        let was_counted = self.snapshot().is_some_and(counted);
         let mut pending: VecDeque<_> = self.session.dispatch(input, now).into();
         while let Some(effect) = pending.pop_front() {
             let reply = match effect {
@@ -1147,6 +1149,8 @@ impl Desktop {
                 pending.extend(self.session.dispatch(reply, now));
             }
         }
+        // The rows show the new number of plays.
+        self.dirty |= !was_counted && self.snapshot().is_some_and(counted);
         let after = self.snapshot().map(|s| (s.session_id, s.cursor));
         if before.map(|(id, _)| id) != after.map(|(id, _)| id) {
             self.queue = Rc::new(
@@ -1487,6 +1491,7 @@ impl Desktop {
                     selected: row.selected,
                     count: if favourites { favourite_count } else { count },
                     state,
+                    can_retry: row.id.is_some(),
                 }
             })
             .collect();

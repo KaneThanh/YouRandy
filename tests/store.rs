@@ -471,3 +471,75 @@ fn favourite_toggle_persists_across_reopen() {
     assert!(!db.is_favourite(&second).unwrap());
     assert_eq!(db.favourites().unwrap(), [first]);
 }
+
+#[test]
+fn heard_count_matches_the_shuffle_weight_and_is_unknown_for_an_unsaved_track() {
+    let dir = tempdir().unwrap();
+    let mut db = Store::open(&dir.path().join("heard.sqlite")).unwrap();
+    let list = listing();
+    let [first, second] = [0, 1].map(|index| list.tracks[index].id.clone());
+    assert_eq!(db.heard_count(&first).unwrap(), None);
+    db.save_listing(&list).unwrap();
+    let selected = [list.id];
+    for session in 1..=2 {
+        let saved = db
+            .replace_session(&selected, &[first.clone(), second.clone()], 0)
+            .unwrap();
+        db.checkpoint(&Checkpoint {
+            session_id: saved.session_id,
+            entry_index: 0,
+            heard_ms: 5000,
+            cursor: 0,
+            offset_ms: 5000,
+            video_id: None,
+            finished: false,
+        })
+        .unwrap();
+        assert_eq!(db.heard_count(&first).unwrap(), Some(session));
+        let weighted = db.weighted_tracks(&selected).unwrap();
+        assert_eq!(weighted[0].heard_count, session);
+    }
+    assert_eq!(db.heard_count(&second).unwrap(), Some(0));
+}
+
+#[test]
+fn playlist_name_is_the_first_given_playlist_that_contains_the_track() {
+    let dir = tempdir().unwrap();
+    let mut db = Store::open(&dir.path().join("names.sqlite")).unwrap();
+    let both = listing();
+    let [first, second] = [0, 1].map(|index| both.tracks[index].id.clone());
+    let mut one = both.clone();
+    one.id = PlaylistId::YouTube("one".into());
+    one.title = "Only second".into();
+    one.tracks.remove(0);
+    db.save_listing(&both).unwrap();
+    db.save_listing(&one).unwrap();
+    let name = |db: &Store, playlists: &[&PlaylistId], track: &TrackId| {
+        let playlists: Vec<_> = playlists.iter().map(|id| (*id).clone()).collect();
+        db.playlist_name(&playlists, track).unwrap()
+    };
+    let favourites = PlaylistId::Favourites;
+
+    assert_eq!(
+        name(&db, &[&one.id, &both.id], &second).as_deref(),
+        Some("Only second")
+    );
+    assert_eq!(
+        name(&db, &[&both.id, &one.id], &second).as_deref(),
+        Some("My playlist")
+    );
+    assert_eq!(
+        name(&db, &[&one.id, &both.id], &first).as_deref(),
+        Some("My playlist")
+    );
+    assert_eq!(name(&db, &[&one.id, &favourites], &first), None);
+    db.set_favourite(&first, true).unwrap();
+    assert_eq!(
+        name(&db, &[&one.id, &favourites], &first).as_deref(),
+        Some("Favourites")
+    );
+
+    one.title = " ".into();
+    db.save_listing(&one).unwrap();
+    assert_eq!(name(&db, &[&one.id, &both.id], &second), None);
+}

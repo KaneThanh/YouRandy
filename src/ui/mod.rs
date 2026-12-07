@@ -138,6 +138,39 @@ impl Default for Rows {
     }
 }
 
+/// One row of the Library list. Row order equals `ViewState::playlists`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct PlaylistRow {
+    pub name: String,
+    pub favourites: bool,
+    pub selected: bool,
+    /// Tracks available; `None` until known.
+    pub count: Option<usize>,
+    pub state: PlaylistState,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PlaylistState {
+    Queued,
+    /// Entries read so far.
+    Reading(usize),
+    Ready {
+        unavailable: usize,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+/// One visible row of the track list or the queue.
+#[derive(Debug, Eq, PartialEq)]
+pub struct TrackRow {
+    /// 1-based position in the unfiltered list or queue.
+    pub number: usize,
+    pub title: String,
+    /// `None` when the store cannot say.
+    pub listens: Option<u64>,
+}
+
 pub struct ViewState {
     pub volume: u8,
     pub position_ms: u64,
@@ -173,6 +206,14 @@ pub struct ViewState {
     pub favourite: bool,
     pub can_favourite: bool,
     pub can_open_youtube: bool,
+    pub playlist_rows: Rc<Vec<PlaylistRow>>,
+    /// Details of a visible row of `tracks` and of `queue`, looked up when called.
+    pub track_row: Rc<dyn Fn(usize) -> Option<TrackRow>>,
+    pub queue_row: Rc<dyn Fn(usize) -> Option<TrackRow>>,
+    /// Queue length without the search.
+    pub queue_total: usize,
+    /// Playlist and queue position of the current entry, such as "Chill evenings · 12 of 412".
+    pub subtitle: String,
 }
 
 // Written out because `Rc<dyn Fn>` has no `Default`.
@@ -209,6 +250,11 @@ impl Default for ViewState {
             favourite: false,
             can_favourite: false,
             can_open_youtube: false,
+            playlist_rows: Rc::default(),
+            track_row: Rc::new(|_| None),
+            queue_row: Rc::new(|_| None),
+            queue_total: 0,
+            subtitle: String::new(),
         }
     }
 }

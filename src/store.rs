@@ -433,6 +433,49 @@ impl Store {
         .transpose()
     }
 
+    /// Counted listens across sessions, as used by the shuffle weight.
+    pub fn heard_count(&self, id: &TrackId) -> Result<Option<u64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT heard_count FROM tracks WHERE provider=?1 AND id=?2",
+                track_key(id),
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Name of the first of `playlists` that contains `track`.
+    /// This scans playlist members, so call it when the track or the lists change, not per render.
+    pub fn playlist_name(
+        &self,
+        playlists: &[PlaylistId],
+        track: &TrackId,
+    ) -> Result<Option<String>> {
+        let (track_provider, track_id) = track_key(track);
+        let mut query = self.db.prepare(
+            "SELECT title FROM playlists WHERE provider=?1 AND id=?2 AND EXISTS (
+                SELECT 1 FROM membership WHERE playlist_provider=?1 AND playlist_id=?2
+                AND provider=?3 AND track_id=?4)",
+        )?;
+        for playlist in playlists {
+            let name = if *playlist == PlaylistId::Favourites {
+                self.is_favourite(track)?.then(|| "Favourites".into())
+            } else {
+                let (provider, id) = playlist_key(playlist);
+                query
+                    .query_row(params![provider, id, track_provider, track_id], |row| {
+                        row.get::<_, String>(0)
+                    })
+                    .optional()?
+            };
+            if let Some(name) = name {
+                return Ok(Some(name).filter(|name| !name.trim().is_empty()));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn weighted_tracks(&self, selected: &[PlaylistId]) -> Result<Vec<WeightedTrack>> {
         let tx = self.db.unchecked_transaction()?;
         let mut tracks = Vec::new();

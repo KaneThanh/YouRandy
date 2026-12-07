@@ -21,7 +21,7 @@ use windows_sys::{
             Controls::*,
             HiDpi::AdjustWindowRectExForDpi,
             Input::KeyboardAndMouse::{
-                EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus,
+                EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_TAB,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -491,6 +491,9 @@ impl Ui {
             if state.scrubbing.replace(false) && unsafe { GetCapture() } == slider {
                 unsafe { ReleaseCapture() };
             }
+            if generation.is_none() {
+                state.leave(Id::Progress);
+            }
             unsafe { EnableWindow(slider, generation.is_some().into()) };
         }
         if previous.duration_ms != duration_ms {
@@ -532,6 +535,14 @@ impl Ui {
                 state.set_row_count(id, rows.len);
             }
             unsafe { InvalidateRect(list, null(), 0) };
+        }
+        let opening = match model.opening.len {
+            0 => "Opening".into(),
+            count => format!("Opening · {count}"),
+        };
+        if get_text(state[Id::OpeningTab]) != opening {
+            set_text(state[Id::OpeningTab], &opening);
+            state.place_tabs();
         }
         state.queue_total.set(model.queue_total);
         state.unavailable_count.set(model.unavailable.len);
@@ -1123,22 +1134,8 @@ impl WindowState {
         place(Id::Replay, 32, last - 36, 216, 36);
 
         let (x, inner) = (centre + 16, centre_width - 32);
-        let mut strip = area(x, first, 0, 36);
-        let pad = scale(3, dpi);
-        let mut left = strip.left + pad;
-        for id in TABS.into_iter().take(if narrow { 3 } else { 2 }) {
-            let width = self.painter.width(&get_text(self[id]), Type::Button) + scale(28, dpi);
-            let tab = RECT {
-                left,
-                top: strip.top + pad,
-                right: left + width,
-                bottom: strip.bottom - pad,
-            };
-            move_to(id, tab);
-            strip.right = tab.right + pad;
-            left = tab.right + scale(4, dpi);
-        }
-        self.tab_strip.set(strip);
+        self.tab_strip.set(area(x, first, 0, 36));
+        self.place_tabs();
         for id in TABS {
             unsafe { SendMessageW(self[id], BM_SETCHECK, usize::from(id == tab), 0) };
         }
@@ -1155,9 +1152,6 @@ impl WindowState {
 
         // The queue has its own card, or the centre card with its heading beside the tabs.
         let (x, inner, mut body) = if narrow {
-            let mut label = area(x, first, inner - 40, 36);
-            label.left = strip.right + scale(16, dpi);
-            move_to(Id::QueueLabel, label);
             place(Id::SearchQueue, x + inner - 28, first + 4, 28, 28);
             (x, inner, body)
         } else {
@@ -1198,6 +1192,30 @@ impl WindowState {
         place(Id::Progress, 72, bar + 68, width - 144, 20);
         place(Id::Total, end - 36, bar + 70, 36, 16);
         self.name_queue();
+        unsafe { InvalidateRect(self.window, null(), 0) };
+    }
+
+    /// Makes the tabs as wide as their names, and puts the heading of a narrow queue beside them.
+    fn place_tabs(&self) {
+        let px = |value| scale(value, self.painter.dpi());
+        let narrow = self.narrow.get();
+        let mut strip = self.tab_strip.get();
+        let place = |id, left, right, pad| unsafe {
+            let (top, height) = (strip.top + pad, strip.bottom - strip.top - 2 * pad);
+            MoveWindow(self[id], left, top, right - left, height, 1);
+        };
+        let mut left = strip.left + px(3);
+        for id in TABS.into_iter().take(if narrow { 3 } else { 2 }) {
+            let right = left + self.painter.width(&get_text(self[id]), Type::Button) + px(28);
+            place(id, left, right, px(3));
+            strip.right = right + px(3);
+            left = right + px(4);
+        }
+        if narrow {
+            let end = self.surfaces.get()[1].right - px(56);
+            place(Id::QueueLabel, strip.right + px(16), end, 0);
+        }
+        self.tab_strip.set(strip);
         unsafe { InvalidateRect(self.window, null(), 0) };
     }
 
@@ -1596,7 +1614,7 @@ fn create_tips(window: HWND, controls: &Controls) -> Result<HWND, HostError> {
 }
 
 /// Draws the hint in an empty field. The cue banner of Windows is too dark on the card, and a field
-/// of several lines has none.
+/// of several lines has none. Also leaves the Tab key to IsDialogMessage, which shows the focus.
 unsafe extern "system" fn field_proc(
     field: HWND,
     message: u32,
@@ -1607,6 +1625,12 @@ unsafe extern "system" fn field_proc(
 ) -> isize {
     let state = unsafe { &*(state as *const WindowState) };
     let result = unsafe { DefSubclassProc(field, message, wparam, lparam) };
+    if message == WM_GETDLGCODE {
+        let pressed = unsafe { (lparam as *const MSG).as_ref() };
+        if pressed.is_some_and(|key| key.message == WM_KEYDOWN && key.wParam == VK_TAB as usize) {
+            return result & !(DLGC_WANTALLKEYS | DLGC_WANTTAB) as isize;
+        }
+    }
     if message == WM_PAINT && unsafe { GetWindowTextLengthW(field) } == 0 {
         let hint = wide(HINTS[index]);
         let palette = state.painter.palette();
@@ -1831,10 +1855,6 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SYSCOMMAND if wparam & 0xfff0 == EXIT_COMMAND => (state.send)(UiAction::Exit),
-        // A field of several lines keeps the Tab key and asks its dialog to go on.
-        WM_NEXTDLGCTL if lparam == 0 => unsafe {
-            SetFocus(GetNextDlgTabItem(window, GetFocus(), wparam as i32));
-        },
         WM_HSCROLL if lparam as HWND == state[Id::Progress] => {
             if matches!(
                 wparam as u16 as u32,
@@ -2673,6 +2693,28 @@ mod tests {
         press(&ui, Id::SearchQueue);
         assert!(!visible(&ui, Id::QueueSearch));
         assert_eq!(receive.try_recv(), Ok(UiAction::SearchQueue("".into())));
+    }
+
+    #[test]
+    fn opening_tab_counts_its_tracks() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        resize(&ui, 900, 610, 96);
+        let mut tab = |count| {
+            ui.render(&ViewState {
+                opening: Rows::new(count, |_| String::new()),
+                ..ViewState::default()
+            });
+            let [opening, queue] = [Id::OpeningTab, Id::QueueTab].map(|id| ui.state[id]);
+            let (place, next) = (ui.state.child_rect(opening), ui.state.child_rect(queue));
+            assert!(place.right < next.left);
+            (get_text(opening), place.right - place.left)
+        };
+        let (name, width) = tab(0);
+        assert_eq!(name, "Opening");
+        let (name, wider) = tab(12);
+        assert_eq!(name, "Opening · 12");
+        assert!(wider > width);
+        assert_eq!(tab(0), ("Opening".into(), width));
     }
 
     #[test]

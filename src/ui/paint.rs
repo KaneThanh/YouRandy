@@ -540,15 +540,22 @@ impl Painter {
 
     /// The width of a line of text, rounded up.
     pub fn width(&self, text: &str, style: Type) -> i32 {
+        self.measure(text, style, f32::MAX).0
+    }
+
+    /// The width and height of `text` in lines of at most `width`.
+    pub fn measure(&self, text: &str, style: Type, width: f32) -> (i32, i32) {
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
         let format = &self.formats.borrow()[style as usize];
         let measured = unsafe {
             self.write
-                .CreateTextLayout(&text, format, f32::MAX, f32::MAX)
+                .CreateTextLayout(&text, format, width, f32::MAX)
                 .and_then(|layout| layout.GetMetrics(&mut metrics))
         };
-        measured.map_or(0, |()| metrics.width.ceil() as i32)
+        measured.map_or((0, 0), |()| {
+            (metrics.width.ceil() as i32, metrics.height.ceil() as i32)
+        })
     }
 
     /// Draws a line of one unit just inside a rounded rectangle.

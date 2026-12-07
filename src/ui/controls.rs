@@ -75,6 +75,8 @@ const THUMB: i32 = 12;
 const TRACK_HEIGHT: i32 = 4;
 const TOAST_RADIUS: i32 = 12;
 const TOAST_SLIDE: i32 = 16;
+const TOAST_MIN: i32 = 44;
+const TOAST_MAX: i32 = 160;
 const RETRY_WIDTH: i32 = 124;
 const DISMISS_WIDTH: i32 = 32;
 
@@ -135,6 +137,16 @@ pub(super) struct Toast {
 impl Toast {
     fn shown(&self) -> bool {
         !self.text.is_empty() || self.retry
+    }
+
+    /// The space left and right of the text, in 96-DPI units.
+    fn sides(&self) -> (i32, i32) {
+        let button = match (self.retry, self.error) {
+            (true, _) => RETRY_WIDTH,
+            (false, true) => DISMISS_WIDTH,
+            (false, false) => 0,
+        };
+        (if self.error { 30 } else { 16 }, button + 12)
     }
 }
 
@@ -290,6 +302,9 @@ impl WindowState {
                 KillTimer(toast, EXPIRE_TIMER);
             }
         }
+        if shown {
+            self.place_toast(self.toast_area.get());
+        }
         if shown && !previous.shown() {
             self.play_once(Id::Status, SLIDE);
             self.move_toast();
@@ -308,15 +323,25 @@ impl WindowState {
         UiAction::DismissStatus(self.toast.borrow().text.clone())
     }
 
-    /// Puts the toast at `area` in client pixels, with its buttons at the right end.
-    pub(super) fn place_toast(&self, area: RECT) {
+    /// Puts the toast at the bottom of `area` in client pixels, as high as its text needs, with its
+    /// buttons at the right end.
+    pub(super) fn place_toast(&self, mut area: RECT) {
         let px = |value| scale(value, self.painter.dpi());
-        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        let width = area.right - area.left;
+        let height = {
+            let toast = self.toast.borrow();
+            let (left, right) = toast.sides();
+            let space = (width - px(left) - px(right)).max(1) as f32;
+            let (_, text) = self.painter.measure(&toast.text, Type::Status, space);
+            (text + px(12)).clamp(px(TOAST_MIN), px(TOAST_MAX))
+        };
+        area.top = area.bottom - height;
         self.toast_area.set(area);
         self.move_toast();
         let place = |id, button: i32| unsafe {
             let x = width - button - px(4);
-            MoveWindow(self[id], x, px(4), button, height - 2 * px(4), 1);
+            let size = px(TOAST_MIN) - 2 * px(4);
+            MoveWindow(self[id], x, (height - size) / 2, button, size, 1);
         };
         let corner = 2 * px(TOAST_RADIUS);
         unsafe {
@@ -602,14 +627,10 @@ impl WindowState {
         let px = |value| scale(value, painter.dpi());
         let rect = self.child_rect(self[Id::Status]);
         let toast = self.toast.borrow();
-        let button = match (toast.retry, toast.error) {
-            (true, _) => RETRY_WIDTH,
-            (false, true) => DISMISS_WIDTH,
-            (false, false) => 0,
-        };
+        let (left, right) = toast.sides();
         let text = RECT {
-            left: rect.left + px(if toast.error { 30 } else { 16 }),
-            right: rect.right - px(button + 12),
+            left: rect.left + px(left),
+            right: rect.right - px(right),
             ..rect
         };
         let middle = (rect.top + rect.bottom) / 2;
@@ -1140,6 +1161,70 @@ mod tests {
         assert!(ui.state.focused(ui.state[Id::RetryPlayback]));
     }
 
+    /// Runs the commands that the dialog keys posted.
+    fn run_commands(ui: &Ui) {
+        unsafe {
+            let mut message = std::mem::zeroed();
+            let window = ui.state.window;
+            while PeekMessageW(&mut message, window, WM_COMMAND, WM_COMMAND, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_from_the_links_shows_the_focus_and_enter_imports() {
+        let (mut ui, sent) = open();
+        ui.render(&ViewState::default());
+        unsafe {
+            SetFocus(ui.state[Id::Input]);
+            let hide = (UISF_HIDEFOCUS << 16 | UIS_SET) as usize;
+            SendMessageW(ui.state.window, WM_CHANGEUISTATE, hide, 0);
+        }
+        key(&ui, VK_TAB);
+        assert_eq!(unsafe { GetFocus() }, ui.state[Id::Import]);
+        assert!(ui.state.focused(ui.state[Id::Import]));
+        key(&ui, VK_RETURN);
+        run_commands(&ui);
+        assert_eq!(sent.take(), [UiAction::Import(String::new())]);
+    }
+
+    #[test]
+    fn progress_that_cannot_seek_any_more_gives_the_focus_away() {
+        let (mut ui, _) = open();
+        ui.render(&model(false));
+        unsafe { SetFocus(ui.state[Id::Progress]) };
+        ui.set_progress(0, None, None);
+        assert_eq!(unsafe { GetFocus() }, ui.state.window);
+    }
+
+    #[test]
+    fn toast_grows_until_its_text_fits() {
+        let (mut ui, _) = open();
+        resize(&ui, 1080, 700, 96);
+        let long = "Could not save playback: database or disk is full. Choose Retry to save, or \
+                    Exit again to keep the last successful checkpoint.";
+        let mut place = |status: &str| {
+            ui.render(&ViewState {
+                status: status.into(),
+                ..model(true)
+            });
+            ui.state.child_rect(ui.state[Id::Status])
+        };
+        let short = place("Offline");
+        assert_eq!(short.bottom - short.top, 44);
+        let tall = place(long);
+        assert_eq!((tall.left, tall.right), (short.left, short.right));
+        assert_eq!(tall.bottom, short.bottom, "it grows upwards");
+        // A line of this size is 16 high.
+        assert!(
+            tall.bottom - tall.top >= 3 * 16 + 12,
+            "{}",
+            tall.bottom - tall.top
+        );
+        assert_eq!(place("Offline").top, short.top);
+    }
+
     #[test]
     fn escape_and_enter_in_a_field_start_nothing() {
         let (ui, sent) = open();
@@ -1147,19 +1232,7 @@ mod tests {
             unsafe { SetFocus(ui.state[id]) };
             key(&ui, VK_ESCAPE);
             key(&ui, VK_RETURN);
-            unsafe {
-                let mut message = std::mem::zeroed();
-                while PeekMessageW(
-                    &mut message,
-                    ui.state.window,
-                    WM_COMMAND,
-                    WM_COMMAND,
-                    PM_REMOVE,
-                ) != 0
-                {
-                    DispatchMessageW(&message);
-                }
-            }
+            run_commands(&ui);
             assert_eq!(sent.take(), []);
         }
     }

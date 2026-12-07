@@ -427,11 +427,12 @@ impl Desktop {
         }
         self.dirty |= !matches!(
             &event,
-            DesktopEvent::Player(
-                PlayerEvent::Progress { .. }
-                    | PlayerEvent::Duration { .. }
-                    | PlayerEvent::Seekable { .. }
-            )
+            DesktopEvent::Timer
+                | DesktopEvent::Player(
+                    PlayerEvent::Progress { .. }
+                        | PlayerEvent::Duration { .. }
+                        | PlayerEvent::Seekable { .. }
+                )
         );
         match event {
             DesktopEvent::Action(action) => self.action(action, now, &mut effects),
@@ -574,7 +575,11 @@ impl Desktop {
                 }
                 self.update_session(Input::Failed { generation, cause }, now, &mut effects);
             }
-            DesktopEvent::Timer => self.update_session(Input::Timer, now, &mut effects),
+            DesktopEvent::Timer => {
+                self.update_session(Input::Timer, now, &mut effects);
+                // A regular checkpoint has no effects and changes nothing on screen.
+                self.dirty |= !effects.is_empty();
+            }
             _ => {}
         }
         // Cheap unless the list or the search text changed.
@@ -794,7 +799,12 @@ impl Desktop {
             UiAction::Replay => self.update_session(Input::ReplayOrder, now, effects),
             UiAction::RetryPlayback => self.update_session(Input::Retry, now, effects),
             UiAction::DismissStatus(text) => self.status.dismiss(&text),
-            UiAction::Close => effects.push(DesktopEffect::Close),
+            UiAction::Close => {
+                // The next window opens with empty search fields.
+                self.track_filter.search(String::new());
+                self.queue_filter.search(String::new());
+                effects.push(DesktopEffect::Close);
+            }
             UiAction::Exit => {
                 if !self.exiting {
                     self.exiting = true;

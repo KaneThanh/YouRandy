@@ -1475,6 +1475,37 @@ fn progress_that_counts_a_listen_asks_for_one_full_render() {
 }
 
 #[test]
+fn a_checkpoint_by_timer_asks_for_no_render() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, generation) = loaded_pair(directory.path(), now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    desktop.take_dirty();
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(5));
+    assert!(desktop.take_dirty(), "the listen counts");
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(10));
+    assert!(!desktop.take_dirty());
+}
+
+#[test]
+fn closing_the_window_ends_its_searches() {
+    let (_directory, mut desktop) = numbered_queue(4);
+    let now = Instant::now();
+    action(&mut desktop, UiAction::Resume, now);
+    let rows = (desktop.view().tracks.len(), desktop.view().queue.len());
+    action(&mut desktop, UiAction::SearchTracks("no such".into()), now);
+    action(&mut desktop, UiAction::SearchQueue("no such".into()), now);
+    assert_eq!(desktop.view().queue.len(), 0);
+    // A new window opens with empty search fields.
+    action(&mut desktop, UiAction::Close, now);
+    let view = desktop.view();
+    assert_eq!((view.tracks.len(), view.queue.len()), rows);
+}
+
+#[test]
 fn progress_resets_on_track_change() {
     let directory = tempfile::tempdir().unwrap();
     let now = Instant::now();

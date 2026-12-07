@@ -28,6 +28,7 @@ use windows_sys::{
     },
 };
 
+mod controls;
 pub mod paint;
 pub mod theme;
 
@@ -103,6 +104,8 @@ pub enum UiAction {
     /// Heart or unheart a visible row of "Play queue".
     ToggleFavouriteQueueRow(usize),
     OpenOnYouTube,
+    /// The status text was read; a newer one stays.
+    DismissStatus(String),
 }
 
 #[derive(Clone)]
@@ -188,6 +191,8 @@ pub struct ViewState {
     pub queue_cursor: Option<usize>,
     pub title: String,
     pub status: String,
+    /// `status` stays until dismissed; otherwise it disappears by itself.
+    pub status_error: bool,
     pub can_shuffle: bool,
     pub can_resume: bool,
     pub can_replay: bool,
@@ -234,6 +239,7 @@ impl Default for ViewState {
             queue_cursor: None,
             title: String::new(),
             status: String::new(),
+            status_error: false,
             can_shuffle: false,
             can_resume: false,
             can_replay: false,
@@ -318,6 +324,10 @@ impl Ui {
             dragging: Cell::new(false),
             progress: Cell::default(),
             scrubbing: Cell::new(false),
+            visuals: std::array::from_fn(|_| Cell::default()),
+            toast: RefCell::default(),
+            toast_area: Cell::new(unsafe { std::mem::zeroed() }),
+            tab_strip: Cell::new(unsafe { std::mem::zeroed() }),
             send: Box::new(send),
         });
         unsafe {
@@ -346,6 +356,9 @@ impl Ui {
                     &*state as *const WindowState as usize,
                 );
             }
+            // Last, so that it sees messages the pointer handling above keeps to itself.
+            state.subclass_controls();
+            SendMessageW(window, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0);
             SendMessageW(state[Id::Progress], TBM_SETLINESIZE, 0, 1_000);
             SendMessageW(state[Id::Progress], TBM_SETPAGESIZE, 0, 5_000);
         };
@@ -497,19 +510,10 @@ impl Ui {
             &model.title
         };
         set_text(state[Id::Title], title);
-        set_text(
-            state[Id::Favourite],
-            if model.favourite { "♥" } else { "♡" },
-        );
-        set_text(state[Id::Status], &model.status);
-        set_text(
-            state[Id::PlayPause],
-            if model.play_requested {
-                "Pause"
-            } else {
-                "Play"
-            },
-        );
+        let names = ["Add to favourites", "Remove from favourites"];
+        state.set_on(Id::Favourite, model.favourite, names);
+        state.set_on(Id::PlayPause, model.play_requested, ["Play", "Pause"]);
+        state.set_toast(&model.status, model.status_error, model.can_retry_playback);
         for (id, enabled) in [
             (Id::Shuffle, model.can_shuffle),
             (Id::Resume, model.can_resume),
@@ -563,14 +567,13 @@ pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -
 }
 
 /// Text drawn on the glass by `label_proc`.
-const LABELS: [(Id, Type); 10] = [
+const LABELS: [(Id, Type); 9] = [
     (Id::InputLabel, Type::Label),
     (Id::PlaylistsLabel, Type::Label),
     (Id::TracksLabel, Type::Label),
     (Id::OpeningLabel, Type::Label),
     (Id::QueueLabel, Type::Label),
     (Id::Title, Type::Title),
-    (Id::Status, Type::Status),
     (Id::VolumeLabel, Type::Label),
     (Id::Elapsed, Type::Label),
     (Id::Total, Type::Label),
@@ -628,6 +631,9 @@ enum Id {
     SavedPlaylists,
     Favourite,
     OpenYouTube,
+    DismissStatus,
+    TracksTab,
+    OpeningTab,
     Count,
 }
 
@@ -718,6 +724,12 @@ struct WindowState {
     dragging: Cell<bool>,
     progress: Cell<ProgressState>,
     scrubbing: Cell<bool>,
+    visuals: [Cell<controls::Visual>; Id::Count as usize],
+    toast: RefCell<controls::Toast>,
+    /// Where the toast rests after its slide, in client pixels.
+    toast_area: Cell<RECT>,
+    /// Drawn behind the tabs, in client pixels; empty while they are hidden.
+    tab_strip: Cell<RECT>,
     send: Box<dyn Fn(UiAction)>,
 }
 
@@ -836,6 +848,12 @@ impl WindowState {
             self.painter.card(card);
         }
         self.painter.bar(bar);
+        let strip = self.tab_strip.get();
+        if strip.right > strip.left {
+            let radius = scale(12, self.painter.dpi()) as f32;
+            let fill = self.painter.palette().tab_strip;
+            self.painter.fill(strip, radius, fill);
+        }
     }
 
     /// The rectangle of a child in client coordinates.
@@ -989,7 +1007,7 @@ impl WindowState {
             22,
         );
         place(Id::Total, width - margin - 44, height - 101, 44, 18);
-        place(Id::Status, margin, height - 81, width - 2 * margin, 34);
+        self.place_toast(area(margin, height - 81, width - 2 * margin, 34));
         buttons(
             &[
                 Id::Shuffle,
@@ -998,7 +1016,6 @@ impl WindowState {
                 Id::Back,
                 Id::PlayPause,
                 Id::Next,
-                Id::RetryPlayback,
                 Id::Exit,
             ],
             margin,
@@ -1093,6 +1110,7 @@ impl WindowState {
             id if id == Id::Exit as u16 => Some(UiAction::Exit),
             id if id == Id::Favourite as u16 => Some(UiAction::ToggleFavourite),
             id if id == Id::OpenYouTube as u16 => Some(UiAction::OpenOnYouTube),
+            id if id == Id::DismissStatus as u16 => Some(self.dismiss_status()),
             id if id == Id::ToggleUnavailable as u16 => {
                 self.expanded.set(!self.expanded.get());
                 self.show_unavailable();
@@ -1221,6 +1239,10 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
 
     let mut controls = [null_mut(); Id::Count as usize];
     for (id, class, label, style) in [
+        // First, so that it lies above the other controls, with its buttons inside it.
+        (Id::Status, TEXT, "", WS_CLIPCHILDREN),
+        (Id::RetryPlayback, BUTTON, "Retry playback", 0),
+        (Id::DismissStatus, BUTTON, "Dismiss", 0),
         (
             Id::InputLabel,
             TEXT,
@@ -1248,7 +1270,21 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::TogglePlaylist, BUTTON, "Select / Deselect", 0),
         (Id::CancelImport, BUTTON, "Cancel import", 0),
         (Id::RetryImport, BUTTON, "Retry import", 0),
-        (Id::TracksLabel, TEXT, "Tracks in selected playlists", 0),
+        // Hidden until the layout has one place for both lists. A group of radio buttons gives
+        // them arrow keys and a selected state.
+        (
+            Id::TracksTab,
+            BUTTON,
+            "Tracks",
+            BS_AUTORADIOBUTTON as u32 | WS_GROUP,
+        ),
+        (Id::OpeningTab, BUTTON, "Opening", BS_AUTORADIOBUTTON as u32),
+        (
+            Id::TracksLabel,
+            TEXT,
+            "Tracks in selected playlists",
+            WS_GROUP,
+        ),
         (Id::Tracks, LIST, "", OWNER_DATA),
         (Id::AddOpening, BUTTON, "Add to opening tracks", 0),
         (Id::OpeningLabel, TEXT, "Opening tracks (in order)", 0),
@@ -1270,7 +1306,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::ConfirmRecording, BUTTON, "Confirm recording", 0),
         (Id::RecordingFeedback, TEXT, "", 0),
         (Id::Title, TEXT, "", 0),
-        (Id::Status, TEXT, "", 0),
         (Id::VolumeLabel, TEXT, "Volume", 0),
         (Id::Volume, ControlClass::Slider, "Volume", TBS_NOTICKS),
         (Id::Elapsed, TEXT, "0:00", 0),
@@ -1287,13 +1322,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Back, BUTTON, "Back", 0),
         (Id::PlayPause, BUTTON, "Play", 0),
         (Id::Next, BUTTON, "Next", 0),
-        (Id::RetryPlayback, BUTTON, "Retry playback", 0),
         (Id::Exit, BUTTON, "Exit", 0),
         (Id::ToggleUnavailable, BUTTON, "Show unavailable (0)", 0),
         (Id::Unavailable, LIST, "", OWNER_DATA),
         (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32),
         (Id::QueueSearch, EDIT, "", ES_AUTOHSCROLL as u32),
-        (Id::Favourite, BUTTON, "♡", 0),
+        (Id::Favourite, BUTTON, "Add to favourites", 0),
         (Id::OpenYouTube, BUTTON, "Open on YouTube", 0),
     ] {
         // Keep the Spotify integration dormant; these controls have no HWND or tab stop.
@@ -1313,7 +1347,9 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         // GDI leaves alpha at zero, which the backdrop would shine through. A layered child has a
         // surface of its own, which the window manager composes as opaque.
         let ex_style = match class {
-            TEXT => 0,
+            // The toast floats above layered lists, and Tab goes into it.
+            TEXT if matches!(id, Id::Status) => WS_EX_LAYERED | WS_EX_CONTROLPARENT,
+            TEXT | BUTTON | ControlClass::Slider => 0,
             EDIT => WS_EX_LAYERED | WS_EX_CLIENTEDGE,
             _ => WS_EX_LAYERED,
         };
@@ -1333,6 +1369,10 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             EDIT => w!("EDIT"),
             LIST => WC_LISTVIEWW,
         };
+        let parent = match id {
+            Id::RetryPlayback | Id::DismissStatus => controls[Id::Status as usize],
+            _ => window,
+        };
         let control = unsafe {
             CreateWindowExW(
                 ex_style,
@@ -1343,7 +1383,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
                 0,
                 0,
                 0,
-                window,
+                parent,
                 id as usize as _,
                 GetModuleHandleW(null()),
                 null(),
@@ -1352,7 +1392,8 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         if control.is_null() {
             return Err(Error::from_win32());
         }
-        if class == ControlClass::Combo {
+        if class == ControlClass::Combo || matches!(id, Id::Status | Id::TracksTab | Id::OpeningTab)
+        {
             unsafe { ShowWindow(control, SW_HIDE) };
         }
         if class == ControlClass::Slider {
@@ -1435,8 +1476,7 @@ unsafe extern "system" fn label_proc(
     }
 }
 
-/// A click on the volume channel puts the thumb under the cursor first, so the
-/// default handling drags it instead of paging toward the cursor.
+/// Keeps the volume thumb under the pointer from the click to the release.
 unsafe extern "system" fn volume_proc(
     slider: HWND,
     message: u32,
@@ -1446,30 +1486,28 @@ unsafe extern "system" fn volume_proc(
     state: usize,
 ) -> isize {
     let state = unsafe { &*(state as *const WindowState) };
-    if message == WM_LBUTTONDOWN {
-        state.dragging.set(true);
-        let (mut channel, mut thumb): (RECT, RECT) = unsafe { std::mem::zeroed() };
-        unsafe {
-            SendMessageW(
-                slider,
-                TBM_GETCHANNELRECT,
-                0,
-                &mut channel as *mut _ as isize,
-            );
-            SendMessageW(slider, TBM_GETTHUMBRECT, 0, &mut thumb as *mut _ as isize);
+    match message {
+        WM_LBUTTONDOWN => unsafe {
+            SetFocus(slider);
+            SetCapture(slider);
+            state.dragging.set(true);
+        },
+        WM_MOUSEMOVE if state.dragging.get() => {}
+        WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+            state.dragging.set(false);
+            if message != WM_CAPTURECHANGED && unsafe { GetCapture() } == slider {
+                unsafe { ReleaseCapture() };
+            }
+            return unsafe { DefSubclassProc(slider, message, wparam, lparam) };
         }
-        let x = lparam as i16 as i32;
-        if x < thumb.left || x >= thumb.right {
-            let span = (channel.right - channel.left).max(1);
-            let percent = ((x - channel.left) * 100 + span / 2) / span;
-            let percent = percent.clamp(0, 100);
-            unsafe { SendMessageW(slider, TBM_SETPOS, 1, percent as isize) };
-            (state.send)(UiAction::SetVolume(percent as u8));
-        }
-    } else if matches!(message, WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE) {
-        state.dragging.set(false);
+        _ => return unsafe { DefSubclassProc(slider, message, wparam, lparam) },
     }
-    unsafe { DefSubclassProc(slider, message, wparam, lparam) }
+    let percent = state.slider_position(slider, lparam as i16 as i32, 100) as isize;
+    if percent != unsafe { SendMessageW(slider, TBM_GETPOS, 0, 0) } {
+        unsafe { SendMessageW(slider, TBM_SETPOS, 1, percent) };
+        (state.send)(UiAction::SetVolume(percent as u8));
+    }
+    0
 }
 
 unsafe extern "system" fn progress_proc(
@@ -1483,18 +1521,8 @@ unsafe extern "system" fn progress_proc(
     let state = unsafe { &*(state as *const WindowState) };
     let progress = state.progress.get();
     let preview = || {
-        let mut channel: RECT = unsafe { std::mem::zeroed() };
-        unsafe {
-            SendMessageW(
-                slider,
-                TBM_GETCHANNELRECT,
-                0,
-                &mut channel as *mut _ as isize,
-            );
-        }
-        let span = (channel.right - channel.left).max(1) as u64;
-        let x = (lparam as i16 as i32 - channel.left).clamp(0, span as i32) as u64;
-        let position = (x * progress.slider_max() + span / 2) / span;
+        let x = lparam as i16 as i32;
+        let position = state.slider_position(slider, x, progress.slider_max());
         let time = progress.time_at(position);
         state.show_position(time);
         time
@@ -1705,7 +1733,10 @@ unsafe extern "system" fn window_proc(
 }
 
 fn set_text(window: HWND, value: &str) {
-    unsafe { SetWindowTextW(window, wide(value).as_ptr()) };
+    // The same text again would only cause a redraw.
+    if get_text(window) != value {
+        unsafe { SetWindowTextW(window, wide(value).as_ptr()) };
+    }
 }
 
 fn get_text(window: HWND) -> String {
@@ -1743,6 +1774,7 @@ mod tests {
         ui.state.apply_settings(Settings {
             transparency: false,
             high_contrast: false,
+            animations: true,
         });
         let mut backdrop = 0;
         unsafe {
@@ -1775,6 +1807,7 @@ mod tests {
         ui.state.apply_settings(Settings {
             transparency: true,
             high_contrast: true,
+            animations: true,
         });
         let system = |index| unsafe { GetSysColor(index) };
         let opaque = 0xff000000 | system(COLOR_WINDOW).swap_bytes() >> 8;
@@ -1867,7 +1900,11 @@ mod tests {
     #[test]
     fn closing_the_window_frees_fonts_and_direct2d() {
         let ui = Ui::open(|_| {}).unwrap();
-        surface(&ui);
+        let bitmap = surface(&ui);
+        // DirectWrite lets go of its factory only after it has drawn some text.
+        for id in [Id::Title, Id::Shuffle, Id::Volume, Id::Favourite] {
+            unsafe { SendMessageW(ui.state[id], WM_PRINTCLIENT, bitmap.hdc as usize, 0) };
+        }
         let font = ui.state.font.borrow().0;
         let factories = ui.state.painter.factories();
         let exists = || {

@@ -240,6 +240,7 @@ fn failed_final_playlist_keeps_old_session_and_preserves_opening_order() {
     let view = desktop.view();
     assert!(view.playing);
     assert!(view.status.contains("fixture replacement error"));
+    assert!(view.status_error);
     assert_eq!(desktop.snapshot().unwrap().session_id, old.session_id);
     connection
         .execute_batch("DROP TRIGGER refuse_replacement;")
@@ -673,6 +674,38 @@ fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), 
             .is_empty(),
         "nothing left to fetch, or a failed job is not retried in a loop"
     );
+}
+
+#[test]
+fn status_tells_errors_from_information_until_dismissed() {
+    let (_directory, mut desktop) = numbered_queue(3);
+    let now = Instant::now();
+    let status = |desktop: &Desktop| {
+        let view = desktop.view();
+        (view.status, view.status_error)
+    };
+    action(&mut desktop, UiAction::RecallLinks, now);
+    let none_saved = "No saved playlist links yet.".to_string();
+    assert_eq!(status(&desktop), (none_saved.clone(), false));
+    // The text changed after the window sent this.
+    action(&mut desktop, UiAction::DismissStatus("older".into()), now);
+    assert_eq!(status(&desktop), (none_saved.clone(), false));
+    action(&mut desktop, UiAction::DismissStatus(none_saved), now);
+    assert_eq!(status(&desktop), (String::new(), false));
+
+    // Playback skips a removed video by itself, but waits for the user without a network.
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let removed = Err(SourceError::Removed("gone".into()));
+    fetched(&mut desktop, attempt, numbered(0), removed, now);
+    let (text, error) = status(&desktop);
+    assert!(text.contains("gone") && !error, "{text}");
+    let offline = Err(SourceError::Network("offline".into()));
+    fetched(&mut desktop, attempt, numbered(1), offline, now);
+    let (text, error) = status(&desktop);
+    assert!(text.contains("offline") && error, "{text}");
+    assert!(desktop.view().can_retry_playback);
+    action(&mut desktop, UiAction::RetryPlayback, now);
+    assert_eq!(status(&desktop), (String::new(), false));
 }
 
 fn next(desktop: &mut Desktop, now: Instant) -> Vec<DesktopEffect> {

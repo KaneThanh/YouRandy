@@ -10,13 +10,18 @@ use windows_sys::{
                 DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
             },
-            Gdi::{GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT},
+            Gdi::{
+                GetSysColor, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+                COLOR_WINDOWTEXT,
+            },
         },
         System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
         UI::{
             Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
             Controls::MARGINS,
-            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+            WindowsAndMessaging::{
+                SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
+            },
         },
     },
 };
@@ -36,6 +41,24 @@ impl Color {
     /// A GDI COLORREF, which has no alpha.
     pub fn colorref(self) -> u32 {
         self.rgb.swap_bytes() >> 8
+    }
+
+    pub fn faded(self, opacity: f32) -> Self {
+        Self::new(self.rgb, self.alpha * opacity)
+    }
+
+    /// The colour `t` of the way from `self` to `to`, weighted by alpha.
+    pub fn mix(self, to: Self, t: f32) -> Self {
+        let (from, to_weight) = (self.alpha * (1.0 - t), to.alpha * t);
+        let alpha = from + to_weight;
+        if alpha <= 0.0 {
+            return Self::new(to.rgb, 0.0);
+        }
+        let channel = |shift: u32| {
+            let value = |color: Self| (color.rgb >> shift & 0xff) as f32;
+            (((value(self) * from + value(to) * to_weight) / alpha).round() as u32) << shift
+        };
+        Self::new(channel(16) | channel(8) | channel(0), alpha)
     }
 
     fn system(index: i32) -> Self {
@@ -63,6 +86,12 @@ pub const TEXT_PRIMARY: Color = Color::new(0xE6FBFF, 1.0);
 pub const TEXT_SECONDARY: Color = Color::new(0x8FA9B0, 1.0);
 pub const TEXT_DISABLED: Color = Color::new(0x4A5E64, 1.0);
 pub const DANGER: Color = Color::new(0xFF6B81, 1.0);
+/// The resting fill of a secondary button.
+pub const QUIET: Color = Color::new(0xFFFFFF, 0.06);
+/// The unfilled part of a slider.
+pub const TRACK: Color = Color::new(0xFFFFFF, 0.12);
+/// Behind the segments of a tab bar.
+pub const TAB_STRIP: Color = Color::new(0x000000, 0.35);
 
 // Sizes are in 96-DPI units; see `scale`.
 pub const RADIUS_CARD: i32 = 14;
@@ -85,6 +114,7 @@ pub enum Backdrop {
 pub struct Settings {
     pub transparency: bool,
     pub high_contrast: bool,
+    pub animations: bool,
 }
 
 impl Settings {
@@ -93,6 +123,7 @@ impl Settings {
         let mut size = size_of::<u32>() as u32;
         let mut contrast: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
         contrast.cbSize = size_of::<HIGHCONTRASTW>() as u32;
+        let mut animations = 1i32;
         unsafe {
             let found = RegGetValueW(
                 HKEY_CURRENT_USER,
@@ -109,10 +140,17 @@ impl Settings {
                 (&mut contrast as *mut HIGHCONTRASTW).cast(),
                 0,
             );
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut animations as *mut i32).cast(),
+                0,
+            );
             Self {
                 // Windows turns the effects on when the value is missing.
                 transparency: !found || transparency != 0,
                 high_contrast: contrast.dwFlags & HCF_HIGHCONTRASTON != 0,
+                animations: animations != 0,
             }
         }
     }
@@ -167,6 +205,21 @@ pub struct Palette {
     pub bar_control: Color,
     pub text: Color,
     pub text_secondary: Color,
+    /// The primary button, slider fill and heart, then the primary button under the pointer.
+    pub accent: Color,
+    pub accent_hover: Color,
+    pub on_accent: Color,
+    pub quiet: Color,
+    pub hover: Color,
+    pub selected: Color,
+    /// The text of a selected tab.
+    pub on_selected: Color,
+    pub disabled: Color,
+    pub disabled_fill: Color,
+    pub focus: Color,
+    pub track: Color,
+    pub tab_strip: Color,
+    pub danger: Color,
 }
 
 impl Palette {
@@ -174,6 +227,8 @@ impl Palette {
         if high_contrast {
             let window = Color::system(COLOR_WINDOW);
             let text = Color::system(COLOR_WINDOWTEXT);
+            let highlight = Color::system(COLOR_HIGHLIGHT);
+            let on_highlight = Color::system(COLOR_HIGHLIGHTTEXT);
             return Self {
                 window,
                 card: window,
@@ -184,6 +239,19 @@ impl Palette {
                 bar_control: window,
                 text,
                 text_secondary: text,
+                accent: highlight,
+                accent_hover: highlight,
+                on_accent: on_highlight,
+                quiet: window,
+                hover: highlight,
+                selected: highlight,
+                on_selected: on_highlight,
+                disabled: Color::system(COLOR_GRAYTEXT),
+                disabled_fill: window,
+                focus: text,
+                track: text,
+                tab_strip: window,
+                danger: text,
             };
         }
         let acrylic = backdrop == Backdrop::Acrylic;
@@ -197,6 +265,19 @@ impl Palette {
             bar_control: BAR_OPAQUE,
             text: TEXT_PRIMARY,
             text_secondary: TEXT_SECONDARY,
+            accent: ACCENT,
+            accent_hover: ACCENT_STRONG,
+            on_accent: BG_BASE,
+            quiet: QUIET,
+            hover: GLASS_HOVER,
+            selected: GLASS_SELECTED,
+            on_selected: ACCENT_STRONG,
+            disabled: TEXT_DISABLED,
+            disabled_fill: TEXT_DISABLED.faded(0.4),
+            focus: ACCENT_STRONG,
+            track: TRACK,
+            tab_strip: TAB_STRIP,
+            danger: DANGER,
         }
     }
 }

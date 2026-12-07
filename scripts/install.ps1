@@ -1,0 +1,46 @@
+param(
+    [string]$RuntimeDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'target/runtime-input'),
+    [string]$Target = 'D:\Apps\YouRandy'
+)
+# Refresh the always-latest development build in one fixed folder.
+# Versioned releases are packaged separately with package.ps1.
+$ErrorActionPreference = 'Stop'
+$targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd('\')
+
+function Assert-NotRunning {
+    $running = Get-CimInstance Win32_Process -Filter "Name='yourandy.exe'" |
+        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$targetPath\", [StringComparison]::OrdinalIgnoreCase) }
+    if ($running) {
+        throw "YouRandy is running from $targetPath. Choose Exit from its tray icon, then run this script again."
+    }
+}
+Assert-NotRunning
+
+$parent = Split-Path -Parent $targetPath
+New-Item -ItemType Directory -Force -Path $parent | Out-Null
+$suffix = [guid]::NewGuid().ToString('N')
+$staged = "$targetPath.new-$suffix"
+$old = "$targetPath.old-$suffix"
+try {
+    & (Join-Path $PSScriptRoot 'package.ps1') -RuntimeDir $RuntimeDir -OutDir $staged
+    if (!(Test-Path -LiteralPath (Join-Path $staged 'yourandy.exe'))) { throw 'Packaging did not produce yourandy.exe' }
+    # The app may have been opened while packaging ran.
+    Assert-NotRunning
+    # Swap whole folders so a failed update leaves the previous build intact.
+    if (Test-Path -LiteralPath $targetPath) { [IO.Directory]::Move($targetPath, $old) }
+    try {
+        [IO.Directory]::Move($staged, $targetPath)
+    } catch {
+        if (Test-Path -LiteralPath $old) { [IO.Directory]::Move($old, $targetPath) }
+        throw
+    }
+} finally {
+    if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Recurse -Force }
+}
+if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Recurse -Force }
+$commit = git -C (Split-Path -Parent $PSScriptRoot) log -1 --format='%h %s' 2>$null
+Set-Content -LiteralPath (Join-Path $targetPath 'BUILD.txt') -Encoding UTF8 -Value @(
+    "Development build installed $(Get-Date -Format 'yyyy-MM-dd HH:mm')",
+    "Last commit: $commit (uncommitted changes may be included)"
+)
+Write-Output "Development build ready: $targetPath\yourandy.exe"

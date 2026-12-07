@@ -261,3 +261,28 @@ fn duration_event_follows_load() {
     });
     player.stop();
 }
+
+#[test]
+#[ignore = "requires YOURANDY_LIBMPV_DIR with a compatible x64 libmpv-2.dll"]
+fn paused_audio_seeks_to_an_absolute_position_without_resuming() {
+    let directory = PathBuf::from(std::env::var_os("YOURANDY_LIBMPV_DIR").unwrap());
+    let mut player = Player::open_from(&directory, AudioOutput::Null).unwrap();
+    let sample = WaveFixture::create();
+    for generation in [1, 2] {
+        player.load(generation, sample.resolve(), 0, true).unwrap();
+        wait_for(
+            &mut player,
+            |event| matches!(event, PlayerEvent::Seekable { generation: active, seekable: true } if *active == generation),
+        );
+        player.seek(1_250).unwrap();
+        wait_for(&mut player, |event| {
+            matches!(event, PlayerEvent::Progress { generation: active, position_ms }
+                if *active == generation && (1_240..=1_280).contains(position_ms))
+        });
+        while let Some(event) = player.wait_event(Duration::from_millis(300)) {
+            assert!(
+                !matches!(event, PlayerEvent::Paused { generation: active, paused: false } | PlayerEvent::Eof { generation: active } if active == generation)
+            );
+        }
+    }
+}

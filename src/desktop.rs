@@ -72,6 +72,10 @@ pub enum DesktopEvent {
     },
     Media(MediaCommand),
     Player(PlayerEvent),
+    SeekAccepted {
+        generation: u64,
+        position_ms: u64,
+    },
     PlaybackFailure {
         generation: u64,
         cause: Failure,
@@ -112,6 +116,10 @@ pub enum DesktopEffect {
     },
     SetPaused(bool),
     SetVolume(u8),
+    Seek {
+        generation: u64,
+        position_ms: u64,
+    },
     /// Open a web page in the default browser.
     OpenUrl(String),
     Close,
@@ -297,6 +305,7 @@ pub struct Desktop {
     dirty: bool,
     /// Position and length of the loaded track; only the displayed second matters.
     progress: (u64, Option<u64>),
+    seekable: bool,
     progress_changed: bool,
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
@@ -344,6 +353,7 @@ impl Desktop {
             exiting: false,
             dirty: true,
             progress: (0, None),
+            seekable: false,
             progress_changed: false,
             timing: None,
             load_timing: None,
@@ -372,7 +382,11 @@ impl Desktop {
         }
         self.dirty |= !matches!(
             &event,
-            DesktopEvent::Player(PlayerEvent::Progress { .. } | PlayerEvent::Duration { .. })
+            DesktopEvent::Player(
+                PlayerEvent::Progress { .. }
+                    | PlayerEvent::Duration { .. }
+                    | PlayerEvent::Seekable { .. }
+            )
         );
         match event {
             DesktopEvent::Action(action) => self.action(action, now, &mut effects),
@@ -494,6 +508,21 @@ impl Desktop {
                     self.refill(now, &mut effects);
                 }
             }
+            DesktopEvent::SeekAccepted {
+                generation,
+                position_ms,
+            } if self.session.loaded_generation() == Some(generation) => {
+                self.progress.0 = position_ms;
+                self.progress_changed = true;
+                self.update_session(
+                    Input::SeekAccepted {
+                        generation,
+                        position_ms,
+                    },
+                    now,
+                    &mut effects,
+                );
+            }
             DesktopEvent::PlaybackFailure { generation, cause } => {
                 if matches!(cause, Failure::Expired(_)) {
                     self.forget_current_stream(generation);
@@ -520,6 +549,15 @@ impl Desktop {
                         self.status = format!("Could not save volume. {error}");
                     }
                 }
+            }
+            UiAction::Seek {
+                generation,
+                position_ms,
+            } if self.seek_generation() == Some(generation) => {
+                effects.push(DesktopEffect::Seek {
+                    generation,
+                    position_ms: position_ms.min(self.progress.1.unwrap()),
+                });
             }
             UiAction::RecallLinks => {
                 match self.store.borrow().playlist_history().map(|mut links| {
@@ -925,6 +963,8 @@ impl Desktop {
         while let Some(effect) = pending.pop_front() {
             let reply = match effect {
                 Effect::Cancel { generation } => {
+                    self.progress_changed |= self.seekable;
+                    self.seekable = false;
                     self.recordings.cancel(generation);
                     self.load_timing = None;
                     // Keep the fetch job running; its links may still serve a later load.
@@ -998,6 +1038,7 @@ impl Desktop {
                         timing.offset_ms = offset_ms;
                     }
                     self.progress = (0, None);
+                    self.seekable = false;
                     self.progress_changed = true;
                     output.push(DesktopEffect::Load {
                         generation,
@@ -1276,7 +1317,7 @@ impl Desktop {
             return;
         }
         match *event {
-            PlayerEvent::Progress { position_ms, .. } => {
+            PlayerEvent::Progress { position_ms, .. } if !self.session.seek_pending() => {
                 self.progress_changed |= self.progress.0 / 1000 != position_ms / 1000;
                 self.progress.0 = position_ms;
             }
@@ -1284,7 +1325,19 @@ impl Desktop {
                 self.progress_changed |= self.progress.1 != duration_ms;
                 self.progress.1 = duration_ms;
             }
+            PlayerEvent::Seekable { seekable, .. } => {
+                self.progress_changed |= self.seekable != seekable;
+                self.seekable = seekable;
+            }
             _ => {}
+        }
+    }
+
+    fn seek_generation(&self) -> Option<u64> {
+        if self.seekable && self.progress.1.is_some_and(|duration| duration > 0) {
+            self.session.loaded_generation()
+        } else {
+            None
         }
     }
 
@@ -1384,6 +1437,7 @@ impl Desktop {
             volume: self.volume,
             position_ms: self.progress.0,
             duration_ms: self.progress.1,
+            seek_generation: self.seek_generation(),
             playlists: Rows::new(labels.len(), move |index| {
                 labels.get(index).cloned().unwrap_or_default()
             }),
@@ -1790,6 +1844,28 @@ impl NativeApp<'_> {
                         }
                     }
                 }
+                DesktopEffect::Seek {
+                    generation,
+                    position_ms,
+                } => {
+                    if let Some(player) = self
+                        .player
+                        .as_ref()
+                        .filter(|_| self.loaded.is_some_and(|(active, _)| active == generation))
+                    {
+                        match player.seek(position_ms) {
+                            Ok(()) => {
+                                if self.handle(DesktopEvent::SeekAccepted {
+                                    generation,
+                                    position_ms,
+                                })? {
+                                    return Ok(true);
+                                }
+                            }
+                            Err(error) => self.desktop.status = error.to_string(),
+                        }
+                    }
+                }
                 DesktopEffect::OpenUrl(url) => {
                     use windows_sys::Win32::UI::{
                         Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL,
@@ -1838,7 +1914,7 @@ impl NativeApp<'_> {
             if full {
                 ui.render(&self.desktop.view());
             } else if let Some((position_ms, duration_ms)) = progress {
-                ui.set_progress(position_ms, duration_ms);
+                ui.set_progress(position_ms, duration_ms, self.desktop.seek_generation());
             }
         }
         let session = &self.desktop.session;

@@ -264,6 +264,40 @@ fn pause_buffer_and_seek_leave_only_five_seconds_of_audio() {
 }
 
 #[test]
+fn manual_seek_saves_the_target_without_counting_the_jump_or_seek_wait() {
+    let mut f = Fixture::new("AB");
+    let generation = f.begin();
+    f.play(100, generation, 'A');
+    f.send(
+        2_100,
+        Input::SeekAccepted {
+            generation,
+            position_ms: 60_000,
+        },
+    );
+    f.send(
+        7_100,
+        Input::Player(PlayerEvent::Progress {
+            generation,
+            position_ms: 2_400,
+        }),
+    );
+    assert_eq!(f.snapshot().offset_ms, 60_000);
+    assert_eq!(f.session.snapshot().unwrap().offset_ms, 60_000);
+    assert_eq!(f.snapshot().entries[0].heard_ms, 2_000);
+    assert_eq!(f.history('A'), 0);
+
+    f.send(
+        8_100,
+        Input::Player(PlayerEvent::PlaybackRestarted { generation }),
+    );
+    f.send(11_099, Input::Timer);
+    assert_eq!(f.history('A'), 0);
+    f.send(11_100, Input::Timer);
+    assert_eq!(f.history('A'), 1);
+}
+
+#[test]
 fn restart_at_4999_ms_restores_position_and_counts_the_next_millisecond() {
     let mut f = Fixture::new("AB");
     let first = f.begin();

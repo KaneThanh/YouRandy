@@ -1317,6 +1317,50 @@ fn progress_resets_on_track_change() {
 }
 
 #[test]
+fn seek_targets_only_the_current_seekable_track_with_a_known_length() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, generation) = loaded_pair(directory.path(), now);
+    let seek = |generation| UiAction::Seek {
+        generation,
+        position_ms: 100_000,
+    };
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Seekable {
+            generation,
+            seekable: true,
+        }),
+        now,
+    );
+    assert_eq!(desktop.view().seek_generation, None);
+    assert!(action(&mut desktop, seek(generation), now).is_empty());
+
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Duration {
+            generation,
+            duration_ms: Some(90_000),
+        }),
+        now,
+    );
+    assert_eq!(desktop.view().seek_generation, Some(generation));
+    assert!(action(&mut desktop, seek(generation + 1), now).is_empty());
+    assert!(
+        matches!(action(&mut desktop, seek(generation), now).as_slice(),
+        [DesktopEffect::Seek { generation: active, position_ms: 90_000 }] if *active == generation)
+    );
+
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Seekable {
+            generation,
+            seekable: false,
+        }),
+        now,
+    );
+    assert_eq!(desktop.view().seek_generation, None);
+    assert!(action(&mut desktop, seek(generation), now).is_empty());
+}
+
+#[test]
 fn cold_row_switch_clears_progress_through_lookup_and_failure() {
     let directory = tempfile::tempdir().unwrap();
     let now = Instant::now();

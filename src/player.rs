@@ -80,6 +80,10 @@ pub enum PlayerEvent {
         generation: u64,
         seeking: bool,
     },
+    Seekable {
+        generation: u64,
+        seekable: bool,
+    },
     Eof {
         generation: u64,
     },
@@ -102,6 +106,7 @@ impl PlayerEvent {
             | Self::Paused { generation, .. }
             | Self::Buffering { generation, .. }
             | Self::Seeking { generation, .. }
+            | Self::Seekable { generation, .. }
             | Self::Eof { generation }
             | Self::Stopped { generation }
             | Self::Failed { generation, .. } => generation,
@@ -184,6 +189,7 @@ impl Player {
             (PAUSE, c"pause", FORMAT_FLAG),
             (BUFFERING, c"paused-for-cache", FORMAT_FLAG),
             (SEEKING, c"seeking", FORMAT_FLAG),
+            (SEEKABLE, c"seekable", FORMAT_FLAG),
         ] {
             let status = unsafe {
                 (player.api.observe_property)(handle.as_ptr(), id, name.as_ptr(), format)
@@ -304,6 +310,22 @@ impl Player {
     pub fn stop(&mut self) {
         let args = [c"stop".as_ptr(), null()];
         unsafe { (self.api.command)(self.handle.as_ptr(), args.as_ptr()) };
+    }
+
+    pub fn seek(&self, position_ms: u64) -> Result<(), PlayerError> {
+        let target = player_string(format!(
+            "{}.{:03}",
+            position_ms / 1_000,
+            position_ms % 1_000
+        ))?;
+        let args = [
+            c"seek".as_ptr(),
+            target.as_ptr(),
+            c"absolute+exact".as_ptr(),
+            null(),
+        ];
+        let status = unsafe { (self.api.command)(self.handle.as_ptr(), args.as_ptr()) };
+        self.api.check("seek to playback position", status)
     }
 
     pub fn has_selected_video(&self) -> Result<bool, PlayerError> {
@@ -533,6 +555,10 @@ fn translate_property(event: &NativeEvent, generation: u64) -> Option<PlayerEven
             generation,
             seeking: unsafe { *property.data.cast::<c_int>() != 0 },
         }),
+        (SEEKABLE, format) => Some(PlayerEvent::Seekable {
+            generation,
+            seekable: format == FORMAT_FLAG && unsafe { *property.data.cast::<c_int>() != 0 },
+        }),
         _ => None,
     }
 }
@@ -584,6 +610,7 @@ const PAUSE: u64 = 2;
 const BUFFERING: u64 = 3;
 const SEEKING: u64 = 4;
 const DURATION: u64 = 5;
+const SEEKABLE: u64 = 6;
 
 // These representations mirror the x64 libmpv client header.
 #[repr(C)]

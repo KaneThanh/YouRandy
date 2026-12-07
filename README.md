@@ -6,7 +6,7 @@ Select **Saved links** to see names and track counts from the last successful im
 
 Click a track in **Play queue** to play it from the beginning, including in filtered search results. Click a heart beside a track or the current title to add it to **♥ Favourites**. Click the heart again to remove it. Select the Favourites playlist and choose **New Shuffle** to listen to it.
 
-The progress bar shows elapsed time and track length. An unknown length appears as `--:--`. **Open on YouTube** opens the current video in your default browser. Click or drag the volume slider to set the level from 0% to 100%. YouRandy remembers the setting across launches.
+Click the progress slider to seek to that point. Hold and drag to preview the time, then release to seek. Seeking is available when the stream supports it and the track length is known. An unknown length appears as `--:--`. **Open on YouTube** opens the current video in your default browser. Click or drag the volume slider to set the level from 0% to 100%. YouRandy remembers the setting across launches.
 
 Close the window to listen in the background. Use the tray icon or launch YouRandy again to reopen the player. **Exit** saves the session and quits. On the next launch, **Resume** restores the saved queue and position.
 

@@ -12,7 +12,12 @@ use windows_sys::{
         Graphics::Gdi::{GetStockObject, InvalidateRect, COLOR_BTNFACE, DEFAULT_GUI_FONT},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::*, Input::KeyboardAndMouse::EnableWindow, Shell::*, WindowsAndMessaging::*,
+            Controls::*,
+            Input::KeyboardAndMouse::{
+                EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus,
+            },
+            Shell::*,
+            WindowsAndMessaging::*,
         },
     },
 };
@@ -61,6 +66,10 @@ pub enum UiAction {
     PlayQueueRow(usize),
     PlayPause,
     SetVolume(u8),
+    Seek {
+        generation: u64,
+        position_ms: u64,
+    },
     Next,
     Back,
     Replay,
@@ -121,6 +130,7 @@ pub struct ViewState {
     pub position_ms: u64,
     /// `None` for a live stream or one whose length is not known.
     pub duration_ms: Option<u64>,
+    pub seek_generation: Option<u64>,
     pub playlists: Rows,
     pub tracks: Rows,
     pub opening: Rows,
@@ -159,6 +169,7 @@ impl Default for ViewState {
             volume: 0,
             position_ms: 0,
             duration_ms: None,
+            seek_generation: None,
             playlists: Rows::default(),
             tracks: Rows::default(),
             opening: Rows::default(),
@@ -251,6 +262,8 @@ impl Ui {
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
             dragging: Cell::new(false),
+            progress: Cell::default(),
+            scrubbing: Cell::new(false),
             send: Box::new(send),
         });
         unsafe {
@@ -265,6 +278,14 @@ impl Ui {
                 1,
                 &*state as *const WindowState as usize,
             );
+            SetWindowSubclass(
+                state[Id::Progress],
+                Some(progress_proc),
+                1,
+                &*state as *const WindowState as usize,
+            );
+            SendMessageW(state[Id::Progress], TBM_SETLINESIZE, 0, 1_000);
+            SendMessageW(state[Id::Progress], TBM_SETPAGESIZE, 0, 5_000);
         };
         DIALOG.set(window);
         state.layout();
@@ -314,28 +335,39 @@ impl Ui {
     }
 
     /// Updates only the progress controls.
-    pub fn set_progress(&self, position_ms: u64, duration_ms: Option<u64>) {
+    pub fn set_progress(
+        &self,
+        position_ms: u64,
+        duration_ms: Option<u64>,
+        generation: Option<u64>,
+    ) {
         let state = &self.state;
-        let clock = |ms: u64| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60);
-        let total = duration_ms.map_or_else(|| "--:--".into(), clock);
-        set_text(state[Id::Elapsed], &clock(position_ms));
-        set_text(state[Id::Total], &total);
-        // The bar counts seconds so a long track still fits the control's 32-bit range.
-        let max = duration_ms.map_or(0, |ms| ms / 1000);
-        unsafe {
-            SendMessageW(state[Id::Progress], PBM_SETRANGE32, 0, max as isize);
-            SendMessageW(
-                state[Id::Progress],
-                PBM_SETPOS,
-                (position_ms / 1000).min(max) as usize,
-                0,
-            );
+        let progress = ProgressState {
+            position_ms,
+            duration_ms,
+            generation,
+        };
+        let previous = state.progress.replace(progress);
+        let slider = state[Id::Progress];
+        if previous.generation != generation {
+            if state.scrubbing.replace(false) && unsafe { GetCapture() } == slider {
+                unsafe { ReleaseCapture() };
+            }
+            unsafe { EnableWindow(slider, generation.is_some().into()) };
+        }
+        if previous.duration_ms != duration_ms {
+            unsafe { SendMessageW(slider, TBM_SETRANGEMAX, 1, progress.slider_max() as isize) };
+            let total = duration_ms.map_or_else(|| "--:--".into(), clock);
+            set_text(state[Id::Total], &total);
+        }
+        if !state.scrubbing.get() {
+            state.show_position(position_ms);
         }
     }
 
     pub fn render(&mut self, model: &ViewState) {
         let state = &self.state;
-        self.set_progress(model.position_ms, model.duration_ms);
+        self.set_progress(model.position_ms, model.duration_ms, model.seek_generation);
         if !state.dragging.get() {
             unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
         }
@@ -515,11 +547,32 @@ type Controls = [HWND; Id::Count as usize];
 enum ControlClass {
     Combo,
     Slider,
-    Bar,
     Button,
     Text,
     Edit,
     List,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProgressState {
+    position_ms: u64,
+    duration_ms: Option<u64>,
+    generation: Option<u64>,
+}
+
+impl ProgressState {
+    fn slider_max(self) -> u64 {
+        self.duration_ms.unwrap_or(0).min(i32::MAX as u64)
+    }
+
+    fn time_at(self, slider_position: u64) -> u64 {
+        (u128::from(slider_position) * u128::from(self.duration_ms.unwrap_or(0))
+            / u128::from(self.slider_max().max(1))) as u64
+    }
+}
+
+fn clock(ms: u64) -> String {
+    format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
 struct WindowState {
@@ -536,6 +589,8 @@ struct WindowState {
     expanded: Cell<bool>,
     /// The volume thumb is held down: `render` must not move it from the model.
     dragging: Cell<bool>,
+    progress: Cell<ProgressState>,
+    scrubbing: Cell<bool>,
     send: Box<dyn Fn(UiAction)>,
 }
 
@@ -548,6 +603,24 @@ impl std::ops::Index<Id> for WindowState {
 }
 
 impl WindowState {
+    fn show_position(&self, position_ms: u64) {
+        let progress = self.progress.get();
+        let length = progress.duration_ms.unwrap_or(0);
+        let slider_position = u128::from(position_ms.min(length))
+            * u128::from(progress.slider_max())
+            / u128::from(length.max(1));
+        unsafe { SendMessageW(self[Id::Progress], TBM_SETPOS, 1, slider_position as isize) };
+        set_text(self[Id::Elapsed], &clock(position_ms));
+    }
+
+    fn seek(&self, position_ms: u64) {
+        if let Some(generation) = self.progress.get().generation {
+            (self.send)(UiAction::Seek {
+                generation,
+                position_ms,
+            });
+        }
+    }
     fn layout(&self) {
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.window, &mut client) };
@@ -652,9 +725,9 @@ impl WindowState {
         place(
             Id::Progress,
             margin + 48,
-            height - 89,
+            height - 93,
             width - 2 * margin - 96,
-            14,
+            22,
         );
         place(Id::Total, width - margin - 44, height - 91, 44, 18);
         place(Id::Status, margin, height - 71, width - 2 * margin, 34);
@@ -860,7 +933,7 @@ impl WindowState {
 fn register_class() -> Result<(), HostError> {
     let common = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
     };
     if unsafe { InitCommonControlsEx(&common) } == 0 {
         return Err(Error::from_win32());
@@ -943,7 +1016,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::VolumeLabel, TEXT, "Volume", 0),
         (Id::Volume, ControlClass::Slider, "Volume", TBS_NOTICKS),
         (Id::Elapsed, TEXT, "0:00", 0),
-        (Id::Progress, ControlClass::Bar, "Track progress", 0),
+        (
+            Id::Progress,
+            ControlClass::Slider,
+            "Track progress",
+            TBS_NOTICKS | WS_DISABLED,
+        ),
         (Id::Total, TEXT, "--:--", 0),
         (Id::Shuffle, BUTTON, "New Shuffle", 0),
         (Id::Resume, BUTTON, "Resume", 0),
@@ -984,15 +1062,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             | WS_VISIBLE
             | if class == TEXT {
                 SS_NOPREFIX
-            } else if class == ControlClass::Bar {
-                0
             } else {
                 WS_TABSTOP
             };
         let class_name = match class {
             ControlClass::Combo => w!("COMBOBOX"),
             ControlClass::Slider => TRACKBAR_CLASSW,
-            ControlClass::Bar => PROGRESS_CLASSW,
             BUTTON => w!("BUTTON"),
             TEXT => w!("STATIC"),
             EDIT => w!("EDIT"),
@@ -1095,6 +1170,66 @@ unsafe extern "system" fn volume_proc(
     unsafe { DefSubclassProc(slider, message, wparam, lparam) }
 }
 
+unsafe extern "system" fn progress_proc(
+    slider: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    _id: usize,
+    state: usize,
+) -> isize {
+    let state = unsafe { &*(state as *const WindowState) };
+    let progress = state.progress.get();
+    let preview = || {
+        let mut channel: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                slider,
+                TBM_GETCHANNELRECT,
+                0,
+                &mut channel as *mut _ as isize,
+            );
+        }
+        let span = (channel.right - channel.left).max(1) as u64;
+        let x = (lparam as i16 as i32 - channel.left).clamp(0, span as i32) as u64;
+        let position = (x * progress.slider_max() + span / 2) / span;
+        let time = progress.time_at(position);
+        state.show_position(time);
+        time
+    };
+    match message {
+        WM_LBUTTONDOWN if progress.generation.is_some() => {
+            unsafe {
+                SetFocus(slider);
+                SetCapture(slider);
+            }
+            state.scrubbing.set(true);
+            preview();
+            return 0;
+        }
+        WM_MOUSEMOVE if state.scrubbing.get() => {
+            preview();
+            return 0;
+        }
+        WM_LBUTTONUP if state.scrubbing.replace(false) => {
+            let time = preview();
+            if unsafe { GetCapture() } == slider {
+                unsafe { ReleaseCapture() };
+            }
+            state.seek(time);
+            return 0;
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE if state.scrubbing.replace(false) => {
+            state.show_position(progress.position_ms);
+            if message == WM_CANCELMODE && unsafe { GetCapture() } == slider {
+                unsafe { ReleaseCapture() };
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(slider, message, wparam, lparam) }
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
@@ -1112,6 +1247,17 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     };
     match message {
+        WM_HSCROLL if lparam as HWND == state[Id::Progress] => {
+            if matches!(
+                wparam as u16 as u32,
+                TB_LINEUP | TB_LINEDOWN | TB_PAGEUP | TB_PAGEDOWN | TB_TOP | TB_BOTTOM
+            ) {
+                let position = unsafe { SendMessageW(state[Id::Progress], TBM_GETPOS, 0, 0) };
+                let time = state.progress.get().time_at(position as u64);
+                state.show_position(time);
+                state.seek(time);
+            }
+        }
         WM_HSCROLL if lparam as HWND == state[Id::Volume] => {
             if wparam as u16 as u32 == TB_ENDTRACK {
                 state.dragging.set(false);
@@ -1336,17 +1482,71 @@ mod tests {
     #[test]
     fn progress_shows_elapsed_and_total_and_unknown_length() {
         let ui = Ui::open(|_| {}).unwrap();
-        ui.set_progress(65_400, Some(215_000));
+        ui.set_progress(65_400, Some(215_000), Some(1));
         let bar = ui.state[Id::Progress];
         assert_eq!(get_text(ui.state[Id::Elapsed]), "1:05");
         assert_eq!(get_text(ui.state[Id::Total]), "3:35");
         unsafe {
-            assert_eq!(SendMessageW(bar, PBM_GETRANGE, 0, 0), 215);
-            assert_eq!(SendMessageW(bar, PBM_GETPOS, 0, 0), 65);
+            assert_eq!(SendMessageW(bar, TBM_GETRANGEMAX, 0, 0), 215_000);
+            assert_eq!(SendMessageW(bar, TBM_GETPOS, 0, 0), 65_400);
         }
-        ui.set_progress(3_000, None);
+        ui.set_progress(3_000, None, None);
         assert_eq!(get_text(ui.state[Id::Total]), "--:--");
-        unsafe { assert_eq!(SendMessageW(bar, PBM_GETPOS, 0, 0), 0) };
+        unsafe { assert_eq!(SendMessageW(bar, TBM_GETPOS, 0, 0), 0) };
+    }
+
+    #[test]
+    fn progress_clicks_and_drags_to_the_pointer_then_seeks_once() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let ui = Ui::open(move |action| send.send(action).unwrap()).unwrap();
+        let slider = ui.state[Id::Progress];
+        let mut channel: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            SendMessageW(
+                slider,
+                TBM_GETCHANNELRECT,
+                0,
+                &mut channel as *mut _ as isize,
+            )
+        };
+        let width = channel.right - channel.left;
+        let duration = u64::try_from(width).unwrap() * 1_000;
+        let pointer = |message, offset| unsafe {
+            SendMessageW(slider, message, 0, (channel.left + offset) as isize)
+        };
+
+        ui.set_progress(1_000, Some(duration), Some(11));
+        pointer(WM_LBUTTONDOWN, 30);
+        assert_eq!(get_text(ui.state[Id::Elapsed]), "0:30");
+        pointer(WM_LBUTTONUP, 30);
+        assert_eq!(
+            receive.try_recv(),
+            Ok(UiAction::Seek {
+                generation: 11,
+                position_ms: 30_000
+            })
+        );
+
+        pointer(WM_LBUTTONDOWN, 45);
+        pointer(WM_MOUSEMOVE, 95);
+        ui.set_progress(2_000, Some(duration), Some(11));
+        assert_eq!(get_text(ui.state[Id::Elapsed]), "1:35");
+        assert!(receive.try_recv().is_err());
+        pointer(WM_LBUTTONUP, 120);
+        assert_eq!(
+            receive.try_recv(),
+            Ok(UiAction::Seek {
+                generation: 11,
+                position_ms: 120_000
+            })
+        );
+        assert!(receive.try_recv().is_err());
+
+        pointer(WM_LBUTTONDOWN, 55);
+        ui.set_progress(4_000, None, None);
+        pointer(WM_LBUTTONUP, 70);
+        assert_eq!(get_text(ui.state[Id::Elapsed]), "0:04");
+        assert!(receive.try_recv().is_err());
     }
 
     #[test]

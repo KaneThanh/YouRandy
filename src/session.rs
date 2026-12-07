@@ -30,6 +30,10 @@ pub enum Input {
     Retry,
     Exit,
     Timer,
+    SeekAccepted {
+        generation: u64,
+        position_ms: u64,
+    },
     Resolved {
         generation: u64,
         result: Result<(VideoId, ResolvedStream), Failure>,
@@ -121,6 +125,7 @@ pub struct Session {
     restarted: bool,
     buffering: bool,
     seeking: bool,
+    seek_pending: bool,
     audible_since: Option<Instant>,
     // Keep fractional milliseconds across player callbacks and revisits.
     fractional_ns: Vec<u32>,
@@ -149,6 +154,10 @@ impl Session {
 
     pub fn loaded_generation(&self) -> Option<u64> {
         (self.phase == Phase::Loaded).then_some(self.generation)
+    }
+
+    pub(crate) fn seek_pending(&self) -> bool {
+        self.seek_pending
     }
 
     pub fn play_requested(&self) -> bool {
@@ -295,6 +304,15 @@ impl Session {
                 self.refreshed = false;
                 self.resolve(&mut effects);
             }
+            Input::SeekAccepted {
+                generation,
+                position_ms,
+            } if self.loaded_generation() == Some(generation) => {
+                self.seek_pending = true;
+                self.restarted = false;
+                self.snapshot.as_mut().unwrap().offset_ms = position_ms;
+                self.checkpoint_current();
+            }
             Input::Resolved { generation, result }
                 if generation == self.generation && self.phase == Phase::Resolving =>
             {
@@ -330,10 +348,13 @@ impl Session {
                 match e {
                     PlayerEvent::PlaybackRestarted { .. } => {
                         self.restarted = true;
+                        self.seek_pending = false;
                         self.failures = 0;
                     }
                     PlayerEvent::Progress { position_ms, .. } => {
-                        self.snapshot.as_mut().unwrap().offset_ms = position_ms
+                        if !self.seek_pending {
+                            self.snapshot.as_mut().unwrap().offset_ms = position_ms;
+                        }
                     }
                     PlayerEvent::Paused { paused, .. } => {
                         self.observed_pause = paused;
@@ -362,7 +383,9 @@ impl Session {
                         effects.push(Effect::Status("Playback stopped".into()));
                         self.wait(&mut effects);
                     }
-                    PlayerEvent::Ready { .. } | PlayerEvent::Duration { .. } => {}
+                    PlayerEvent::Ready { .. }
+                    | PlayerEvent::Duration { .. }
+                    | PlayerEvent::Seekable { .. } => {}
                 }
             }
             _ => {}
@@ -500,6 +523,7 @@ impl Session {
         self.restarted = false;
         self.buffering = false;
         self.seeking = false;
+        self.seek_pending = false;
         effects.push(Effect::Resolve {
             generation: self.generation,
             track: s.entries[s.cursor].id.clone(),

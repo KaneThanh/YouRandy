@@ -38,22 +38,33 @@ pub enum Type {
     /// Centred, like `Primary`.
     Button,
     Primary,
+    Body,
+    /// Ends at the right edge.
+    Meta,
 }
 
-const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 5] = [
+const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 7] = [
     (17, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, true),
     (13, DWRITE_FONT_WEIGHT_NORMAL, false),
     (14, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
+    (theme::FONT_BODY, DWRITE_FONT_WEIGHT_NORMAL, false),
+    (12, DWRITE_FONT_WEIGHT_NORMAL, false),
 ];
 
 /// Glyphs of Segoe Fluent Icons that Segoe MDL2 Assets has too.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u16)]
 pub enum Icon {
     Heart = 0xEB51,
     HeartFilled = 0xEB52,
+    Add = 0xE710,
+    Remove = 0xE738,
+    Up = 0xE74A,
+    Down = 0xE74B,
     Cancel = 0xE711,
+    Retry = 0xE72C,
     Back = 0xF8AC,
     Next = 0xF8AD,
     Play = 0xF5B0,
@@ -74,8 +85,10 @@ pub struct Painter {
     target: RefCell<Option<Target>>,
     write: IDWriteFactory,
     family: PCWSTR,
-    icons: PCWSTR,
     formats: RefCell<Vec<IDWriteTextFormat>>,
+    icon_family: PCWSTR,
+    /// By size in 96-DPI units.
+    icon_formats: RefCell<Vec<(i32, IDWriteTextFormat)>>,
     dpi: Cell<u32>,
     palette: Cell<Palette>,
     _buffers: Buffers,
@@ -94,9 +107,10 @@ impl Painter {
             target: RefCell::default(),
             // Windows 10 has neither the variable Segoe UI nor the Fluent icons.
             family: installed(&fonts, w!("Segoe UI Variable Text"), w!("Segoe UI"))?,
-            icons: installed(&fonts, w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"))?,
+            icon_family: installed(&fonts, w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"))?,
             write,
             formats: RefCell::default(),
+            icon_formats: RefCell::default(),
             dpi: Cell::new(96),
             palette: Cell::new(palette),
             _buffers: Buffers::new(),
@@ -123,7 +137,9 @@ impl Painter {
                 formats[style as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
             }
         }
+        unsafe { formats[Type::Meta as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
         self.formats.replace(formats);
+        self.icon_formats.take();
         self.dpi.set(dpi);
         Ok(())
     }
@@ -347,31 +363,6 @@ impl Painter {
         }
     }
 
-    /// Draws an icon in the middle of `rect`. `size` is in 96-DPI units.
-    pub fn icon(&self, icon: Icon, rect: RECT, size: i32, color: Color) {
-        let size = theme::scale(size, self.dpi.get());
-        let format = self
-            .format(self.icons, size, DWRITE_FONT_WEIGHT_NORMAL, false)
-            .and_then(|format| unsafe {
-                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                Ok(format)
-            });
-        let (Ok(Target { dc, brush }), Ok(format)) = (self.target(), format) else {
-            return;
-        };
-        unsafe {
-            brush.SetColor(&self::color(color));
-            dc.DrawText(
-                &[icon as u16],
-                &format,
-                &rect_f(rect),
-                &brush,
-                D2D1_DRAW_TEXT_OPTIONS_NONE,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-    }
-
     /// Draws text that ends in an ellipsis when it does not fit.
     pub fn text(&self, text: &str, rect: RECT, style: Type, fill: Color) {
         let Ok(Target { dc, brush }) = self.target() else {
@@ -389,6 +380,55 @@ impl Painter {
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
+    }
+
+    /// The width of a line of text, rounded up.
+    pub fn width(&self, text: &str, style: Type) -> i32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let format = &self.formats.borrow()[style as usize];
+        let measured = unsafe {
+            self.write
+                .CreateTextLayout(&text, format, f32::MAX, f32::MAX)
+                .and_then(|layout| layout.GetMetrics(&mut metrics))
+        };
+        measured.map_or(0, |()| metrics.width.ceil() as i32)
+    }
+
+    /// Draws a line of one unit just inside a rounded rectangle.
+    pub fn outline(&self, rect: RECT, radius: f32, line: Color) {
+        let width = theme::scale(1, self.dpi.get()).max(1) as f32;
+        self.ring(rect, radius, width, line);
+    }
+
+    /// Draws an icon of `size` 96-DPI units in the middle of `rect`.
+    pub fn icon(&self, icon: Icon, rect: RECT, size: i32, fill: Color) {
+        let (Ok(Target { dc, brush }), Ok(format)) = (self.target(), self.icon_format(size)) else {
+            return;
+        };
+        unsafe {
+            brush.SetColor(&color(fill));
+            dc.DrawText(
+                &[icon as u16],
+                &format,
+                &rect_f(rect),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn icon_format(&self, size: i32) -> Result<IDWriteTextFormat> {
+        let mut formats = self.icon_formats.borrow_mut();
+        if let Some((_, format)) = formats.iter().find(|(cached, _)| *cached == size) {
+            return Ok(format.clone());
+        }
+        let pixels = theme::scale(size, self.dpi.get());
+        let format = self.format(self.icon_family, pixels, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+        unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+        formats.push((size, format.clone()));
+        Ok(format)
     }
 }
 

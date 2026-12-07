@@ -18,7 +18,6 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::*,
-            HiDpi::GetSystemMetricsForDpi,
             Input::KeyboardAndMouse::{
                 EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus,
             },
@@ -29,6 +28,7 @@ use windows_sys::{
 };
 
 mod controls;
+mod lists;
 pub mod paint;
 pub mod theme;
 
@@ -50,8 +50,6 @@ const MIN_WIDTH: i32 = 930;
 const MIN_HEIGHT: i32 = 655;
 const MIN_CLIENT_WIDTH: i32 = 900;
 const MIN_CLIENT_HEIGHT: i32 = 610;
-/// The heart column of the track and queue lists.
-const HEART_WIDTH: i32 = 26;
 const LISTS: [Id; 5] = [
     Id::Playlists,
     Id::Tracks,
@@ -317,7 +315,10 @@ impl Ui {
             surfaces: Cell::new(unsafe { std::mem::zeroed() }),
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
+            playlist_rows: RefCell::default(),
+            track_rows: RefCell::new([Rc::new(|_| None), Rc::new(|_| None)]),
             hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
+            hover: Cell::new(None),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
             unavailable_count: Cell::new(0),
@@ -353,6 +354,14 @@ impl Ui {
                 SetWindowSubclass(
                     state[id],
                     Some(label_proc),
+                    id as usize,
+                    &*state as *const WindowState as usize,
+                );
+            }
+            for id in LISTS {
+                SetWindowSubclass(
+                    state[id],
+                    Some(lists::list_proc),
                     id as usize,
                     &*state as *const WindowState as usize,
                 );
@@ -455,16 +464,10 @@ impl Ui {
             .recording_keys
             .replace(Rc::clone(&model.recording_keys));
         let hearts = [&model.track_favourite, &model.queue_favourite].map(Rc::clone);
-        let previous = state.hearts.replace(hearts);
-        for (id, (old, new)) in [Id::Tracks, Id::Queue].into_iter().zip(
-            previous
-                .iter()
-                .zip([&model.track_favourite, &model.queue_favourite]),
-        ) {
-            if !Rc::ptr_eq(old, new) {
-                unsafe { InvalidateRect(state[id], null(), 0) };
-            }
-        }
+        state.hearts.replace(hearts);
+        let track_rows = [&model.track_row, &model.queue_row].map(Rc::clone);
+        state.track_rows.replace(track_rows);
+        state.playlist_rows.replace(Rc::clone(&model.playlist_rows));
         let rows = [
             &model.playlists,
             &model.tracks,
@@ -476,11 +479,9 @@ impl Ui {
             let list = state[id];
             let previous = std::mem::replace(&mut state.rows.borrow_mut()[index], rows.clone());
             if previous.len != rows.len {
-                unsafe { SendMessageW(list, LVM_SETITEMCOUNT, rows.len, LVSICF_NOSCROLL as isize) };
+                state.set_row_count(id, rows.len);
             }
-            if !Rc::ptr_eq(&previous.label, &rows.label) {
-                unsafe { InvalidateRect(list, null(), 0) };
-            }
+            unsafe { InvalidateRect(list, null(), 0) };
         }
         if state.unavailable_count.replace(model.unavailable.len) != model.unavailable.len {
             state.show_unavailable();
@@ -569,7 +570,7 @@ const LABELS: [(Id, Type); 9] = [
     (Id::Total, Type::Label),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 #[repr(u16)]
 enum Id {
     Input = 1,
@@ -705,8 +706,12 @@ struct WindowState {
     surfaces: Cell<[RECT; 6]>,
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
-    /// `ViewState::track_favourite` and `queue_favourite`, for the heart column.
+    playlist_rows: RefCell<Rc<Vec<PlaylistRow>>>,
+    /// `ViewState::track_row` and `queue_row`.
+    track_rows: RefCell<[Rc<dyn Fn(usize) -> Option<TrackRow>>; 2]>,
+    /// `ViewState::track_favourite` and `queue_favourite`.
     hearts: RefCell<[Rc<dyn Fn(usize) -> bool>; 2]>,
+    hover: Cell<Option<lists::Hover>>,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
     unavailable_count: Cell<usize>,
@@ -781,6 +786,7 @@ impl WindowState {
         }
         // Frees the old font after the last control let go of it.
         self.font.replace(font);
+        self.size_rows();
     }
 
     /// Gives native controls the dark Windows theme, or the system one in high contrast.
@@ -801,6 +807,13 @@ impl WindowState {
         let fill = palette.card_control.colorref() as isize;
         for id in LISTS {
             unsafe {
+                let tips = SendMessageW(self[id], LVM_GETTOOLTIPS, 0, 0) as HWND;
+                let name = if high_contrast {
+                    null()
+                } else {
+                    w!("DarkMode_Explorer")
+                };
+                SetWindowTheme(tips, name, null());
                 SendMessageW(self[id], LVM_SETBKCOLOR, 0, fill);
                 SendMessageW(self[id], LVM_SETTEXTBKCOLOR, 0, fill);
                 SendMessageW(
@@ -913,22 +926,6 @@ impl WindowState {
                 )
             };
         };
-        let list = |id, x, y, width, height| {
-            place(id, x, y, width, height);
-            let column = scale(x + width, dpi)
-                - scale(x, dpi)
-                - unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) }
-                - 4;
-            if matches!(id, Id::Tracks | Id::Queue) {
-                let heart = scale(HEART_WIDTH, dpi);
-                unsafe {
-                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, heart as isize);
-                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 1, (column - heart) as isize);
-                }
-            } else {
-                unsafe { SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, column as isize) };
-            }
-        };
         let buttons = |ids: &[Id], x, y, width| {
             let width = (width - 6 * (ids.len() as i32 - 1)) / ids.len() as i32;
             for (index, id) in ids.iter().enumerate() {
@@ -953,7 +950,7 @@ impl WindowState {
         place(Id::SavedPlaylists, margin + 106, 121, half - 106, 260);
         place(Id::Import, margin + half - 125, 34, 125, 26);
         place(Id::PlaylistsLabel, right, 12, half, 20);
-        list(Id::Playlists, right, 34, half, 82);
+        place(Id::Playlists, right, 34, half, 82);
         buttons(
             &[Id::TogglePlaylist, Id::CancelImport, Id::RetryImport],
             right,
@@ -981,13 +978,13 @@ impl WindowState {
                         Id::QueueSearch
                     };
                     place(search, left, 198, third, 24);
-                    list(rows, left, 226, third, height - 411);
+                    place(rows, left, 226, third, height - 411);
                 }
-                _ => list(rows, left, 198, third, height - 383),
+                _ => place(rows, left, 198, third, height - 383),
             }
             if index == 2 {
                 place(Id::ToggleUnavailable, left + third - 170, 172, 170, 24);
-                list(Id::Unavailable, left, 198, third, height - 383);
+                place(Id::Unavailable, left, 198, third, height - 383);
             }
         }
         self.show_unavailable();
@@ -1107,8 +1104,12 @@ impl WindowState {
             id if id == Id::RemoveOpening as u16 => {
                 self.selected(Id::Opening).map(UiAction::RemoveOpening)
             }
-            id if id == Id::MoveOpeningUp as u16 => self.move_opening(-1),
-            id if id == Id::MoveOpeningDown as u16 => self.move_opening(1),
+            id if id == Id::MoveOpeningUp as u16 => self
+                .selected(Id::Opening)
+                .and_then(|row| self.move_opening(row, -1)),
+            id if id == Id::MoveOpeningDown as u16 => self
+                .selected(Id::Opening)
+                .and_then(|row| self.move_opening(row, 1)),
             id if id == Id::ConfirmRecording as u16 => self.confirm_recording(),
             id if id == Id::Shuffle as u16 => Some(UiAction::Shuffle),
             id if id == Id::Resume as u16 => Some(UiAction::Resume),
@@ -1132,8 +1133,7 @@ impl WindowState {
         }
     }
 
-    fn move_opening(&self, direction: isize) -> Option<UiAction> {
-        let index = self.selected(Id::Opening)?;
+    fn move_opening(&self, index: usize, direction: isize) -> Option<UiAction> {
         let moved = index.checked_add_signed(direction)?;
         let list = self[Id::Opening];
         if moved >= unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) } as usize {
@@ -1182,41 +1182,6 @@ impl WindowState {
         set_text(self[Id::RecordingFeedback], "");
         set_text(self[Id::Video], "");
         Some(UiAction::ConfirmRecording(track.clone(), video))
-    }
-
-    unsafe fn display_row(&self, info: &mut NMLVDISPINFOW) {
-        let item = &mut info.item;
-        if item.mask & LVIF_TEXT == 0 || item.pszText.is_null() || item.cchTextMax <= 0 {
-            return;
-        }
-        let list = LISTS.iter().position(|id| self[*id] == info.hdr.hwndFrom);
-        let rows = list.map(|index| self.rows.borrow()[index].clone());
-        // Tracks and the queue show a heart in column 0 and the title in column 1.
-        let heart = match list.map(|index| LISTS[index]) {
-            Some(Id::Tracks) => Some(0),
-            Some(Id::Queue) => Some(1),
-            _ => None,
-        };
-        let text = rows
-            .and_then(|rows| {
-                let index = usize::try_from(item.iItem).ok()?;
-                (index < rows.len).then(|| match (heart, item.iSubItem) {
-                    (Some(heart), 0) if (self.hearts.borrow()[heart])(index) => "♥".into(),
-                    (Some(_), 0) => "♡".into(),
-                    _ => (rows.label)(index),
-                })
-            })
-            .unwrap_or_default();
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(item.pszText, item.cchTextMax as usize) };
-        let mut len = 0;
-        for character in text.chars() {
-            if character == '\0' || len + character.len_utf16() >= output.len() {
-                break;
-            }
-            len += character.encode_utf16(&mut output[len..]).len();
-        }
-        output[len] = 0;
     }
 }
 
@@ -1418,14 +1383,11 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             unsafe {
                 SendMessageW(control, LVM_SETUNICODEFORMAT, 1, 0);
                 SendMessageW(control, LVM_INSERTCOLUMNW, 0, &column as *const _ as isize);
-                if matches!(id, Id::Tracks | Id::Queue) {
-                    SendMessageW(control, LVM_INSERTCOLUMNW, 1, &column as *const _ as isize);
-                }
                 SendMessageW(
                     control,
                     LVM_SETEXTENDEDLISTVIEWSTYLE,
                     0,
-                    (LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP) as isize,
+                    (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP) as isize,
                 );
             }
         }
@@ -1712,41 +1674,7 @@ unsafe extern "system" fn window_proc(
                 (state.send)(UiAction::SearchQueue(get_text(state[Id::QueueSearch])));
             }
         }
-        WM_NOTIFY if lparam != 0 => {
-            let header = unsafe { &*(lparam as *const NMHDR) };
-            if header.code == LVN_GETDISPINFOW {
-                // The list view supplies NMLVDISPINFOW for this notification only.
-                unsafe { state.display_row(&mut *(lparam as *mut NMLVDISPINFOW)) };
-            } else if header.code == NM_CLICK {
-                // Hit-test the click, since NM_CLICK fills iSubItem only in some list view versions.
-                let click = unsafe { &*(lparam as *const NMITEMACTIVATE) };
-                let mut hit: LVHITTESTINFO = unsafe { std::mem::zeroed() };
-                hit.pt = click.ptAction;
-                unsafe {
-                    SendMessageW(
-                        header.hwndFrom,
-                        LVM_SUBITEMHITTEST,
-                        0,
-                        &mut hit as *mut _ as isize,
-                    )
-                };
-                let action = match usize::try_from(hit.iItem) {
-                    Ok(row) if header.hwndFrom == state[Id::Queue] && hit.iSubItem == 0 => {
-                        Some(UiAction::ToggleFavouriteQueueRow(row))
-                    }
-                    Ok(row) if header.hwndFrom == state[Id::Queue] => {
-                        Some(UiAction::PlayQueueRow(row))
-                    }
-                    Ok(row) if header.hwndFrom == state[Id::Tracks] && hit.iSubItem == 0 => {
-                        Some(UiAction::ToggleFavouriteTrack(row))
-                    }
-                    _ => None,
-                };
-                if let Some(action) = action {
-                    (state.send)(action);
-                }
-            }
-        }
+        WM_NOTIFY if lparam != 0 => return unsafe { state.list_notify(lparam) },
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     0
@@ -1902,7 +1830,12 @@ mod tests {
             }
         };
         if let Ok(start) = std::env::var(PROBE) {
-            let ui = Ui::open(|_| {}).unwrap();
+            let mut ui = Ui::open(|_| {}).unwrap();
+            // The heart is drawn only with a track.
+            ui.render(&ViewState {
+                can_favourite: true,
+                ..ViewState::default()
+            });
             let window = ui.state.window;
             pump(300);
             let (visible, iconic) =
@@ -2353,30 +2286,26 @@ mod tests {
             unsafe { SendMessageW(queue, LVM_GETITEMCOUNT, 0, 0) },
             10_000
         );
-        let mut notify = |column| unsafe {
-            info.item.iSubItem = column;
+        unsafe {
             SendMessageW(
                 ui.state.window,
                 WM_NOTIFY,
                 Id::Queue as usize,
                 &mut info as *mut _ as isize,
             );
-        };
-        notify(1);
+        }
         assert_eq!(&label[..11], wide("Track 9999"));
-        notify(0);
-        assert_eq!(&label[..2], wide("♡"));
 
-        let click = |column: i32| {
+        let click = |from_right: i32| {
             let mut row: RECT = unsafe { std::mem::zeroed() };
-            row.top = column;
-            row.left = LVIR_LABEL as i32;
+            row.left = LVIR_BOUNDS as i32;
             unsafe {
                 assert_ne!(
-                    SendMessageW(queue, LVM_GETSUBITEMRECT, 2, &mut row as *mut _ as isize),
+                    SendMessageW(queue, LVM_GETITEMRECT, 2, &mut row as *mut _ as isize),
                     0
                 );
-                let point = (((row.top + row.bottom) / 2) << 16 | (row.left + 3)) as isize;
+                let x = row.right - scale(from_right, ui.state.painter.dpi());
+                let point = (((row.top + row.bottom) / 2) << 16 | x) as isize;
                 // The list view can pump mouse-up itself while checking for a drag.
                 PostMessageW(queue, WM_LBUTTONUP, 0, point);
                 SendMessageW(queue, WM_LBUTTONDOWN, 1, point);
@@ -2386,10 +2315,10 @@ mod tests {
                 }
             }
         };
-        click(1);
+        click(100);
         assert_eq!(receive.try_recv(), Ok(UiAction::PlayQueueRow(2)));
-        // The narrow first column is the heart.
-        click(0);
+        // The heart is at the right end.
+        click(18);
         assert_eq!(receive.try_recv(), Ok(UiAction::ToggleFavouriteQueueRow(2)));
 
         ui.render(&ViewState {

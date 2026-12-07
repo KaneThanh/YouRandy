@@ -61,7 +61,7 @@ impl Color {
         Self::new(channel(16) | channel(8) | channel(0), alpha)
     }
 
-    fn system(index: i32) -> Self {
+    pub fn system(index: i32) -> Self {
         Self::new(unsafe { GetSysColor(index) }.swap_bytes() >> 8, 1.0)
     }
 }

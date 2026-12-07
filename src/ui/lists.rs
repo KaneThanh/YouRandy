@@ -230,11 +230,20 @@ impl WindowState {
         }
     }
 
+    /// Finds what is now under a pointer that did not move.
+    pub(super) fn refresh_hover(&self) {
+        if let Some(hover) = self.hover.get() {
+            self.set_hover(hover.list, Some(hover.point));
+        }
+    }
+
     fn click(&self, id: Id, point: POINT, double: bool) {
         let Some(row) = row_at(self[id], point) else {
             return;
         };
         let action = match self.icon_at(id, row, point) {
+            // The first click on Retry may have put Cancel in its place.
+            Some(_) if double && id == Id::Playlists => None,
             Some(icon) => icon.action,
             None => match id {
                 Id::Playlists => Some(UiAction::TogglePlaylist(row)),
@@ -308,15 +317,17 @@ impl WindowState {
         unsafe { SendMessageW(self[id], LVM_SETITEMSTATE, row, item) };
     }
 
-    /// Sets the number of rows, and keeps the keyboard focus when its row is gone.
+    /// Sets the number of rows. When the focused row is gone, a list in use focuses its last row;
+    /// another one picks a visible row when the focus comes to it.
     pub(super) fn set_row_count(&self, id: Id, count: usize) {
-        let had_focus = self.focused_row(id).is_some();
+        let had_row = self.focused_row(id).is_some() && unsafe { GetFocus() } == self[id];
         // A vertical scroll bar may come or go.
         narrow_column(self[id]);
         unsafe { SendMessageW(self[id], LVM_SETITEMCOUNT, count, LVSICF_NOSCROLL as isize) };
         fit_column(self[id]);
-        if had_focus && self.focused_row(id).is_none() && count > 0 {
+        if had_row && self.focused_row(id).is_none() && count > 0 {
             self.focus_row(id, count - 1);
+            unsafe { SendMessageW(self[id], LVM_ENSUREVISIBLE, count - 1, 0) };
         }
     }
 
@@ -351,11 +362,7 @@ impl WindowState {
                 let click = unsafe { &*(lparam as *const NMITEMACTIVATE) };
                 self.click(id, click.ptAction, header.code == NM_DBLCLK);
             }
-            LVN_ENDSCROLL => {
-                if let Some(hover) = self.hover.get().filter(|hover| hover.list == id) {
-                    self.set_hover(id, Some(hover.point));
-                }
-            }
+            LVN_ENDSCROLL => self.refresh_hover(),
             _ => {}
         }
         0
@@ -367,7 +374,13 @@ impl WindowState {
             return self.label(id, row);
         };
         let state = match id {
-            Id::Queue if self.queue_cursor.get() == Some(row) => "playing".into(),
+            Id::Queue if self.queue_cursor.get() == Some(row) => {
+                if self.playing.get() {
+                    "playing".into()
+                } else {
+                    "current".into()
+                }
+            }
             Id::Queue => String::new(),
             _ => plays_text(track.listens),
         };
@@ -516,7 +529,7 @@ impl WindowState {
     /// view draws nothing itself, so the column lines of its theme are gone too.
     fn draw_rows(&self, hdc: HDC, id: Id) {
         let list = self[id];
-        let send = |message| unsafe { SendMessageW(list, message, 0, 0) } as usize;
+        let send = |message| unsafe { SendMessageW(list, message, 0, 0) }.max(0) as usize;
         let first = send(LVM_GETTOPINDEX);
         // The last visible row may be cut off.
         let end = send(LVM_GETITEMCOUNT).min(first + send(LVM_GETCOUNTPERPAGE) + 1);
@@ -715,8 +728,8 @@ pub(super) unsafe extern "system" fn list_proc(
         }
         // Coming in by Tab, the list view focuses no row.
         WM_SETFOCUS if state.focused_row(id).is_none() => {
-            let top = unsafe { SendMessageW(list, LVM_GETTOPINDEX, 0, 0) } as usize;
-            state.focus_row(id, top);
+            let top = unsafe { SendMessageW(list, LVM_GETTOPINDEX, 0, 0) };
+            state.focus_row(id, top.max(0) as usize);
         }
         WM_WINDOWPOSCHANGING => {
             let to = unsafe { &*(lparam as *const WINDOWPOS) };
@@ -727,7 +740,11 @@ pub(super) unsafe extern "system" fn list_proc(
                 narrow_column(list);
             }
         }
-        WM_WINDOWPOSCHANGED => {
+        // Showing or hiding a scroll bar also sends this, without a new size. Setting the column
+        // then makes the list view scroll twice, past its first row.
+        WM_WINDOWPOSCHANGED
+            if unsafe { &*(lparam as *const WINDOWPOS) }.flags & SWP_NOSIZE == 0 =>
+        {
             let result = default();
             fit_column(list);
             return result;
@@ -1316,6 +1333,165 @@ mod tests {
         }
     }
 
+    fn with_tracks(count: usize) -> ViewState {
+        ViewState {
+            tracks: Rows::new(count, |_| String::new()),
+            ..model()
+        }
+    }
+
+    /// The first visible row, after checking that exactly the rows in view are drawn.
+    fn drawn_from(list: HWND, count: i32) -> isize {
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(list, &mut client) };
+        let top = unsafe { SendMessageW(list, LVM_GETTOPINDEX, 0, 0) };
+        assert!(top >= 0, "top index {top}");
+        let picture = picture(list);
+        for y in (0..client.bottom - 37).step_by(38) {
+            let drawn = !ink(&picture, 0..client.right, y..y + 38, CARD).is_empty();
+            assert_eq!(drawn, top as i32 + y / 38 < count, "{count} rows, y {y}");
+        }
+        let style = unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as u32;
+        assert_eq!(style & WS_HSCROLL, 0);
+        if count > 0 {
+            assert_eq!(row_rect(list, top as usize).right, client.right);
+        }
+        top
+    }
+
+    #[test]
+    fn a_scrolled_list_that_shrinks_keeps_its_rows_visible() {
+        for (from, scrolled, to) in [
+            (100, 83, 5),
+            (12, 3, 8),
+            (1000, 893, 3),
+            (100, 83, 50),
+            (100, 83, 0),
+        ] {
+            let (mut ui, _receive) = open(96);
+            ui.render(&with_tracks(from));
+            let list = ui.state[Id::Tracks];
+            unsafe { SendMessageW(list, LVM_SCROLL, 0, scrolled * 38) };
+            assert_eq!(drawn_from(list, from as i32), scrolled);
+            ui.render(&with_tracks(to));
+            drawn_from(list, to as i32);
+            // It can grow and scroll again.
+            ui.render(&with_tracks(from));
+            unsafe { SendMessageW(list, LVM_ENSUREVISIBLE, 0, 0) };
+            assert_eq!(drawn_from(list, from as i32), 0);
+        }
+    }
+
+    #[test]
+    fn a_scrolled_list_that_is_resized_keeps_its_rows_visible() {
+        let (mut ui, _receive) = open(96);
+        ui.render(&with_tracks(12));
+        let list = ui.state[Id::Tracks];
+        for (width, height) in [(300, 600), (200, 600), (400, 460), (250, 400)] {
+            resize(&ui, Id::Tracks, 300, 320);
+            unsafe { SendMessageW(list, LVM_SCROLL, 0, 4 * 38) };
+            assert_eq!(drawn_from(list, 12), 4);
+            resize(&ui, Id::Tracks, width, height);
+            drawn_from(list, 12);
+        }
+        // Smaller rows after a DPI change, in a window of the same size.
+        let to = RECT {
+            left: 0,
+            top: 0,
+            right: 1500,
+            bottom: 1000,
+        };
+        let set_dpi = |dpi: usize| unsafe {
+            let to = &to as *const RECT as isize;
+            SendMessageW(ui.state.window, WM_DPICHANGED, dpi << 16 | dpi, to)
+        };
+        set_dpi(144);
+        unsafe { SendMessageW(list, LVM_ENSUREVISIBLE, 11, 0) };
+        assert!(unsafe { SendMessageW(list, LVM_GETTOPINDEX, 0, 0) } > 0);
+        set_dpi(96);
+        assert_eq!(drawn_from(list, 12), 0);
+    }
+
+    #[test]
+    fn focus_lost_with_its_row_returns_to_a_visible_row() {
+        let (mut ui, receive) = open(96);
+        let list = ui.state[Id::Tracks];
+        for has_focus in [false, true] {
+            ui.render(&with_tracks(100));
+            focus(list, 90);
+            unsafe {
+                SendMessageW(list, LVM_ENSUREVISIBLE, 0, 0);
+                if !has_focus {
+                    SetFocus(ui.state[Id::TracksSearch]);
+                }
+            }
+            ui.render(&with_tracks(30));
+            unsafe { SetFocus(list) };
+            let row = focused(list);
+            assert_eq!(row, if has_focus { 29 } else { 0 });
+            let area = row_rect(list, row as usize);
+            assert!(area.top >= 0 && area.bottom <= 320, "row {row} is hidden");
+            press(list, VK_RETURN, false);
+            assert_eq!(receive.try_recv(), Ok(UiAction::AddOpening(row as usize)));
+        }
+    }
+
+    #[test]
+    fn double_click_on_retry_does_not_cancel() {
+        let (mut ui, receive) = open(96);
+        ui.render(&model());
+        let list = ui.state[Id::Playlists];
+        let y = 3 * 40 + 20;
+        click(list, 276, y);
+        assert_eq!(receive.try_recv(), Ok(UiAction::RetryImport(3)));
+        let rows = (0..4).map(|_| playlist(PlaylistState::Queued, None));
+        ui.render(&ViewState {
+            playlist_rows: Rc::new(rows.collect()),
+            ..model()
+        });
+        mouse(list, WM_LBUTTONDBLCLK, 276, y);
+        mouse(list, WM_LBUTTONUP, 276, y);
+        assert_eq!(receive.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn render_updates_the_hover_under_a_still_pointer() {
+        let (mut ui, _receive) = open(96);
+        ui.render(&model());
+        let queue = ui.state[Id::Queue];
+        let hover = |ui: &Ui| {
+            let hover = ui.state.hover.get().unwrap();
+            (hover.row, hover.icon)
+        };
+        mouse(queue, WM_MOUSEMOVE, 282, 3 * 38 + 19);
+        assert_eq!(hover(&ui), (3, Some(Icon::Heart)));
+        ui.render(&ViewState {
+            queue_favourite: Rc::new(|_| true),
+            ..model()
+        });
+        assert_eq!(hover(&ui), (3, Some(Icon::HeartFilled)));
+        // The queue follows the playing row.
+        mouse(queue, WM_MOUSEMOVE, 200, 133);
+        ui.render(&ViewState {
+            queue: Rows::new(100, |_| String::new()),
+            queue_cursor: Some(60),
+            ..model()
+        });
+        let under = row_at(queue, POINT { x: 200, y: 133 }).unwrap();
+        assert!(under > 3);
+        assert_eq!(hover(&ui).0, under);
+        // A scrolled list shrinks.
+        let tracks = ui.state[Id::Tracks];
+        ui.render(&with_tracks(100));
+        unsafe { SendMessageW(tracks, LVM_SCROLL, 0, 83 * 38) };
+        mouse(tracks, WM_MOUSEMOVE, 100, 133);
+        ui.render(&with_tracks(50));
+        let under = row_at(tracks, POINT { x: 100, y: 133 }).unwrap();
+        assert_eq!(hover(&ui).0, under);
+        ui.render(&ViewState::default());
+        assert!(ui.state.hover.get().is_none());
+    }
+
     #[test]
     fn a_long_list_asks_only_for_visible_rows() {
         let (mut ui, _receive) = open(96);
@@ -1357,7 +1533,13 @@ mod tests {
         assert_eq!(read(Id::Tracks, 1), "Song 1, 1 play, favourite");
         assert_eq!(read(Id::Opening, 2), "Song 2");
         assert_eq!(read(Id::Queue, 1), "Song 1, favourite");
-        assert_eq!(read(Id::Queue, 2), "Song 2, playing");
+        // Paused, or not resumed yet.
+        assert_eq!(read(Id::Queue, 2), "Song 2, current");
+        ui.render(&ViewState {
+            playing: true,
+            ..model()
+        });
+        assert_eq!(row_text(ui.state[Id::Queue], 2), "Song 2, playing");
     }
 
     #[test]

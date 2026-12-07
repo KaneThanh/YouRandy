@@ -314,6 +314,7 @@ impl Ui {
             hover: Cell::new(None),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
+            playing: Cell::new(false),
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
             dragging: Cell::new(false),
@@ -389,11 +390,16 @@ impl Ui {
         unsafe {
             let command = if IsIconic(window) != 0 {
                 SW_RESTORE
+            } else if cfg!(test) {
+                // Windows of parallel tests would take the focus from each other.
+                SW_SHOWNOACTIVATE
             } else {
                 SW_SHOW
             };
             ShowWindow(window, command);
-            SetForegroundWindow(window);
+            if !cfg!(test) {
+                SetForegroundWindow(window);
+            }
         }
     }
 
@@ -483,6 +489,7 @@ impl Ui {
         if state.unavailable_count.replace(model.unavailable.len) != model.unavailable.len {
             state.show_unavailable();
         }
+        state.playing.set(model.playing);
         if state.queue_cursor.replace(model.queue_cursor) != model.queue_cursor {
             if let Some(cursor) = model
                 .queue_cursor
@@ -491,6 +498,7 @@ impl Ui {
                 unsafe { SendMessageW(state[Id::Queue], LVM_ENSUREVISIBLE, cursor, 0) };
             }
         }
+        state.refresh_hover();
 
         let title = if model.title.is_empty() {
             "No track selected"
@@ -716,6 +724,7 @@ struct WindowState {
     hover: Cell<Option<lists::Hover>>,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
+    playing: Cell<bool>,
     unavailable_count: Cell<usize>,
     /// Whether the unavailable list is expanded over the play queue.
     expanded: Cell<bool>,

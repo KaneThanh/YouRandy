@@ -38,7 +38,7 @@ impl Color {
         self.rgb.swap_bytes() >> 8
     }
 
-    fn system(index: i32) -> Self {
+    pub fn system(index: i32) -> Self {
         Self::new(unsafe { GetSysColor(index) }.swap_bytes() >> 8, 1.0)
     }
 }

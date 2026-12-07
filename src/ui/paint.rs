@@ -35,13 +35,32 @@ pub enum Type {
     Title,
     Label,
     Status,
+    Body,
+    /// Ends at the right edge.
+    Meta,
 }
 
-const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 3] = [
+const TYPES: [(i32, DWRITE_FONT_WEIGHT, bool); 5] = [
     (17, DWRITE_FONT_WEIGHT_SEMI_BOLD, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, false),
     (12, DWRITE_FONT_WEIGHT_NORMAL, true),
+    (theme::FONT_BODY, DWRITE_FONT_WEIGHT_NORMAL, false),
+    (12, DWRITE_FONT_WEIGHT_NORMAL, false),
 ];
+
+/// Glyphs of the Windows icon fonts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u16)]
+pub enum Icon {
+    Heart = 0xEB51,
+    HeartFilled = 0xEB52,
+    Add = 0xE710,
+    Remove = 0xE738,
+    Up = 0xE74A,
+    Down = 0xE74B,
+    Cancel = 0xE711,
+    Retry = 0xE72C,
+}
 
 #[derive(Clone)]
 struct Target {
@@ -57,6 +76,9 @@ pub struct Painter {
     write: IDWriteFactory,
     family: PCWSTR,
     formats: RefCell<Vec<IDWriteTextFormat>>,
+    icon_family: PCWSTR,
+    /// By size in 96-DPI units.
+    icon_formats: RefCell<Vec<(i32, IDWriteTextFormat)>>,
     dpi: Cell<u32>,
     palette: Cell<Palette>,
     _buffers: Buffers,
@@ -70,9 +92,12 @@ impl Painter {
         let painter = Self {
             factory: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?,
             target: RefCell::default(),
-            family: family(&write)?,
+            // Windows 10 has neither the variable Segoe UI nor the Fluent icons.
+            family: family(&write, w!("Segoe UI Variable Text"), w!("Segoe UI"))?,
+            icon_family: family(&write, w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets"))?,
             write,
             formats: RefCell::default(),
+            icon_formats: RefCell::default(),
             dpi: Cell::new(96),
             palette: Cell::new(palette),
             _buffers: Buffers::new(),
@@ -90,15 +115,20 @@ impl Painter {
     pub fn set_dpi(&self, dpi: u32) -> Result<()> {
         let formats = TYPES
             .iter()
-            .map(|&(size, weight, wrap)| self.format(theme::scale(size, dpi), weight, wrap))
-            .collect::<Result<_>>()?;
+            .map(|&(size, weight, wrap)| {
+                self.format(self.family, theme::scale(size, dpi), weight, wrap)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        unsafe { formats[Type::Meta as usize].SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
         self.formats.replace(formats);
+        self.icon_formats.take();
         self.dpi.set(dpi);
         Ok(())
     }
 
     fn format(
         &self,
+        family: PCWSTR,
         size: i32,
         weight: DWRITE_FONT_WEIGHT,
         wrap: bool,
@@ -109,7 +139,7 @@ impl Painter {
         };
         unsafe {
             let format = self.write.CreateTextFormat(
-                self.family,
+                family,
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -304,6 +334,78 @@ impl Painter {
             );
         }
     }
+
+    /// The width of a line of text, rounded up.
+    pub fn width(&self, text: &str, style: Type) -> i32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let format = &self.formats.borrow()[style as usize];
+        let measured = unsafe {
+            self.write
+                .CreateTextLayout(&text, format, f32::MAX, f32::MAX)
+                .and_then(|layout| layout.GetMetrics(&mut metrics))
+        };
+        measured.map_or(0, |()| metrics.width.ceil() as i32)
+    }
+
+    /// Fills a rounded rectangle; `radius` is in physical pixels.
+    pub fn fill(&self, rect: RECT, radius: f32, fill: Color) {
+        let Ok(Target { dc, brush }) = self.target() else {
+            return;
+        };
+        unsafe {
+            brush.SetColor(&color(fill));
+            dc.FillRoundedRectangle(&rounded(rect_f(rect), radius), &brush);
+        }
+    }
+
+    /// Draws a line of one unit just inside a rounded rectangle.
+    pub fn outline(&self, rect: RECT, radius: f32, line: Color) {
+        let Ok(Target { dc, brush }) = self.target() else {
+            return;
+        };
+        let width = theme::scale(1, self.dpi.get()).max(1) as f32;
+        let mut inside = rect_f(rect);
+        inside.left += width / 2.0;
+        inside.top += width / 2.0;
+        inside.right -= width / 2.0;
+        inside.bottom -= width / 2.0;
+        unsafe {
+            brush.SetColor(&color(line));
+            let shape = rounded(inside, radius - width / 2.0);
+            dc.DrawRoundedRectangle(&shape, &brush, width, None);
+        }
+    }
+
+    /// Draws an icon of `size` 96-DPI units in the middle of `rect`.
+    pub fn icon(&self, icon: Icon, rect: RECT, size: i32, fill: Color) {
+        let (Ok(Target { dc, brush }), Ok(format)) = (self.target(), self.icon_format(size)) else {
+            return;
+        };
+        unsafe {
+            brush.SetColor(&color(fill));
+            dc.DrawText(
+                &[icon as u16],
+                &format,
+                &rect_f(rect),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+
+    fn icon_format(&self, size: i32) -> Result<IDWriteTextFormat> {
+        let mut formats = self.icon_formats.borrow_mut();
+        if let Some((_, format)) = formats.iter().find(|(cached, _)| *cached == size) {
+            return Ok(format.clone());
+        }
+        let pixels = theme::scale(size, self.dpi.get());
+        let format = self.format(self.icon_family, pixels, DWRITE_FONT_WEIGHT_NORMAL, false)?;
+        unsafe { format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+        formats.push((size, format.clone()));
+        Ok(format)
+    }
 }
 
 /// The per-thread buffer cache of `BeginBufferedPaint`.
@@ -323,21 +425,20 @@ impl Drop for Buffers {
     }
 }
 
-fn family(write: &IDWriteFactory) -> Result<PCWSTR> {
-    let variable = w!("Segoe UI Variable Text");
+/// `preferred` when it is installed.
+fn family(write: &IDWriteFactory, preferred: PCWSTR, fallback: PCWSTR) -> Result<PCWSTR> {
     let mut fonts = None;
     let (mut index, mut exists) = (0, BOOL(0));
     unsafe {
         write.GetSystemFontCollection(&mut fonts, false)?;
         fonts
             .ok_or_else(Error::empty)?
-            .FindFamilyName(variable, &mut index, &mut exists)?;
+            .FindFamilyName(preferred, &mut index, &mut exists)?;
     }
-    // Windows 10 has no variable Segoe UI.
     Ok(if exists.as_bool() {
-        variable
+        preferred
     } else {
-        w!("Segoe UI")
+        fallback
     })
 }
 
@@ -348,6 +449,14 @@ fn color(color: Color) -> D2D1_COLOR_F {
         g: channel(8),
         b: channel(0),
         a: color.alpha,
+    }
+}
+
+fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
     }
 }
 

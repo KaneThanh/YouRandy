@@ -8,11 +8,17 @@ use windows::core::Error;
 use windows_sys::{
     core::{w, PCWSTR},
     Win32::{
-        Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, RECT},
-        Graphics::Gdi::{GetStockObject, InvalidateRect, COLOR_BTNFACE, DEFAULT_GUI_FONT},
+        Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, POINT, RECT},
+        Graphics::Gdi::{
+            CreateFontW, DeleteObject, GetStockObject, InvalidateRect, MapWindowPoints,
+            RedrawWindow, SetBkColor, SetDCBrushColor, SetTextColor, CLEARTYPE_QUALITY,
+            CLIP_DEFAULT_PRECIS, DC_BRUSH, DEFAULT_CHARSET, FW_NORMAL, HDC, HFONT,
+            OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::*,
+            HiDpi::GetSystemMetricsForDpi,
             Input::KeyboardAndMouse::{
                 EnableWindow, GetCapture, ReleaseCapture, SetCapture, SetFocus,
             },
@@ -21,6 +27,12 @@ use windows_sys::{
         },
     },
 };
+
+pub mod paint;
+pub mod theme;
+
+use paint::{Painter, Type};
+use theme::{scale, Palette, Settings};
 
 use crate::{
     catalog::{parse_playlist, TrackId, VideoId},
@@ -32,6 +44,7 @@ use crate::{
 const WINDOW_CLASS: PCWSTR = w!("YouRandy.PlaylistWindow");
 // The Windows SDK defines TBM_GETPOS as WM_USER.
 const TBM_GETPOS: u32 = WM_USER;
+// Sizes are in 96-DPI units, scaled to the DPI of the window.
 const MIN_WIDTH: i32 = 930;
 const MIN_HEIGHT: i32 = 655;
 const MIN_CLIENT_WIDTH: i32 = 900;
@@ -207,34 +220,16 @@ pub struct Ui {
 impl Ui {
     pub fn open(send: impl Fn(UiAction) + 'static) -> Result<Self, HostError> {
         register_class()?;
-        let mut work_area: RECT = unsafe { std::mem::zeroed() };
-        let (x, y, width, height) = if unsafe {
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work_area as *mut RECT).cast(), 0)
-        } != 0
-        {
-            let available_width = work_area.right - work_area.left;
-            let available_height = work_area.bottom - work_area.top;
-            let width = available_width.clamp(MIN_WIDTH, 1080);
-            let height = available_height.clamp(MIN_HEIGHT, 760);
-            (
-                work_area.left + (available_width - width).max(0) / 2,
-                work_area.top + (available_height - height).max(0) / 2,
-                width,
-                height,
-            )
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT, 1080, 760)
-        };
         let window = unsafe {
             CreateWindowExW(
                 WS_EX_APPWINDOW,
                 WINDOW_CLASS,
                 w!("YouRandy"),
                 WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-                x,
-                y,
-                width,
-                height,
+                0,
+                0,
+                0,
+                0,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -244,8 +239,17 @@ impl Ui {
         if window.is_null() {
             return Err(Error::from_win32());
         }
-        let controls = match create_controls(window) {
-            Ok(controls) => controls,
+        let settings = Settings::read();
+        let palette = Palette::new(
+            theme::apply_backdrop(window, settings),
+            settings.high_contrast,
+        );
+        let created = Painter::new(window, palette).and_then(|painter| {
+            let controls = create_controls(window)?;
+            Ok((painter, controls))
+        });
+        let (painter, controls) = match created {
+            Ok(created) => created,
             Err(error) => {
                 unsafe { DestroyWindow(window) };
                 return Err(error);
@@ -254,6 +258,10 @@ impl Ui {
         let state = Box::new(WindowState {
             window,
             controls,
+            font: RefCell::new(Font(null_mut())),
+            painter,
+            settings: Cell::new(settings),
+            surfaces: Cell::new(unsafe { std::mem::zeroed() }),
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
             hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
@@ -284,14 +292,36 @@ impl Ui {
                 1,
                 &*state as *const WindowState as usize,
             );
+            for (id, _) in LABELS {
+                SetWindowSubclass(
+                    state[id],
+                    Some(label_proc),
+                    id as usize,
+                    &*state as *const WindowState as usize,
+                );
+            }
             SendMessageW(state[Id::Progress], TBM_SETLINESIZE, 0, 1_000);
             SendMessageW(state[Id::Progress], TBM_SETPAGESIZE, 0, 5_000);
         };
         DIALOG.set(window);
+        state.style_controls();
+        state.set_font();
+        state.place_window();
         state.layout();
         let mut ui = Self { state };
         ui.render(&ViewState::default());
         ui.show();
+        // Set before the parent is visible, this leaves children that never appear on screen.
+        // It fails harmlessly for labels, which are not layered.
+        for control in ui
+            .state
+            .controls
+            .iter()
+            .filter(|control| !control.is_null())
+        {
+            unsafe { SetLayeredWindowAttributes(*control, 0, 255, LWA_ALPHA) };
+        }
+        ui.state.redraw();
         Ok(ui)
     }
 
@@ -486,6 +516,20 @@ pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -
     unsafe { IsDialogMessageW(window, &raw) != 0 }
 }
 
+/// Text drawn on the glass by `label_proc`.
+const LABELS: [(Id, Type); 10] = [
+    (Id::InputLabel, Type::Label),
+    (Id::PlaylistsLabel, Type::Label),
+    (Id::TracksLabel, Type::Label),
+    (Id::OpeningLabel, Type::Label),
+    (Id::QueueLabel, Type::Label),
+    (Id::Title, Type::Title),
+    (Id::Status, Type::Status),
+    (Id::VolumeLabel, Type::Label),
+    (Id::Elapsed, Type::Label),
+    (Id::Total, Type::Label),
+];
+
 #[derive(Clone, Copy)]
 #[repr(u16)]
 enum Id {
@@ -575,9 +619,46 @@ fn clock(ms: u64) -> String {
     format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
 }
 
+/// The GDI font of native controls.
+struct Font(HFONT);
+
+impl Font {
+    fn new(painter: &Painter) -> Self {
+        Self(unsafe {
+            CreateFontW(
+                -scale(theme::FONT_BODY, painter.dpi()),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                painter.family().0,
+            )
+        })
+    }
+}
+
+impl Drop for Font {
+    fn drop(&mut self) {
+        unsafe { DeleteObject(self.0) };
+    }
+}
+
 struct WindowState {
     window: HWND,
     controls: Controls,
+    painter: Painter,
+    font: RefCell<Font>,
+    settings: Cell<Settings>,
+    /// The five cards, then the bar, in client pixels.
+    surfaces: Cell<[RECT; 6]>,
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
     /// `ViewState::track_favourite` and `queue_favourite`, for the heart column.
@@ -621,31 +702,152 @@ impl WindowState {
             });
         }
     }
+
+    /// Centres the window in the work area at its default size.
+    fn place_window(&self) {
+        let mut work: RECT = unsafe { std::mem::zeroed() };
+        unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0) };
+        let px = |value| scale(value, self.painter.dpi());
+        let (available_width, available_height) = (work.right - work.left, work.bottom - work.top);
+        let width = available_width.clamp(px(MIN_WIDTH), px(1080));
+        let height = available_height.clamp(px(MIN_HEIGHT), px(760));
+        unsafe {
+            SetWindowPos(
+                self.window,
+                null_mut(),
+                work.left + (available_width - width).max(0) / 2,
+                work.top + (available_height - height).max(0) / 2,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    fn set_font(&self) {
+        let font = Font::new(&self.painter);
+        for control in self.controls.iter().filter(|control| !control.is_null()) {
+            unsafe { SendMessageW(*control, WM_SETFONT, font.0 as usize, 1) };
+        }
+        // Frees the old font after the last control let go of it.
+        self.font.replace(font);
+    }
+
+    /// Gives native controls the dark Windows theme, or the system one in high contrast.
+    fn style_controls(&self) {
+        let high_contrast = self.settings.get().high_contrast;
+        for control in self.controls.iter().filter(|control| !control.is_null()) {
+            let fields = [Id::TracksSearch, Id::QueueSearch, Id::SavedPlaylists];
+            let name = if high_contrast {
+                null()
+            } else if fields.iter().any(|id| self[*id] == *control) {
+                w!("DarkMode_CFD")
+            } else {
+                w!("DarkMode_Explorer")
+            };
+            unsafe { SetWindowTheme(*control, name, null()) };
+        }
+        let palette = self.painter.palette();
+        let fill = palette.card_control.colorref() as isize;
+        for id in LISTS {
+            unsafe {
+                SendMessageW(self[id], LVM_SETBKCOLOR, 0, fill);
+                SendMessageW(self[id], LVM_SETTEXTBKCOLOR, 0, fill);
+                SendMessageW(
+                    self[id],
+                    LVM_SETTEXTCOLOR,
+                    0,
+                    palette.text.colorref() as isize,
+                );
+            }
+        }
+    }
+
+    fn apply_settings(&self, settings: Settings) {
+        self.settings.set(settings);
+        let backdrop = theme::apply_backdrop(self.window, settings);
+        self.painter
+            .set_palette(Palette::new(backdrop, settings.high_contrast));
+        self.style_controls();
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        unsafe {
+            RedrawWindow(
+                self.window,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            )
+        };
+    }
+
+    /// Draws everything behind the child controls, in client coordinates.
+    fn draw_surface(&self) {
+        let [cards @ .., bar] = self.surfaces.get();
+        for card in cards {
+            self.painter.card(card);
+        }
+        self.painter.bar(bar);
+    }
+
+    /// The rectangle of a child in client coordinates.
+    fn child_rect(&self, child: HWND) -> RECT {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetClientRect(child, &mut rect);
+            MapWindowPoints(
+                child,
+                self.window,
+                (&mut rect as *mut RECT).cast::<POINT>(),
+                2,
+            );
+        }
+        rect
+    }
+
     fn layout(&self) {
         let mut client: RECT = unsafe { std::mem::zeroed() };
         unsafe { GetClientRect(self.window, &mut client) };
-        let width = client.right.max(MIN_CLIENT_WIDTH);
-        let height = client.bottom.max(MIN_CLIENT_HEIGHT);
-        let margin = 14;
-        let gap = 12;
+        let dpi = self.painter.dpi();
+        let width = (client.right * 96 / dpi as i32).max(MIN_CLIENT_WIDTH);
+        let height = (client.bottom * 96 / dpi as i32).max(MIN_CLIENT_HEIGHT);
+        let margin = 20;
+        let gap = 28;
         let half = (width - 2 * margin - gap) / 2;
         let third = (width - 2 * margin - 2 * gap) / 3;
         let right = margin + half + gap;
-        let place = |id, x, y, width, height| unsafe {
-            MoveWindow(self[id], x, y, width, height, 1);
+        let area = |x, y, width, height| RECT {
+            left: scale(x, dpi),
+            top: scale(y, dpi),
+            right: scale(x + width, dpi),
+            bottom: scale(y + height, dpi),
+        };
+        let place = |id, x, y, width, height| {
+            let to = area(x, y, width, height);
+            unsafe {
+                MoveWindow(
+                    self[id],
+                    to.left,
+                    to.top,
+                    to.right - to.left,
+                    to.bottom - to.top,
+                    1,
+                )
+            };
         };
         let list = |id, x, y, width, height| {
             place(id, x, y, width, height);
-            let column = width - unsafe { GetSystemMetrics(SM_CXVSCROLL) } - 4;
+            let column = scale(x + width, dpi)
+                - scale(x, dpi)
+                - unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) }
+                - 4;
             if matches!(id, Id::Tracks | Id::Queue) {
+                let heart = scale(HEART_WIDTH, dpi);
                 unsafe {
-                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, HEART_WIDTH as isize);
-                    SendMessageW(
-                        self[id],
-                        LVM_SETCOLUMNWIDTH,
-                        1,
-                        (column - HEART_WIDTH) as isize,
-                    );
+                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, heart as isize);
+                    SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 1, (column - heart) as isize);
                 }
             } else {
                 unsafe { SendMessageW(self[id], LVM_SETCOLUMNWIDTH, 0, column as isize) };
@@ -657,6 +859,17 @@ impl WindowState {
                 place(*id, x + (width + 6) * index as i32, y, width, 25);
             }
         };
+
+        // Cards reach 8 past their controls, which leaves a gap of 12 between them.
+        let card = |x, width| area(x - 8, 164, width + 16, height - 311);
+        self.surfaces.set([
+            area(margin - 8, 4, half + 16, 150),
+            area(right - 8, 4, half + 16, 150),
+            card(margin, third),
+            card(margin + third + gap, third),
+            card(margin + 2 * (third + gap), third),
+            area(margin - 8, height - 137, width - 2 * margin + 16, 127),
+        ]);
 
         place(Id::InputLabel, margin, 12, half, 20);
         place(Id::Input, margin, 34, half - 133, 82);
@@ -682,7 +895,7 @@ impl WindowState {
         {
             let left = margin + (third + gap) * index as i32;
             let label_width = if index == 2 { third - 176 } else { third };
-            place(label, left, 155, label_width, 20);
+            place(label, left, 175, label_width, 20);
             // Tracks and the queue get a search box above the list.
             match index {
                 0 | 2 => {
@@ -691,46 +904,46 @@ impl WindowState {
                     } else {
                         Id::QueueSearch
                     };
-                    place(search, left, 177, third, 24);
-                    list(rows, left, 205, third, height - 360);
+                    place(search, left, 198, third, 24);
+                    list(rows, left, 226, third, height - 411);
                 }
-                _ => list(rows, left, 177, third, height - 332),
+                _ => list(rows, left, 198, third, height - 383),
             }
             if index == 2 {
-                place(Id::ToggleUnavailable, left + third - 170, 151, 170, 24);
-                list(Id::Unavailable, left, 177, third, height - 332);
+                place(Id::ToggleUnavailable, left + third - 170, 172, 170, 24);
+                list(Id::Unavailable, left, 198, third, height - 383);
             }
         }
         self.show_unavailable();
-        buttons(&[Id::AddOpening], margin, height - 150, third);
+        buttons(&[Id::AddOpening], margin, height - 180, third);
         buttons(
             &[Id::RemoveOpening, Id::MoveOpeningUp, Id::MoveOpeningDown],
             margin + third + gap,
-            height - 150,
+            height - 180,
             third,
         );
 
         place(
             Id::Title,
             margin,
-            height - 115,
+            height - 130,
             width - 2 * margin - 392,
-            20,
+            24,
         );
-        place(Id::Favourite, width - margin - 380, height - 119, 30, 25);
-        place(Id::OpenYouTube, width - margin - 344, height - 119, 110, 25);
-        place(Id::VolumeLabel, width - margin - 228, height - 115, 82, 20);
-        place(Id::Volume, width - margin - 146, height - 119, 146, 25);
-        place(Id::Elapsed, margin, height - 91, 44, 18);
+        place(Id::Favourite, width - margin - 380, height - 129, 30, 25);
+        place(Id::OpenYouTube, width - margin - 344, height - 129, 110, 25);
+        place(Id::VolumeLabel, width - margin - 228, height - 125, 82, 20);
+        place(Id::Volume, width - margin - 146, height - 129, 146, 25);
+        place(Id::Elapsed, margin, height - 101, 44, 18);
         place(
             Id::Progress,
             margin + 48,
-            height - 93,
+            height - 103,
             width - 2 * margin - 96,
             22,
         );
-        place(Id::Total, width - margin - 44, height - 91, 44, 18);
-        place(Id::Status, margin, height - 71, width - 2 * margin, 34);
+        place(Id::Total, width - margin - 44, height - 101, 44, 18);
+        place(Id::Status, margin, height - 81, width - 2 * margin, 34);
         buttons(
             &[
                 Id::Shuffle,
@@ -743,9 +956,10 @@ impl WindowState {
                 Id::Exit,
             ],
             margin,
-            height - 33,
+            height - 43,
             width - 2 * margin,
         );
+        unsafe { InvalidateRect(self.window, null(), 0) };
     }
 
     /// Swap the play queue and the unavailable list in the third column.
@@ -942,7 +1156,6 @@ fn register_class() -> Result<(), HostError> {
     class.hInstance = unsafe { GetModuleHandleW(null()) };
     class.lpszClassName = WINDOW_CLASS;
     class.lpfnWndProc = Some(window_proc);
-    class.hbrBackground = (COLOR_BTNFACE + 1) as _;
     class.hCursor = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
     class.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
     if unsafe { RegisterClassW(&class) } == 0
@@ -961,7 +1174,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
 
     let mut controls = [null_mut(); Id::Count as usize];
-    let font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
     for (id, class, label, style) in [
         (
             Id::InputLabel,
@@ -1052,10 +1264,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         ) {
             continue;
         }
-        let ex_style = if class == EDIT || class == LIST {
-            WS_EX_CLIENTEDGE
-        } else {
-            0
+        // GDI leaves alpha at zero, which the backdrop would shine through. A layered child has a
+        // surface of its own, which the window manager composes as opaque.
+        let ex_style = match class {
+            TEXT => 0,
+            EDIT => WS_EX_LAYERED | WS_EX_CLIENTEDGE,
+            _ => WS_EX_LAYERED,
         };
         let style = style
             | WS_CHILD
@@ -1092,7 +1306,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         if control.is_null() {
             return Err(Error::from_win32());
         }
-        unsafe { SendMessageW(control, WM_SETFONT, font as usize, 0) };
         if class == ControlClass::Combo {
             unsafe { ShowWindow(control, SW_HIDE) };
         }
@@ -1131,6 +1344,49 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         };
     }
     Ok(controls)
+}
+
+/// Draws a STATIC control with its text directly on the glass behind it.
+unsafe extern "system" fn label_proc(
+    label: HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    state: usize,
+) -> isize {
+    let state = unsafe { &*(state as *const WindowState) };
+    match message {
+        WM_PAINT | WM_PRINTCLIENT => {
+            let rect = state.child_rect(label);
+            let origin = POINT {
+                x: rect.left,
+                y: rect.top,
+            };
+            let palette = state.painter.palette();
+            let style = LABELS.iter().find(|(label, _)| *label as usize == id);
+            let style = style.map_or(Type::Label, |(_, style)| *style);
+            let color = match style {
+                Type::Title => palette.text,
+                _ => palette.text_secondary,
+            };
+            let text = get_text(label);
+            let printed = (message == WM_PRINTCLIENT).then_some(wparam as HDC);
+            state.painter.paint(label, printed, origin, || {
+                state.draw_surface();
+                state.painter.text(&text, rect, style, color);
+            });
+            0
+        }
+        WM_ERASEBKGND => 1,
+        // STATIC would paint the new text itself, outside WM_PAINT.
+        WM_SETTEXT => unsafe {
+            let result = DefWindowProcW(label, message, wparam, lparam);
+            InvalidateRect(label, null(), 0);
+            result
+        },
+        _ => unsafe { DefSubclassProc(label, message, wparam, lparam) },
+    }
 }
 
 /// A click on the volume channel puts the thumb under the cursor first, so the
@@ -1236,17 +1492,71 @@ unsafe extern "system" fn window_proc(
     wparam: usize,
     lparam: isize,
 ) -> isize {
-    if message == WM_GETMINMAXINFO {
-        let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
-        info.ptMinTrackSize.x = MIN_WIDTH;
-        info.ptMinTrackSize.y = MIN_HEIGHT;
-        return 0;
-    }
     let state = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const WindowState };
     let Some(state) = (unsafe { state.as_ref() }) else {
         return unsafe { DefWindowProcW(window, message, wparam, lparam) };
     };
     match message {
+        WM_GETMINMAXINFO => {
+            let info = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+            info.ptMinTrackSize.x = scale(MIN_WIDTH, state.painter.dpi());
+            info.ptMinTrackSize.y = scale(MIN_HEIGHT, state.painter.dpi());
+        }
+        WM_PAINT | WM_PRINTCLIENT => {
+            let printed = (message == WM_PRINTCLIENT).then_some(wparam as HDC);
+            let origin = POINT { x: 0, y: 0 };
+            state
+                .painter
+                .paint(window, printed, origin, || state.draw_surface());
+        }
+        WM_ERASEBKGND => return 1,
+        WM_DPICHANGED => {
+            let to = unsafe { &*(lparam as *const RECT) };
+            // On failure the window keeps the old scale, which is still usable.
+            if state.painter.set_dpi(wparam as u16 as u32).is_ok() {
+                state.set_font();
+            }
+            unsafe {
+                SetWindowPos(
+                    window,
+                    null_mut(),
+                    to.left,
+                    to.top,
+                    to.right - to.left,
+                    to.bottom - to.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            state.layout();
+        }
+        WM_SETTINGCHANGE => {
+            let settings = Settings::read();
+            if settings != state.settings.get() {
+                state.apply_settings(settings);
+            }
+        }
+        WM_SYSCOLORCHANGE => {
+            // Windows tells only top-level windows; common controls rely on their parent.
+            for control in state.controls.iter().filter(|control| !control.is_null()) {
+                unsafe { SendMessageW(*control, message, wparam, lparam) };
+            }
+            state.apply_settings(Settings::read());
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN | WM_CTLCOLORSTATIC => {
+            let palette = state.painter.palette();
+            let in_bar = state.child_rect(lparam as HWND).top >= state.surfaces.get()[5].top;
+            let fill = if in_bar && message != WM_CTLCOLORLISTBOX {
+                palette.bar_control
+            } else {
+                palette.card_control
+            };
+            unsafe {
+                SetTextColor(wparam as HDC, palette.text.colorref());
+                SetBkColor(wparam as HDC, fill.colorref());
+                SetDCBrushColor(wparam as HDC, fill.colorref());
+                return GetStockObject(DC_BRUSH) as isize;
+            }
+        }
         WM_HSCROLL if lparam as HWND == state[Id::Progress] => {
             if matches!(
                 wparam as u16 as u32,
@@ -1362,6 +1672,170 @@ fn get_text(window: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use paint::tests::{references, Bitmap};
+    use windows_sys::Win32::{
+        Graphics::{
+            Dwm::{DwmGetWindowAttribute, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE},
+            Gdi::{GetObjectW, GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT, LOGFONTW},
+        },
+        UI::HiDpi::{AdjustWindowRectExForDpi, GetAwarenessFromDpiAwarenessContext},
+        UI::HiDpi::{GetWindowDpiAwarenessContext, DPI_AWARENESS_PER_MONITOR_AWARE},
+    };
+
+    /// What the window draws behind its controls.
+    fn surface(ui: &Ui) -> Bitmap {
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(ui.state.window, &mut client) };
+        let bitmap = Bitmap::new(client.right, client.bottom);
+        unsafe { SendMessageW(ui.state.window, WM_PRINTCLIENT, bitmap.hdc as usize, 0) };
+        bitmap
+    }
+
+    #[test]
+    fn transparency_off_uses_solid_background() {
+        let ui = Ui::open(|_| {}).unwrap();
+        ui.state.apply_settings(Settings {
+            transparency: false,
+            high_contrast: false,
+        });
+        let mut backdrop = 0;
+        unsafe {
+            DwmGetWindowAttribute(
+                ui.state.window,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&mut backdrop as *mut i32).cast(),
+                4,
+            )
+        };
+        assert_eq!(backdrop, DWMSBT_NONE);
+        let card = ui.state.surfaces.get()[0];
+        let bitmap = surface(&ui);
+        assert_eq!(bitmap.pixel(0, 0), 0xff05080a);
+        assert_eq!(bitmap.pixel(card.left + 2, card.bottom - 40), 0xff0b1519);
+
+        // The stale setting above is replaced by the real one.
+        let current = Settings::read();
+        ui.state.settings.set(Settings {
+            transparency: !current.transparency,
+            ..current
+        });
+        unsafe { SendMessageW(ui.state.window, WM_SETTINGCHANGE, 0, 0) };
+        assert_eq!(ui.state.settings.get(), current);
+    }
+
+    #[test]
+    fn high_contrast_uses_opaque_system_colours() {
+        let ui = Ui::open(|_| {}).unwrap();
+        ui.state.apply_settings(Settings {
+            transparency: true,
+            high_contrast: true,
+        });
+        let system = |index| unsafe { GetSysColor(index) };
+        let opaque = 0xff000000 | system(COLOR_WINDOW).swap_bytes() >> 8;
+        let card = ui.state.surfaces.get()[0];
+        let bitmap = surface(&ui);
+        assert_eq!(bitmap.pixel(0, 0), opaque);
+        assert_eq!(bitmap.pixel(card.left + 2, card.bottom - 40), opaque);
+        let text = unsafe { SendMessageW(ui.state[Id::Queue], LVM_GETTEXTCOLOR, 0, 0) };
+        assert_eq!(text as u32, system(COLOR_WINDOWTEXT));
+    }
+
+    #[test]
+    fn dpi_change_rescales_layout() {
+        let ui = Ui::open(|_| {}).unwrap();
+        for (dpi, input_left, input_top, font_height, min_width) in
+            [(96, 20, 34, -13, 930), (144, 30, 51, -20, 1395)]
+        {
+            let suggested = RECT {
+                left: 10,
+                top: 20,
+                right: 10 + 1100 * dpi / 96,
+                bottom: 20 + 700 * dpi / 96,
+            };
+            let mut window: RECT = unsafe { std::mem::zeroed() };
+            let mut font: LOGFONTW = unsafe { std::mem::zeroed() };
+            let mut limits: MINMAXINFO = unsafe { std::mem::zeroed() };
+            unsafe {
+                SendMessageW(
+                    ui.state.window,
+                    WM_DPICHANGED,
+                    (dpi << 16 | dpi) as usize,
+                    &suggested as *const _ as isize,
+                );
+                GetWindowRect(ui.state.window, &mut window);
+                let handle = SendMessageW(ui.state[Id::Input], WM_GETFONT, 0, 0);
+                let size = size_of::<LOGFONTW>() as i32;
+                GetObjectW(handle as _, size, (&mut font as *mut LOGFONTW).cast());
+                SendMessageW(
+                    ui.state.window,
+                    WM_GETMINMAXINFO,
+                    0,
+                    &mut limits as *mut _ as isize,
+                );
+            }
+            assert_eq!(
+                (window.left, window.top, window.right, window.bottom),
+                (
+                    suggested.left,
+                    suggested.top,
+                    suggested.right,
+                    suggested.bottom
+                )
+            );
+            let mut input: RECT = unsafe { std::mem::zeroed() };
+            unsafe {
+                GetWindowRect(ui.state[Id::Input], &mut input);
+                MapWindowPoints(
+                    null_mut(),
+                    ui.state.window,
+                    (&mut input as *mut RECT).cast(),
+                    2,
+                );
+            }
+            assert_eq!((input.left, input.top), (input_left, input_top));
+            assert_eq!(font.lfHeight, font_height);
+            assert_eq!(limits.ptMinTrackSize.x, min_width);
+        }
+    }
+
+    #[test]
+    fn manifest_gives_new_common_controls_and_per_monitor_dpi() {
+        let ui = Ui::open(|_| {}).unwrap();
+        // Common Controls before version 6 have no cue banners.
+        let mut cue = [0u16; 8];
+        unsafe {
+            SendMessageW(
+                ui.state[Id::TracksSearch],
+                EM_GETCUEBANNER,
+                cue.as_mut_ptr() as usize,
+                cue.len() as isize,
+            );
+            assert_eq!(
+                GetAwarenessFromDpiAwarenessContext(GetWindowDpiAwarenessContext(ui.state.window)),
+                DPI_AWARENESS_PER_MONITOR_AWARE
+            );
+        }
+        assert_eq!(&cue[..6], &wide("Search")[..6]);
+    }
+
+    #[test]
+    fn closing_the_window_frees_fonts_and_direct2d() {
+        let ui = Ui::open(|_| {}).unwrap();
+        surface(&ui);
+        let font = ui.state.font.borrow().0;
+        let factories = ui.state.painter.factories();
+        let exists = || {
+            let mut info: LOGFONTW = unsafe { std::mem::zeroed() };
+            let size = size_of::<LOGFONTW>() as i32;
+            unsafe { GetObjectW(font, size, (&mut info as *mut LOGFONTW).cast()) != 0 }
+        };
+        assert!(exists());
+        drop(ui);
+        assert!(!exists());
+        // Every target, brush, geometry and text format holds a reference to its factory.
+        assert_eq!(references(&factories.0), 1);
+        assert_eq!(references(&factories.1), 1);
+    }
 
     #[test]
     fn volume_slider_renders_saved_position_and_sends_user_changes() {
@@ -1593,8 +2067,11 @@ mod tests {
             right: MIN_CLIENT_WIDTH,
             bottom: MIN_CLIENT_HEIGHT,
         };
+        let dpi = ui.state.painter.dpi();
+        frame.right = scale(frame.right, dpi);
+        frame.bottom = scale(frame.bottom, dpi);
         unsafe {
-            AdjustWindowRect(&mut frame, WS_OVERLAPPEDWINDOW, 0);
+            AdjustWindowRectExForDpi(&mut frame, WS_OVERLAPPEDWINDOW, 0, 0, dpi);
             MoveWindow(
                 ui.state.window,
                 0,
@@ -1611,7 +2088,7 @@ mod tests {
             rect
         };
         let status = rect(Id::Status);
-        assert!(status.bottom - status.top >= 34);
+        assert!(status.bottom - status.top >= scale(34, dpi));
         let ids = [
             Id::AddOpening,
             Id::MoveOpeningDown,

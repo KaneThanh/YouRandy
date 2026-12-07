@@ -1,0 +1,202 @@
+use std::ptr::null_mut;
+
+use windows_sys::{
+    core::w,
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Dwm::{
+                DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE,
+                DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            },
+            Gdi::{GetSysColor, COLOR_WINDOW, COLOR_WINDOWTEXT},
+        },
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        UI::{
+            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
+            Controls::MARGINS,
+            WindowsAndMessaging::{SystemParametersInfoW, SPI_GETHIGHCONTRAST},
+        },
+    },
+};
+
+/// An sRGB colour with straight alpha.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Color {
+    pub rgb: u32,
+    pub alpha: f32,
+}
+
+impl Color {
+    const fn new(rgb: u32, alpha: f32) -> Self {
+        Self { rgb, alpha }
+    }
+
+    /// A GDI COLORREF, which has no alpha.
+    pub fn colorref(self) -> u32 {
+        self.rgb.swap_bytes() >> 8
+    }
+
+    fn system(index: i32) -> Self {
+        Self::new(unsafe { GetSysColor(index) }.swap_bytes() >> 8, 1.0)
+    }
+}
+
+pub const BG_BASE: Color = Color::new(0x05080A, 1.0);
+/// Over the acrylic backdrop.
+pub const BG_TINT: Color = Color::new(0x05080A, 0.72);
+pub const GLASS_CARD: Color = Color::new(0x0E1A1F, 0.78);
+/// Behind native controls, and every card without a backdrop.
+pub const CARD_OPAQUE: Color = Color::new(0x0B1519, 1.0);
+pub const GLASS_BAR: Color = Color::new(0x10222A, 0.84);
+/// `GLASS_BAR` over `BG_BASE`, behind native controls in the bar.
+pub const BAR_OPAQUE: Color = Color::new(0x0E1E25, 1.0);
+pub const GLASS_HIGHLIGHT: Color = Color::new(0xFFFFFF, 0.10);
+pub const BAR_HIGHLIGHT: Color = Color::new(0xFFFFFF, 0.12);
+pub const GLASS_HOVER: Color = Color::new(0x22D3EE, 0.08);
+pub const GLASS_SELECTED: Color = Color::new(0x22D3EE, 0.16);
+pub const ACCENT: Color = Color::new(0x22D3EE, 1.0);
+pub const ACCENT_STRONG: Color = Color::new(0x67E8F9, 1.0);
+pub const ACCENT_GLOW: Color = Color::new(0x22D3EE, 0.35);
+pub const TEXT_PRIMARY: Color = Color::new(0xE6FBFF, 1.0);
+pub const TEXT_SECONDARY: Color = Color::new(0x8FA9B0, 1.0);
+pub const TEXT_DISABLED: Color = Color::new(0x4A5E64, 1.0);
+pub const DANGER: Color = Color::new(0xFF6B81, 1.0);
+
+// Sizes are in 96-DPI units; see `scale`.
+pub const RADIUS_CARD: i32 = 14;
+pub const RADIUS_BAR: i32 = 18;
+pub const RADIUS_CONTROL: i32 = 10;
+pub const FONT_BODY: i32 = 13;
+
+pub fn scale(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48).div_euclid(96)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Backdrop {
+    Acrylic,
+    Solid,
+}
+
+/// The Windows settings that decide how the window is drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Settings {
+    pub transparency: bool,
+    pub high_contrast: bool,
+}
+
+impl Settings {
+    pub fn read() -> Self {
+        let mut transparency = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        let mut contrast: HIGHCONTRASTW = unsafe { std::mem::zeroed() };
+        contrast.cbSize = size_of::<HIGHCONTRASTW>() as u32;
+        unsafe {
+            let found = RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                w!("EnableTransparency"),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut transparency as *mut u32).cast(),
+                &mut size,
+            ) == 0;
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                contrast.cbSize,
+                (&mut contrast as *mut HIGHCONTRASTW).cast(),
+                0,
+            );
+            Self {
+                // Windows turns the effects on when the value is missing.
+                transparency: !found || transparency != 0,
+                high_contrast: contrast.dwFlags & HCF_HIGHCONTRASTON != 0,
+            }
+        }
+    }
+}
+
+/// Styles the frame, and puts the acrylic backdrop behind the client area when Windows allows it.
+pub fn apply_backdrop(window: HWND, settings: Settings) -> Backdrop {
+    let set = |attribute: DWMWINDOWATTRIBUTE, value: i32| unsafe {
+        DwmSetWindowAttribute(
+            window,
+            attribute as u32,
+            (&value as *const i32).cast(),
+            size_of::<i32>() as u32,
+        ) >= 0
+    };
+    let extend = |margin| unsafe {
+        let margins = MARGINS {
+            cxLeftWidth: margin,
+            cxRightWidth: margin,
+            cyTopHeight: margin,
+            cyBottomHeight: margin,
+        };
+        DwmExtendFrameIntoClientArea(window, &margins) >= 0
+    };
+    set(
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (!settings.high_contrast).into(),
+    );
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    if settings.transparency
+        && !settings.high_contrast
+        && set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW)
+        && extend(-1)
+    {
+        return Backdrop::Acrylic;
+    }
+    set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+    extend(0);
+    Backdrop::Solid
+}
+
+/// The colours that depend on the backdrop and on high contrast.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Palette {
+    pub window: Color,
+    pub card: Color,
+    pub card_highlight: Color,
+    pub bar: Color,
+    pub bar_highlight: Color,
+    /// Opaque fills behind native controls on a card and in the bar.
+    pub card_control: Color,
+    pub bar_control: Color,
+    pub text: Color,
+    pub text_secondary: Color,
+}
+
+impl Palette {
+    pub fn new(backdrop: Backdrop, high_contrast: bool) -> Self {
+        if high_contrast {
+            let window = Color::system(COLOR_WINDOW);
+            let text = Color::system(COLOR_WINDOWTEXT);
+            return Self {
+                window,
+                card: window,
+                card_highlight: text,
+                bar: window,
+                bar_highlight: text,
+                card_control: window,
+                bar_control: window,
+                text,
+                text_secondary: text,
+            };
+        }
+        let acrylic = backdrop == Backdrop::Acrylic;
+        Self {
+            window: if acrylic { BG_TINT } else { BG_BASE },
+            card: if acrylic { GLASS_CARD } else { CARD_OPAQUE },
+            card_highlight: GLASS_HIGHLIGHT,
+            bar: if acrylic { GLASS_BAR } else { BAR_OPAQUE },
+            bar_highlight: BAR_HIGHLIGHT,
+            card_control: CARD_OPAQUE,
+            bar_control: BAR_OPAQUE,
+            text: TEXT_PRIMARY,
+            text_secondary: TEXT_SECONDARY,
+        }
+    }
+}

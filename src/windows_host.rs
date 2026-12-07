@@ -51,18 +51,37 @@ use windows_sys::{
             },
             WindowsAndMessaging::{
                 AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, DefWindowProcW,
-                DestroyMenu, FindWindowW, GetCursorPos, GetWindowLongPtrW,
-                GetWindowThreadProcessId, KillTimer, LoadIconW, RegisterClassW,
+                DestroyMenu, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
+                GetWindowThreadProcessId, KillTimer, LoadImageW, RegisterClassW,
                 RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-                TrackPopupMenu, GWLP_USERDATA, IDI_APPLICATION, MF_BYCOMMAND, MF_GRAYED,
-                MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE,
-                WM_CONTEXTMENU, WM_NULL, WM_TIMER, WNDCLASSW,
+                TrackPopupMenu, GWLP_USERDATA, IMAGE_ICON, LR_SHARED, MF_BYCOMMAND, MF_GRAYED,
+                MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WM_TIMER, WNDCLASSW,
             },
         },
     },
 };
 
 pub type HostError = Error;
+
+/// The number of the icon that build.rs embeds from assets/yourandy.ico.
+const APP_ICON: usize = 1;
+
+/// The icon of the app at `size` pixels, from the images in yourandy.exe. Windows owns it, and it
+/// stays valid for the whole run. Null when the file has no icon, as in a build without one.
+pub fn app_icon(size: i32) -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        LoadImageW(
+            module,
+            APP_ICON as *const u16,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_SHARED,
+        ) as _
+    }
+}
 const WM_WAKE: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_REOPEN: u32 = WM_APP + 3;
@@ -392,7 +411,7 @@ impl Tray {
         icon.uID = TRAY_ICON;
         icon.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         icon.uCallbackMessage = WM_TRAY;
-        icon.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+        icon.hIcon = app_icon(unsafe { GetSystemMetrics(SM_CXSMICON) });
         icon.Anonymous.uVersion = NOTIFYICON_VERSION_4;
         let tooltip = wide("YouRandy");
         icon.szTip[..tooltip.len()].copy_from_slice(&tooltip);

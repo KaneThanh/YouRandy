@@ -20,7 +20,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::*,
-            HiDpi::AdjustWindowRectExForDpi,
+            HiDpi::{AdjustWindowRectExForDpi, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{
                 EnableWindow, GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_TAB,
             },
@@ -42,7 +42,7 @@ use crate::{
     catalog::{parse_playlist, TrackId, VideoId},
     recordings::parse_video,
     store::SavedPlaylist,
-    windows_host::{wide, HostError},
+    windows_host::{app_icon, wide, HostError},
 };
 
 const WINDOW_CLASS: PCWSTR = w!("YouRandy.PlaylistWindow");
@@ -422,6 +422,7 @@ impl Ui {
         DIALOG.set(window);
         state.style_controls();
         state.set_font();
+        state.set_icons();
         state.place_window();
         state.layout();
         let mut ui = Self { state };
@@ -876,6 +877,22 @@ impl WindowState {
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
         };
+    }
+
+    /// Gives the title bar and the taskbar the images of the size that this DPI asks for.
+    fn set_icons(&self) {
+        let dpi = self.painter.dpi();
+        for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+            let size = unsafe { GetSystemMetricsForDpi(metric, dpi) };
+            unsafe {
+                SendMessageW(
+                    self.window,
+                    WM_SETICON,
+                    kind as usize,
+                    app_icon(size) as isize,
+                )
+            };
+        }
     }
 
     fn set_font(&self) {
@@ -1393,7 +1410,7 @@ fn register_class() -> Result<(), HostError> {
     class.lpszClassName = WINDOW_CLASS;
     class.lpfnWndProc = Some(window_proc);
     class.hCursor = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
-    class.hIcon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
+    class.hIcon = app_icon(unsafe { GetSystemMetrics(SM_CXICON) });
     if unsafe { RegisterClassW(&class) } == 0
         && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS
     {
@@ -1810,6 +1827,7 @@ unsafe extern "system" fn window_proc(
             // On failure the window keeps the old scale, which is still usable.
             if state.painter.set_dpi(wparam as u16 as u32).is_ok() {
                 state.set_font();
+                state.set_icons();
             }
             unsafe {
                 SetWindowPos(
@@ -2720,6 +2738,20 @@ mod tests {
         assert_eq!(name, "Opening · 12");
         assert!(wider > width);
         assert_eq!(tab(0), ("Opening".into(), width));
+    }
+
+    #[test]
+    fn the_window_and_the_tray_wear_the_app_icon() {
+        use crate::windows_host::app_icon;
+        for size in [16, 24, 32, 48, 256] {
+            assert!(!app_icon(size).is_null(), "no image of {size} pixels");
+        }
+        let ui = Ui::open(|_| {}).unwrap();
+        for kind in [ICON_SMALL, ICON_BIG] {
+            let icon = unsafe { SendMessageW(ui.state.window, WM_GETICON, kind as usize, 0) };
+            assert_ne!(icon, 0, "kind {kind}");
+        }
+        assert_ne!(unsafe { GetClassLongPtrW(ui.state.window, GCLP_HICON) }, 0);
     }
 
     #[test]

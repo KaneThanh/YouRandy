@@ -350,6 +350,7 @@ impl Ui {
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
             queue_total: Cell::new(0),
+            playing: Cell::new(false),
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
             searching: Cell::new(false),
@@ -535,6 +536,7 @@ impl Ui {
         state.queue_total.set(model.queue_total);
         state.unavailable_count.set(model.unavailable.len);
         state.name_queue();
+        state.playing.set(model.playing);
         if state.queue_cursor.replace(model.queue_cursor) != model.queue_cursor {
             if let Some(cursor) = model
                 .queue_cursor
@@ -543,6 +545,7 @@ impl Ui {
                 unsafe { SendMessageW(state[Id::Queue], LVM_ENSUREVISIBLE, cursor, 0) };
             }
         }
+        state.refresh_hover();
 
         let title = if model.title.is_empty() {
             "No track selected"
@@ -770,6 +773,7 @@ struct WindowState {
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
     queue_total: Cell<usize>,
+    playing: Cell<bool>,
     unavailable_count: Cell<usize>,
     /// Whether the unavailable list is expanded over the play queue.
     expanded: Cell<bool>,

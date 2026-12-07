@@ -11,7 +11,7 @@ use yourandy::{
     recordings::Recordings,
     source::SourceError,
     store::{Checkpoint, Store},
-    ui::UiAction,
+    ui::{PlaylistRow, PlaylistState, TrackRow, UiAction},
     windows_host::MediaCommand,
 };
 
@@ -1589,4 +1589,209 @@ fn open_on_youtube_disabled_without_video() {
     assert!(desktop.view().can_favourite);
     assert!(!desktop.view().can_open_youtube);
     assert!(action(&mut desktop, UiAction::OpenOnYouTube, Instant::now()).is_empty());
+}
+
+fn row(number: usize, title: &str, listens: u64) -> Option<TrackRow> {
+    Some(TrackRow {
+        number,
+        title: title.into(),
+        listens: Some(listens),
+    })
+}
+
+#[test]
+fn playlist_rows_carry_name_selection_count_and_every_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, five, _) = five_tracks(directory.path(), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(1), now);
+    let reading = import(action(
+        &mut desktop,
+        UiAction::Import("PLreading\nPLqueued\nPLcancelled\nhttps://invalid.example".into()),
+        now,
+    ));
+    desktop.dispatch(
+        DesktopEvent::Progress {
+            attempt: reading.0,
+            row: reading.1,
+            read: 40,
+        },
+        now,
+    );
+    action(&mut desktop, UiAction::CancelImport(4), now);
+    action(&mut desktop, UiAction::TogglePlaylist(five), now);
+
+    let expected = |name: &str, selected, count, state| PlaylistRow {
+        name: name.into(),
+        favourites: name == "Favourites",
+        selected,
+        count,
+        state,
+    };
+    let ready = |unavailable| PlaylistState::Ready { unavailable };
+    let view = desktop.view();
+    assert_eq!(view.playlists.len(), view.playlist_rows.len());
+    assert_eq!(
+        *view.playlist_rows,
+        [
+            expected("Favourites", false, Some(1), ready(0)),
+            expected("Test playlist", false, Some(5), ready(0)),
+            expected("PLreading", true, None, PlaylistState::Reading(40)),
+            expected("PLqueued", true, None, PlaylistState::Queued),
+            expected("PLcancelled", true, None, PlaylistState::Cancelled),
+            expected(
+                "Line 4",
+                true,
+                None,
+                PlaylistState::Failed("Enter a YouTube playlist link or ID.".into())
+            ),
+        ]
+    );
+
+    let mut finished = listing(reading.2.clone(), vec![track(youtube('F'), "Song F")]);
+    finished.title = "Renamed".into();
+    finished.unavailable = 3;
+    finish(&mut desktop, reading, Ok(finished), now);
+    action(&mut desktop, UiAction::TogglePlaylist(0), now);
+    let view = desktop.view();
+    assert_eq!(
+        view.playlist_rows[0],
+        expected("Favourites", true, Some(1), ready(0))
+    );
+    assert_eq!(
+        view.playlist_rows[2],
+        expected("Renamed", true, Some(1), ready(3))
+    );
+}
+
+#[test]
+fn track_and_queue_rows_keep_their_unfiltered_number_and_count_listens() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, _) = five_tracks(directory.path(), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(3), now);
+    // D opens the queue, then B.
+    action(&mut desktop, UiAction::AddOpening(3), now);
+    action(&mut desktop, UiAction::AddOpening(1), now);
+    let attempt = fetching(&action(&mut desktop, UiAction::Shuffle, now), video('D'));
+    let view = desktop.view();
+    assert_eq!((view.track_row)(3), row(4, "Song D", 0));
+    assert_eq!((view.track_row)(5), None);
+    assert_eq!(view.queue.get(0).unwrap(), "▶ Song D");
+    assert_eq!((view.queue_row)(0), row(1, "Song D", 0));
+    assert_eq!((view.queue_row)(1), row(2, "Song B", 0));
+    assert_eq!((view.queue_row)(5), None);
+    assert_eq!(view.queue_total, 5);
+
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('D'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    action(&mut desktop, UiAction::Next, now + Duration::from_secs(6));
+    // Rows are read when asked for, so the view made before the listen counts it too.
+    assert_eq!((view.queue_row)(0), row(1, "Song D", 1));
+
+    action(&mut desktop, UiAction::SearchTracks("song d".into()), now);
+    action(&mut desktop, UiAction::SearchQueue("song b".into()), now);
+    let view = desktop.view();
+    assert_eq!((view.track_row)(0), row(4, "Song D", 1));
+    assert_eq!((view.track_row)(1), None);
+    assert_eq!((view.queue_row)(0), row(2, "Song B", 0));
+    assert_eq!((view.queue_row)(1), None);
+    assert_eq!(view.queue_total, 5);
+}
+
+#[test]
+fn row_listens_are_unknown_when_the_store_cannot_be_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let (desktop, _, _) = five_tracks(directory.path(), Instant::now());
+    let view = desktop.view();
+    rusqlite::Connection::open(directory.path().join("favourites.sqlite3"))
+        .unwrap()
+        .execute_batch("ALTER TABLE tracks RENAME COLUMN heard_count TO gone")
+        .unwrap();
+    assert_eq!(
+        (view.track_row)(0),
+        Some(TrackRow {
+            number: 1,
+            title: "Song A".into(),
+            listens: None,
+        })
+    );
+}
+
+#[test]
+fn subtitle_names_the_playlist_of_the_current_track_and_its_queue_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("subtitle.sqlite3");
+    let open = || Desktop::new(Store::open(&database).unwrap(), Recordings::default()).unwrap();
+    let now = Instant::now();
+    let mut desktop = open();
+    assert_eq!(desktop.view().subtitle, "");
+
+    let one = import(action(&mut desktop, UiAction::Import("PLone".into()), now));
+    let mut chill = listing(
+        one.2.clone(),
+        vec![track(youtube('A'), "A"), track(youtube('B'), "B")],
+    );
+    chill.title = "Chill evenings".into();
+    finish(&mut desktop, one, Ok(chill), now);
+    assert_eq!(desktop.view().subtitle, "", "nothing plays yet");
+    action(&mut desktop, UiAction::Shuffle, now);
+    assert_eq!(desktop.view().subtitle, "Chill evenings · 1 of 2");
+    next(&mut desktop, now);
+    assert_eq!(desktop.view().subtitle, "Chill evenings · 2 of 2");
+
+    // B is in both playlists and keeps the first one's name; C is only in the second.
+    let two = import(action(&mut desktop, UiAction::Import("PLtwo".into()), now));
+    let mut road = listing(
+        two.2.clone(),
+        vec![track(youtube('B'), "B"), track(youtube('C'), "C")],
+    );
+    road.title = "Road trip".into();
+    finish(&mut desktop, two, Ok(road), now);
+    action(&mut desktop, UiAction::AddOpening(1), now);
+    action(&mut desktop, UiAction::AddOpening(2), now);
+    action(&mut desktop, UiAction::Shuffle, now);
+    assert_eq!(desktop.view().subtitle, "Chill evenings · 1 of 3");
+    next(&mut desktop, now);
+    assert_eq!(desktop.view().subtitle, "Road trip · 2 of 3");
+    // The position ignores the search.
+    action(&mut desktop, UiAction::SearchQueue("c".into()), now);
+    assert_eq!(desktop.view().subtitle, "Road trip · 2 of 3");
+    drop(desktop);
+
+    let mut desktop = open();
+    assert_eq!(desktop.view().subtitle, "", "a saved queue is not playing");
+    action(&mut desktop, UiAction::Resume, now);
+    assert_eq!(desktop.view().subtitle, "Road trip · 2 of 3");
+    // A new import of the playing playlist can rename it or drop the track.
+    let two = import(action(&mut desktop, UiAction::Import("PLtwo".into()), now));
+    let dropped = listing(two.2.clone(), vec![track(youtube('B'), "B")]);
+    finish(&mut desktop, two, Ok(dropped), now);
+    assert_eq!(desktop.view().subtitle, "2 of 3");
+}
+
+#[test]
+fn subtitle_follows_the_heart_when_favourites_is_playing() {
+    let directory = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, five, _) = five_tracks(directory.path(), now);
+    action(&mut desktop, UiAction::ToggleFavouriteTrack(0), now);
+    action(&mut desktop, UiAction::TogglePlaylist(five), now);
+    action(&mut desktop, UiAction::TogglePlaylist(0), now);
+    action(&mut desktop, UiAction::Shuffle, now);
+    assert_eq!(desktop.view().subtitle, "Favourites · 1 of 1");
+    action(&mut desktop, UiAction::ToggleFavourite, now);
+    assert_eq!(desktop.view().subtitle, "1 of 1");
+    action(&mut desktop, UiAction::ToggleFavourite, now);
+    assert_eq!(desktop.view().subtitle, "Favourites · 1 of 1");
 }

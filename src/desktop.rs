@@ -30,7 +30,7 @@ use crate::{
     spotify::SpotifyCatalog,
     spotify_auth::SpotifyAuth,
     store::{SavedPlaylist, SessionSnapshot, Store, StoreError},
-    ui::{Rows, Ui, UiAction, ViewState},
+    ui::{self, PlaylistState, Rows, TrackRow, Ui, UiAction, ViewState},
     windows_host::{MediaCommand, SingleInstance, TrayCommand, WindowsHost},
 };
 
@@ -299,6 +299,8 @@ pub struct Desktop {
     importing: Option<(u64, usize, Instant)>,
     last_attempt: u64,
     active_title: String,
+    /// Session playlist the current track comes from, if its name is known.
+    active_playlist: Option<String>,
     status: String,
     save_error: Option<String>,
     exiting: bool,
@@ -348,6 +350,7 @@ impl Desktop {
             importing: None,
             last_attempt: 0,
             active_title: String::new(),
+            active_playlist: None,
             status: String::new(),
             save_error: None,
             exiting: false,
@@ -785,6 +788,27 @@ impl Desktop {
         session.entries.get(session.cursor).map(|entry| &entry.id)
     }
 
+    fn refresh_active_playlist(&mut self) {
+        self.active_playlist =
+            self.snapshot()
+                .zip(self.current_track())
+                .and_then(|(session, track)| {
+                    let store = self.store.borrow();
+                    store.playlist_name(&session.playlists, track).ok()?
+                });
+    }
+
+    fn subtitle(&self) -> String {
+        let Some(session) = self.snapshot().filter(|s| s.cursor < s.entries.len()) else {
+            return String::new();
+        };
+        let position = format!("{} of {}", session.cursor + 1, session.entries.len());
+        match &self.active_playlist {
+            Some(name) => format!("{name} · {position}"),
+            None => position,
+        }
+    }
+
     fn current_video(&self) -> Option<VideoId> {
         let track = self.current_track()?;
         self.recordings.video(track, &self.store.borrow())
@@ -807,6 +831,7 @@ impl Desktop {
             Ok(_) => {}
             Err(error) => self.status = format!("Could not save the favourite. {error}"),
         }
+        self.refresh_active_playlist();
     }
 
     fn is_import(&self, attempt: u64, row: usize) -> bool {
@@ -856,6 +881,7 @@ impl Desktop {
         });
         playlist.state = result.unwrap_or_else(ImportState::Failed);
         self.refresh_tracks();
+        self.refresh_active_playlist();
     }
 
     fn refresh_selection(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
@@ -1127,6 +1153,7 @@ impl Desktop {
                 .queue_cursor
                 .and_then(|index| self.queue.get(index))
                 .map_or_else(String::new, |track| track_title(&self.store, track));
+            self.refresh_active_playlist();
             self.dirty = true;
         }
     }
@@ -1389,14 +1416,10 @@ impl Desktop {
     }
 
     pub fn view(&self) -> ViewState {
-        let hearted: Rc<HashSet<TrackId>> = Rc::new(
-            self.store
-                .borrow()
-                .favourites()
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-        );
+        let favourites = self.store.borrow().favourites().ok();
+        let favourite_count = favourites.as_ref().map(Vec::len);
+        let hearted: Rc<HashSet<TrackId>> =
+            Rc::new(favourites.unwrap_or_default().into_iter().collect());
         let labels: Vec<_> = self
             .playlists
             .iter()
@@ -1420,6 +1443,39 @@ impl Desktop {
                     ImportState::Cancelled => "Cancelled".into(),
                 };
                 format!("{selection} · {} · {state}", row.label)
+            })
+            .collect();
+        let playlist_rows = self
+            .playlists
+            .iter()
+            .map(|row| {
+                let favourites = row.id == Some(PlaylistId::Favourites);
+                let (count, state) = match &row.state {
+                    ImportState::Queued => (None, PlaylistState::Queued),
+                    ImportState::Reading(read) => (None, PlaylistState::Reading(*read)),
+                    ImportState::Ready {
+                        available,
+                        unavailable,
+                    } => (
+                        Some(*available),
+                        PlaylistState::Ready {
+                            unavailable: *unavailable,
+                        },
+                    ),
+                    ImportState::Failed(reason) => (None, PlaylistState::Failed(reason.clone())),
+                    ImportState::Cancelled => (None, PlaylistState::Cancelled),
+                };
+                ui::PlaylistRow {
+                    name: if favourites {
+                        "Favourites".into()
+                    } else {
+                        row.label.clone()
+                    },
+                    favourites,
+                    selected: row.selected,
+                    count: if favourites { favourite_count } else { count },
+                    state,
+                }
             })
             .collect();
         let (recordings, recording_keys) = self.review_rows();
@@ -1484,6 +1540,11 @@ impl Desktop {
             favourite: self.current_track().is_some_and(|id| hearted.contains(id)),
             can_favourite: self.current_track().is_some(),
             can_open_youtube: self.current_video().is_some(),
+            playlist_rows: Rc::new(playlist_rows),
+            track_row: track_rows(&self.store, &self.tracks, &self.track_filter.rows),
+            queue_row: track_rows(&self.store, &self.queue, &self.queue_filter.rows),
+            queue_total: self.queue.len(),
+            subtitle: self.subtitle(),
         }
     }
 
@@ -1562,6 +1623,26 @@ fn title_rows(
                     title
                 }
             })
+    })
+}
+
+/// Details of each visible row of `ids`, limited to `rows` when a search is active.
+fn track_rows(
+    store: &Titles,
+    ids: &Rc<Vec<TrackId>>,
+    rows: &Option<Rc<Vec<usize>>>,
+) -> Rc<dyn Fn(usize) -> Option<TrackRow>> {
+    let (store, ids, rows) = (store.clone(), ids.clone(), rows.clone());
+    Rc::new(move |row| {
+        let index = rows
+            .as_ref()
+            .map_or(Some(row), |rows| rows.get(row).copied())?;
+        let id = ids.get(index)?;
+        Some(TrackRow {
+            number: index + 1,
+            title: track_title(&store, id),
+            listens: store.borrow().heard_count(id).ok().flatten(),
+        })
     })
 }
 

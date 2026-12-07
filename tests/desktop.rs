@@ -680,10 +680,6 @@ fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), 
 fn status_tells_errors_from_information_until_dismissed() {
     let (_directory, mut desktop) = numbered_queue(3);
     let now = Instant::now();
-    let status = |desktop: &Desktop| {
-        let view = desktop.view();
-        (view.status, view.status_error)
-    };
     action(&mut desktop, UiAction::RecallLinks, now);
     let none_saved = "No saved playlist links yet.".to_string();
     assert_eq!(status(&desktop), (none_saved.clone(), false));
@@ -705,6 +701,142 @@ fn status_tells_errors_from_information_until_dismissed() {
     assert!(text.contains("offline") && error, "{text}");
     assert!(desktop.view().can_retry_playback);
     action(&mut desktop, UiAction::RetryPlayback, now);
+    // Nobody dismissed the earlier information.
+    assert_status(&desktop, "gone", false);
+}
+
+/// The status text and whether it is an error.
+fn status(desktop: &Desktop) -> (String, bool) {
+    let view = desktop.view();
+    (view.status, view.status_error)
+}
+
+fn assert_status(desktop: &Desktop, text: &str, error: bool) {
+    let shown = status(desktop);
+    assert!(shown.0.contains(text) && shown.1 == error, "{shown:?}");
+}
+
+fn dismiss(desktop: &mut Desktop, now: Instant) {
+    let (text, _) = status(desktop);
+    action(desktop, UiAction::DismissStatus(text), now);
+}
+
+/// Makes the store refuse `change`, such as "INSERT ON favourites", until the trigger is dropped.
+fn refuse(directory: &tempfile::TempDir, change: &str, reason: &str) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(directory.path().join("cache.sqlite3")).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER refuse BEFORE {change} BEGIN SELECT RAISE(ABORT, '{reason}'); END;"
+    ))
+    .unwrap();
+    db
+}
+
+fn offline(desktop: &mut Desktop, attempt: u64, index: usize, now: Instant) {
+    let result = Err(SourceError::Network("offline".into()));
+    fetched(desktop, attempt, numbered(index), result, now);
+    assert!(desktop.view().can_retry_playback);
+}
+
+#[test]
+fn information_waits_behind_every_undismissed_error() {
+    let (directory, mut desktop) = numbered_queue(4);
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let db = refuse(&directory, "INSERT ON favourites", "favourite fixture");
+    action(&mut desktop, UiAction::ToggleFavourite, now);
+    assert_status(&desktop, "favourite fixture", true);
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+
+    // One event brings both an error and the information that playback moved on.
+    refuse(&directory, "INSERT ON unavailable_tracks", "list fixture");
+    let removed = Err(SourceError::Removed("gone".into()));
+    fetched(&mut desktop, attempt, numbered(0), removed, now);
+    assert_status(&desktop, "list fixture", true);
+    dismiss(&mut desktop, now);
+    assert_status(&desktop, "favourite fixture", true);
+    dismiss(&mut desktop, now);
+    assert_status(&desktop, "gone", false);
+    dismiss(&mut desktop, now);
+    assert_eq!(status(&desktop), (String::new(), false));
+}
+
+#[test]
+fn playback_error_stays_while_waiting_and_goes_when_playback_moves_on() {
+    let now = Instant::now();
+    for command in [
+        DesktopEvent::Action(UiAction::Next),
+        DesktopEvent::Media(MediaCommand::Next),
+    ] {
+        let (directory, mut desktop) = numbered_queue(4);
+        let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+        refuse(&directory, "INSERT ON favourites", "favourite fixture");
+        action(&mut desktop, UiAction::ToggleFavourite, now);
+        offline(&mut desktop, attempt, 0, now);
+        // Retry playback belongs to this text, and no other message may take its place.
+        assert_status(&desktop, "offline", true);
+        action(&mut desktop, UiAction::RecallLinks, now);
+        dismiss(&mut desktop, now);
+        assert_status(&desktop, "offline", true);
+
+        desktop.dispatch(command, now);
+        assert!(!desktop.view().can_retry_playback);
+        assert_status(&desktop, "favourite fixture", true);
+        dismiss(&mut desktop, now);
+        assert_status(&desktop, "No saved playlist links yet.", false);
+    }
+}
+
+#[test]
+fn save_error_goes_when_a_checkpoint_succeeds() {
+    let (directory, mut desktop) = numbered_queue(4);
+    let now = Instant::now();
+    action(&mut desktop, UiAction::Resume, now);
+    let db = refuse(&directory, "UPDATE ON sessions", "disk fixture");
+    next(&mut desktop, now);
+    assert_status(&desktop, "disk fixture", true);
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(5));
+    assert!(!desktop.view().can_retry_playback);
+    assert_eq!(status(&desktop), (String::new(), false));
+}
+
+#[test]
+fn retry_of_a_save_keeps_the_playback_error() {
+    let (directory, mut desktop) = numbered_queue(4);
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let db = refuse(&directory, "UPDATE ON sessions", "disk fixture");
+    offline(&mut desktop, attempt, 0, now);
+    assert_status(&desktop, "disk fixture", true);
+    db.execute_batch("DROP TRIGGER refuse").unwrap();
+    action(&mut desktop, UiAction::RetryPlayback, now);
+    assert!(desktop.view().can_retry_playback);
+    assert_status(&desktop, "offline", true);
+    action(&mut desktop, UiAction::RetryPlayback, now);
+    assert_eq!(status(&desktop), (String::new(), false));
+}
+
+#[test]
+fn invalid_queue_position_is_an_error_until_a_queue_starts() {
+    let (directory, mut desktop) = numbered_queue(4);
+    let now = Instant::now();
+    let db = rusqlite::Connection::open(directory.path().join("cache.sqlite3")).unwrap();
+    db.execute_batch("UPDATE sessions SET cursor = 99").unwrap();
+    action(&mut desktop, UiAction::Resume, now);
+    assert_status(&desktop, "Invalid saved queue position", true);
+    db.execute_batch("UPDATE sessions SET cursor = 0").unwrap();
+    action(&mut desktop, UiAction::Resume, now);
+    assert_eq!(status(&desktop), (String::new(), false));
+}
+
+#[test]
+fn queue_finished_is_not_shown_once_the_queue_plays_again() {
+    let (_directory, mut desktop) = numbered_queue(1);
+    let now = Instant::now();
+    action(&mut desktop, UiAction::Resume, now);
+    next(&mut desktop, now);
+    assert_status(&desktop, "Queue finished", false);
+    action(&mut desktop, UiAction::PlayQueueRow(0), now);
     assert_eq!(status(&desktop), (String::new(), false));
 }
 

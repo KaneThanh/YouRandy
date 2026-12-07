@@ -301,8 +301,8 @@ pub struct Desktop {
     active_title: String,
     /// Session playlist the current track comes from, if its name is known.
     active_playlist: Option<String>,
-    /// The last information (`Ok`) or error for the user.
-    status: Result<String, String>,
+    status: Status,
+    /// The last checkpoint failed; shown before every other message.
     save_error: Option<String>,
     exiting: bool,
     dirty: bool,
@@ -315,6 +315,47 @@ pub struct Desktop {
     streams: StreamCache,
     track_filter: Filter,
     queue_filter: Filter,
+}
+
+/// Messages for the user. Information never hides an error.
+#[derive(Default)]
+struct Status {
+    /// Only the newest, shown while there is no error.
+    information: String,
+    /// Why playback waits for Retry.
+    playback: Option<String>,
+    /// Why a queue did not start; resolved when one does.
+    queue: Option<String>,
+    /// Errors that only the user can dismiss, oldest first.
+    others: Vec<String>,
+}
+
+impl Status {
+    fn set(&mut self, message: Result<String, String>) {
+        match message {
+            Ok(text) => self.information = text,
+            Err(text) => {
+                self.others.retain(|other| *other != text);
+                self.others.push(text);
+            }
+        }
+    }
+
+    fn error(&self) -> Option<&String> {
+        let queue = self.queue.as_ref();
+        self.playback.as_ref().or(queue).or(self.others.last())
+    }
+
+    /// Keeps `playback`, whose toast holds the Retry button.
+    fn dismiss(&mut self, text: &str) {
+        if self.information == text {
+            self.information.clear();
+        } else if self.queue.as_deref() == Some(text) {
+            self.queue = None;
+        } else {
+            self.others.retain(|other| other != text);
+        }
+    }
 }
 
 impl Desktop {
@@ -352,7 +393,7 @@ impl Desktop {
             last_attempt: 0,
             active_title: String::new(),
             active_playlist: None,
-            status: Ok(String::new()),
+            status: Status::default(),
             save_error: None,
             exiting: false,
             dirty: true,
@@ -476,9 +517,9 @@ impl Desktop {
             }
             DesktopEvent::Connected { attempt, result } if self.connecting == Some(attempt) => {
                 self.connecting = None;
-                self.status = result.map(|_| {
+                self.status.set(result.map(|_| {
                     "Spotify connected. Retry any Spotify imports that need authorization.".into()
-                });
+                }));
             }
             DesktopEvent::Media(command) => {
                 let input = match command {
@@ -550,7 +591,8 @@ impl Desktop {
                     self.volume = percent;
                     effects.push(DesktopEffect::SetVolume(percent));
                     if let Err(error) = self.store.borrow().set_volume(percent) {
-                        self.status = Err(format!("Could not save volume. {error}"));
+                        self.status
+                            .set(Err(format!("Could not save volume. {error}")));
                     }
                 }
             }
@@ -572,12 +614,12 @@ impl Desktop {
                     links
                 }) {
                     Ok(links) if links.is_empty() => {
-                        self.status = Ok("No saved playlist links yet.".into())
+                        self.status.set(Ok("No saved playlist links yet.".into()))
                     }
                     Ok(links) => effects.push(DesktopEffect::ShowSavedLinks(links)),
-                    Err(error) => {
-                        self.status = Err(format!("Could not read saved playlist links. {error}"))
-                    }
+                    Err(error) => self
+                        .status
+                        .set(Err(format!("Could not read saved playlist links. {error}"))),
                 }
             }
             UiAction::Import(input) => {
@@ -619,7 +661,8 @@ impl Desktop {
                     }
                 }
                 if let Err(error) = self.store.borrow_mut().remember_playlists(&submitted) {
-                    self.status = Err(format!("Could not save playlist links. {error}"));
+                    self.status
+                        .set(Err(format!("Could not save playlist links. {error}")));
                 }
                 self.refresh_selection(now, effects);
                 self.start_import(now, effects);
@@ -730,7 +773,6 @@ impl Desktop {
                     .filter(|i| *i < self.queue.len())
                 {
                     self.cancel_replacement(now, effects);
-                    self.status = Ok(String::new());
                     if self.snapshot().is_some() {
                         self.update_session(Input::PlayAt(index), now, effects);
                     } else {
@@ -750,15 +792,8 @@ impl Desktop {
             UiAction::Next => self.update_session(Input::Next, now, effects),
             UiAction::Back => self.update_session(Input::Back, now, effects),
             UiAction::Replay => self.update_session(Input::ReplayOrder, now, effects),
-            UiAction::RetryPlayback => {
-                self.status = Ok(String::new());
-                self.update_session(Input::Retry, now, effects);
-            }
-            UiAction::DismissStatus(text) => {
-                if matches!(&self.status, Ok(status) | Err(status) if *status == text) {
-                    self.status = Ok(String::new());
-                }
-            }
+            UiAction::RetryPlayback => self.update_session(Input::Retry, now, effects),
+            UiAction::DismissStatus(text) => self.status.dismiss(&text),
             UiAction::Close => effects.push(DesktopEffect::Close),
             UiAction::Exit => {
                 if !self.exiting {
@@ -773,7 +808,8 @@ impl Desktop {
             UiAction::ConnectSpotify if self.spotify.is_some() && self.connecting.is_none() => {
                 self.last_attempt += 1;
                 self.connecting = Some(self.last_attempt);
-                self.status = Ok("Complete Spotify authorization in your browser.".into());
+                self.status
+                    .set(Ok("Complete Spotify authorization in your browser.".into()));
                 effects.push(DesktopEffect::Connect(self.last_attempt));
             }
             UiAction::DisconnectSpotify if self.spotify.is_some() => {
@@ -783,9 +819,11 @@ impl Desktop {
                 let result = self
                     .recordings
                     .confirm(&track, video, &mut self.store.borrow_mut());
-                self.status = result
-                    .map(|()| "Recording saved for the next time this track loads.".into())
-                    .map_err(failure_message);
+                self.status.set(
+                    result
+                        .map(|()| "Recording saved for the next time this track loads.".into())
+                        .map_err(failure_message),
+                );
             }
             _ => {}
         }
@@ -837,7 +875,9 @@ impl Desktop {
                 self.refresh_selection(now, effects);
             }
             Ok(_) => {}
-            Err(error) => self.status = Err(format!("Could not save the favourite. {error}")),
+            Err(error) => self
+                .status
+                .set(Err(format!("Could not save the favourite. {error}"))),
         }
         self.refresh_active_playlist();
     }
@@ -912,7 +952,8 @@ impl Desktop {
             }
             Err(error) => {
                 self.tracks = Rc::default();
-                self.status = Err(format!("Could not read the imported tracks. {error}"));
+                self.status
+                    .set(Err(format!("Could not read the imported tracks. {error}")));
             }
         }
     }
@@ -936,8 +977,9 @@ impl Desktop {
 
     fn disconnect_spotify(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
         let Some(spotify) = &self.spotify else {
-            self.status =
-                Err("Configure the Spotify client ID to disconnect its credentials.".into());
+            self.status.set(Err(
+                "Configure the Spotify client ID to disconnect its credentials.".into(),
+            ));
             return;
         };
         if let Some((attempt, row, _)) = self.importing {
@@ -950,9 +992,11 @@ impl Desktop {
         effects.push(DesktopEffect::CancelConnect);
         self.recordings.disconnect();
         let result = spotify.disconnect_saved_account(&mut self.store.borrow_mut());
-        self.status = result
-            .map(|_| "Spotify disconnected.".into())
-            .map_err(|error| error.to_string());
+        self.status.set(
+            result
+                .map(|_| "Spotify disconnected.".into())
+                .map_err(|error| error.to_string()),
+        );
         if self
             .store
             .borrow()
@@ -987,8 +1031,8 @@ impl Desktop {
                 };
                 self.update_session(input, now, effects);
             }
-            Ok(None) => self.status = Ok("No saved queue".into()),
-            Err(error) => self.status = Err(format!("Could not restore the queue. {error}")),
+            Ok(None) => self.status.set(Ok("No saved queue".into())),
+            Err(error) => self.status.queue = Some(format!("Could not restore the queue. {error}")),
         }
     }
 
@@ -1095,10 +1139,9 @@ impl Desktop {
                         .borrow_mut()
                         .checkpoint(&value)
                         .map_err(|error| error.to_string());
-                    self.save_error = result
-                        .as_ref()
-                        .err()
-                        .map(|reason| format!("Could not save playback. {reason}"));
+                    // Player progress alone does not ask for a render.
+                    self.dirty |= result.is_err() || self.save_error.is_some();
+                    self.save_error = result.as_ref().err().cloned();
                     Some(Input::Saved { id, result })
                 }
                 Effect::ReplacementReady => self
@@ -1129,13 +1172,14 @@ impl Desktop {
                     })
                 }
                 Effect::Status(reason) => {
-                    if self.exiting && self.save_error.is_some() {
-                        self.save_error = Some(reason);
-                    } else if self.session.waiting_for_retry() || self.save_error.is_some() {
-                        self.status = Err(reason);
+                    if self.session.waiting_for_retry() {
+                        self.status.playback = Some(reason);
+                    } else if self.snapshot().is_none() {
+                        // The saved queue was refused.
+                        self.status.queue = Some(reason);
                     } else {
                         // Playback goes on by itself.
-                        self.status = Ok(reason);
+                        self.status.information = reason;
                     }
                     None
                 }
@@ -1146,11 +1190,27 @@ impl Desktop {
                 Effect::Schedule(_) => None,
             };
             if let Some(reply) = reply {
-                pending.extend(self.session.dispatch(reply, now));
+                let saved = matches!(reply, Input::Saved { .. });
+                for effect in self.session.dispatch(reply, now) {
+                    match effect {
+                        // The answer to a failed checkpoint; resolved by the next good one.
+                        Effect::Status(reason) if saved => self.save_error = Some(reason),
+                        effect => pending.push_back(effect),
+                    }
+                }
             }
         }
         // The rows show the new number of plays.
         self.dirty |= !was_counted && self.snapshot().is_some_and(counted);
+        if !self.session.waiting_for_retry() {
+            self.status.playback = None;
+        }
+        // A queue that plays again makes this outdated.
+        if self.status.information.starts_with("Queue finished")
+            && self.snapshot().is_some_and(|saved| !saved.finished)
+        {
+            self.status.information.clear();
+        }
         let after = self.snapshot().map(|s| (s.session_id, s.cursor));
         if before.map(|(id, _)| id) != after.map(|(id, _)| id) {
             self.queue = Rc::new(
@@ -1160,6 +1220,9 @@ impl Desktop {
                     .collect(),
             );
             self.resumable = after.is_some();
+            if after.is_some() {
+                self.status.queue = None;
+            }
         }
         if before != after {
             self.progress = (0, None);
@@ -1244,7 +1307,9 @@ impl Desktop {
         };
         drop(store);
         if let Err(error) = saved {
-            self.status = Err(format!("Could not update the unavailable list. {error}"));
+            self.status.set(Err(format!(
+                "Could not update the unavailable list. {error}"
+            )));
         }
         self.dirty = true;
     }
@@ -1312,7 +1377,7 @@ impl Desktop {
         let tracks = match result {
             Ok(tracks) => tracks,
             Err(error) => {
-                self.status = Err(format!("Could not read the playlist selection. {error}"));
+                self.status.queue = Some(format!("Could not read the playlist selection. {error}"));
                 return None;
             }
         };
@@ -1324,7 +1389,7 @@ impl Desktop {
             }) {
             Ok(order) => order,
             Err(error) => {
-                self.status = Err(format!("Could not shuffle the selected tracks. {error}"));
+                self.status.queue = Some(format!("Could not shuffle the selected tracks. {error}"));
                 return None;
             }
         };
@@ -1345,11 +1410,10 @@ impl Desktop {
         match result {
             Ok(snapshot) => {
                 self.record_time("queue_commit", snapshot.session_id as u64, start.elapsed());
-                self.status = Ok(String::new());
                 Some(Input::Committed(snapshot))
             }
             Err(error) => {
-                self.status = Err(format!("Could not save the new queue. {error}"));
+                self.status.queue = Some(format!("Could not save the new queue. {error}"));
                 None
             }
         }
@@ -1426,7 +1490,8 @@ impl Desktop {
                 elapsed.as_secs_f64() * 1_000.0
             ) {
                 self.timing = None;
-                self.status = Err(format!("Could not write the timing trace. {error}"));
+                self.status
+                    .set(Err(format!("Could not write the timing trace. {error}")));
             }
         }
     }
@@ -1506,6 +1571,7 @@ impl Desktop {
             .collect();
         let snapshot = self.snapshot();
         let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
+        let error = self.save_error.as_ref().or_else(|| self.status.error());
         ViewState {
             volume: self.volume,
             position_ms: self.progress.0,
@@ -1551,10 +1617,8 @@ impl Desktop {
             spotify_configured: self.spotify.is_some(),
             can_disconnect_spotify: self.spotify.is_some(),
             title: self.active_title.clone(),
-            status: match (&self.save_error, &self.status) {
-                (Some(text), _) | (None, Ok(text) | Err(text)) => text.clone(),
-            },
-            status_error: self.save_error.is_some() || self.status.is_err(),
+            status: error.unwrap_or(&self.status.information).clone(),
+            status_error: error.is_some(),
             track_favourite: hearts(&hearted, &self.tracks, &self.track_filter.rows),
             queue_favourite: hearts(&hearted, &self.queue, &self.queue_filter.rows),
             favourite: self.current_track().is_some_and(|id| hearted.contains(id)),
@@ -1941,7 +2005,7 @@ impl NativeApp<'_> {
                 DesktopEffect::SetVolume(percent) => {
                     if let Some(player) = &self.player {
                         if let Err(error) = player.set_volume(percent) {
-                            self.desktop.status = Err(error.to_string());
+                            self.desktop.status.set(Err(error.to_string()));
                         }
                     }
                 }
@@ -1963,7 +2027,7 @@ impl NativeApp<'_> {
                                     return Ok(true);
                                 }
                             }
-                            Err(error) => self.desktop.status = Err(error.to_string()),
+                            Err(error) => self.desktop.status.set(Err(error.to_string())),
                         }
                     }
                 }
@@ -1984,7 +2048,9 @@ impl NativeApp<'_> {
                     };
                     // ShellExecuteW reports success with a value above 32.
                     if result as isize <= 32 {
-                        self.desktop.status = Err("Could not open the browser.".into());
+                        self.desktop
+                            .status
+                            .set(Err("Could not open the browser.".into()));
                     }
                 }
                 DesktopEffect::Close => {

@@ -307,6 +307,7 @@ impl Ui {
             font: RefCell::new(Font(null_mut())),
             painter,
             settings: Cell::new(settings),
+            layered: Cell::new(false),
             surfaces: Cell::new(unsafe { std::mem::zeroed() }),
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
@@ -357,17 +358,6 @@ impl Ui {
         let mut ui = Self { state };
         ui.render(&ViewState::default());
         ui.show();
-        // Set before the parent is visible, this leaves children that never appear on screen.
-        // It fails harmlessly for labels, which are not layered.
-        for control in ui
-            .state
-            .controls
-            .iter()
-            .filter(|control| !control.is_null())
-        {
-            unsafe { SetLayeredWindowAttributes(*control, 0, 255, LWA_ALPHA) };
-        }
-        ui.state.redraw();
         Ok(ui)
     }
 
@@ -703,6 +693,8 @@ struct WindowState {
     painter: Painter,
     font: RefCell<Font>,
     settings: Cell<Settings>,
+    /// Whether `show_layered` has run.
+    layered: Cell<bool>,
     /// The five cards, then the bar, in client pixels.
     surfaces: Cell<[RECT; 6]>,
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
@@ -815,6 +807,26 @@ impl WindowState {
         self.painter
             .set_palette(Palette::new(backdrop, settings.high_contrast));
         self.style_controls();
+        self.redraw();
+    }
+
+    /// Gives layered children their surfaces, once the window is first on screen.
+    ///
+    /// Layered while the window is hidden or minimised, they stay blank for good. `Ui::show` does
+    /// not settle that: the first ShowWindow of a process follows its launcher, which may ask for
+    /// a hidden or minimised start, and the taskbar restores the window without `Ui::show`.
+    fn show_layered(&self) {
+        for control in self.controls.iter().filter(|control| !control.is_null()) {
+            unsafe {
+                let style = GetWindowLongPtrW(*control, GWL_EXSTYLE);
+                let layered = WS_EX_LAYERED as isize;
+                if style & layered != 0 {
+                    SetWindowLongPtrW(*control, GWL_EXSTYLE, style & !layered);
+                    SetWindowLongPtrW(*control, GWL_EXSTYLE, style);
+                    SetLayeredWindowAttributes(*control, 0, 255, LWA_ALPHA);
+                }
+            }
+        }
         self.redraw();
     }
 
@@ -1622,6 +1634,14 @@ unsafe extern "system" fn window_proc(
             (state.send)(UiAction::SetVolume(percent as u8));
         }
         WM_CLOSE => (state.send)(UiAction::Close),
+        WM_WINDOWPOSCHANGED => {
+            // Sends WM_SIZE.
+            unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            let on_screen = unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 };
+            if on_screen && !state.layered.replace(true) {
+                state.show_layered();
+            }
+        }
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => state.layout(),
         WM_COMMAND if wparam as u16 == Id::SavedPlaylists as u16 => {
             let combo = state[Id::SavedPlaylists];
@@ -1784,6 +1804,112 @@ mod tests {
         assert_eq!(bitmap.pixel(card.left + 2, card.bottom - 40), opaque);
         let text = unsafe { SendMessageW(ui.state[Id::Queue], LVM_GETTEXTCOLOR, 0, 0) };
         assert_eq!(text as u32, system(COLOR_WINDOWTEXT));
+    }
+
+    /// The visible native controls that PrintWindow shows as blank.
+    fn blank_controls(ui: &Ui) -> Vec<usize> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PrintWindow(window: HWND, hdc: HDC, flags: u32) -> i32;
+        }
+        let mut frame: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(ui.state.window, &mut frame) };
+        let bitmap = Bitmap::new(frame.right - frame.left, frame.bottom - frame.top);
+        assert_ne!(
+            unsafe { PrintWindow(ui.state.window, bitmap.hdc, PW_RENDERFULLCONTENT) },
+            0
+        );
+        let drawn = |id: usize, control| {
+            let mut rect: RECT = unsafe { std::mem::zeroed() };
+            unsafe { GetWindowRect(control, &mut rect) };
+            let (left, right) = (rect.left - frame.left, rect.right - frame.left);
+            let (top, bottom) = (rect.top - frame.top, rect.bottom - frame.top);
+            let pixel = |x, y| bitmap.pixel(x, y) & 0xffffff;
+            let centre = pixel((left + right) / 2, (top + bottom) / 2);
+            if LISTS.iter().any(|list| *list as usize == id) {
+                // An empty list is only its fill.
+                return centre == ui.state.painter.palette().card_control.rgb;
+            }
+            // Every other control has a border, text or a channel.
+            let brightness = |pixel: u32| pixel.to_be_bytes().iter().map(|c| *c as u32).sum();
+            let levels: Vec<u32> = (top..bottom)
+                .flat_map(|y| (left..right).map(move |x| (x, y)))
+                .map(|(x, y)| brightness(pixel(x, y)))
+                .collect();
+            levels.iter().max().unwrap() - levels.iter().min().unwrap() > 60
+        };
+        let label = |id: usize| LABELS.iter().any(|(label, _)| *label as usize == id);
+        (0..Id::Count as usize)
+            .filter(|id| !label(*id))
+            .filter(|id| {
+                let control = ui.state.controls[*id];
+                !control.is_null()
+                    && unsafe { IsWindowVisible(control) } != 0
+                    && !drawn(*id, control)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn native_controls_draw_after_a_normal_minimised_or_hidden_start() {
+        use std::{
+            os::windows::process::CommandExt,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        const PROBE: &str = "YOURANDY_TEST_START";
+        let pump = |time| {
+            let end = Instant::now() + Duration::from_millis(time);
+            while Instant::now() < end {
+                let mut message = unsafe { std::mem::zeroed() };
+                while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    unsafe { DispatchMessageW(&message) };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        if let Ok(start) = std::env::var(PROBE) {
+            let ui = Ui::open(|_| {}).unwrap();
+            let window = ui.state.window;
+            pump(300);
+            let (visible, iconic) =
+                unsafe { (IsWindowVisible(window) != 0, IsIconic(window) != 0) };
+            assert_eq!(
+                (visible, iconic),
+                match start.parse().unwrap() {
+                    SW_HIDE => (false, false),
+                    SW_SHOWMINNOACTIVE => (true, true),
+                    _ => (true, false),
+                }
+            );
+            // The taskbar restores the window without `Ui::show`.
+            unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+            let end = Instant::now() + Duration::from_secs(3);
+            loop {
+                pump(200);
+                let blank = blank_controls(&ui);
+                if blank.is_empty() {
+                    return;
+                }
+                assert!(Instant::now() < end, "blank controls: {blank:?}");
+            }
+        }
+        // Only the first ShowWindow of a process follows its launcher, so each start needs one.
+        let failed: Vec<_> = [SW_SHOWNORMAL, SW_SHOWMINNOACTIVE, SW_HIDE]
+            .into_iter()
+            .filter_map(|start| {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture"])
+                    .arg("ui::tests::native_controls_draw_after_a_normal_minimised_or_hidden_start")
+                    .env(PROBE, start.to_string())
+                    .show_window(start as u16)
+                    .output()
+                    .unwrap();
+                let log = String::from_utf8_lossy(&output.stderr).into_owned();
+                (!output.status.success()).then_some((start, log))
+            })
+            .collect();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]

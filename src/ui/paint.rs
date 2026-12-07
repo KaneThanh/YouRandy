@@ -481,6 +481,52 @@ impl Painter {
         }
     }
 
+    /// Draws a third of a circle along the inside of the square `rect`, clockwise from `start`, a
+    /// part of a full turn. `width` is in physical pixels.
+    pub fn arc(&self, rect: RECT, width: f32, start: f32, color: Color) {
+        if !self.gdi.get().is_null() {
+            return self.ring(rect, 0.0, width, color);
+        }
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
+            return;
+        };
+        let rect = rect_f(rect);
+        let radius = (rect.right - rect.left - width) / 2.0;
+        let at = |part: f32| {
+            let (sin, cos) = (part * std::f32::consts::TAU).sin_cos();
+            D2D_POINT_2F {
+                x: (rect.left + rect.right) / 2.0 + radius * sin,
+                y: (rect.top + rect.bottom) / 2.0 - radius * cos,
+            }
+        };
+        let path = || -> Result<ID2D1PathGeometry> {
+            unsafe {
+                let path = self.factory.CreatePathGeometry()?;
+                let sink = path.Open()?;
+                sink.BeginFigure(at(start), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.AddArc(&D2D1_ARC_SEGMENT {
+                    point: at(start + 1.0 / 3.0),
+                    size: D2D_SIZE_F {
+                        width: radius,
+                        height: radius,
+                    },
+                    rotationAngle: 0.0,
+                    sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                    arcSize: D2D1_ARC_SIZE_SMALL,
+                });
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                sink.Close()?;
+                Ok(path)
+            }
+        };
+        if let Ok(path) = path() {
+            unsafe {
+                brush.SetColor(&self::color(color));
+                dc.DrawGeometry(&path, &brush, width, None);
+            }
+        }
+    }
+
     /// Draws text that ends in an ellipsis when it does not fit.
     pub fn text(&self, text: &str, rect: RECT, style: Type, fill: Color) {
         let text: Vec<u16> = text.encode_utf16().collect();

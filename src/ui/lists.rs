@@ -19,6 +19,12 @@ pub(super) struct Hover {
     icon: Option<Icon>,
 }
 
+// Beside the timers of `controls`.
+const SPIN_TIMER: usize = 0x5903;
+const SPIN_FRAME_MS: u32 = 40;
+/// One turn of the circle on a playlist that is being read.
+const SPIN_MS: u128 = 1_000;
+
 /// An icon at the right end of a row; without an action it is drawn disabled.
 struct RowIcon {
     icon: Icon,
@@ -529,6 +535,33 @@ impl WindowState {
         }
     }
 
+    fn reading(&self, row: usize) -> bool {
+        let playlists = self.playlist_rows.borrow();
+        let state = playlists.get(row).map(|playlist| &playlist.state);
+        matches!(state, Some(PlaylistState::Reading(_)))
+    }
+
+    /// Keeps the circle turning while a playlist is read, and redraws only its place.
+    pub(super) fn spin(&self) {
+        let list = self[Id::Playlists];
+        let count = self.playlist_rows.borrow().len();
+        let mut turning = false;
+        for row in (0..count).filter(|row| self.reading(*row)) {
+            turning = self.settings.get().animations;
+            if let Some(area) = row_rect(list, row) {
+                let mark = self.content(Id::Playlists, row, area).lead;
+                unsafe { InvalidateRect(list, &mark, 0) };
+            }
+        }
+        unsafe {
+            if turning {
+                SetTimer(list, SPIN_TIMER, SPIN_FRAME_MS, None);
+            } else {
+                KillTimer(list, SPIN_TIMER);
+            }
+        }
+    }
+
     /// Draws the visible rows in one pass, which costs far less than one pass per row. The list
     /// view draws nothing itself, so the column lines of its theme are gone too.
     fn draw_rows(&self, hdc: HDC, id: Id) {
@@ -602,14 +635,19 @@ impl WindowState {
         }
 
         if let Some(playlist) = playlist {
-            let size = px(10);
-            let left = (content.lead.left + content.lead.right - size) / 2;
-            let dot = RECT {
-                left,
-                top: middle - size / 2,
-                right: left + size,
-                bottom: middle - size / 2 + size,
+            let reading = matches!(playlist.state, PlaylistState::Reading(_));
+            let centred = |size: i32| {
+                let left = (content.lead.left + content.lead.right - size) / 2;
+                RECT {
+                    left,
+                    top: middle - size / 2,
+                    right: left + size,
+                    bottom: middle - size / 2 + size,
+                }
             };
+            // Smaller inside the circle.
+            let size = px(if reading { 6 } else { 10 });
+            let dot = centred(size);
             let round = size as f32 / 2.0;
             match (playlist.favourites, playlist.selected) {
                 (true, true) => painter.icon(Icon::HeartFilled, content.lead, 13, accent),
@@ -617,7 +655,12 @@ impl WindowState {
                 (false, true) => painter.fill(dot, round, accent),
                 (false, false) => painter.outline(dot, round, secondary),
             }
-            if matches!(playlist.state, PlaylistState::Reading(_)) {
+            if reading {
+                let part = match self.settings.get().animations {
+                    true => (self.opened.elapsed().as_millis() % SPIN_MS) as f32 / SPIN_MS as f32,
+                    false => 0.0,
+                };
+                painter.arc(centred(px(16)), px(2) as f32, part, accent);
                 let line = RECT {
                     left: area.left + px(10),
                     top: area.bottom - px(2),
@@ -691,6 +734,10 @@ pub(super) unsafe extern "system" fn list_proc(
         return default();
     };
     match message {
+        WM_TIMER if wparam == SPIN_TIMER => {
+            state.spin();
+            return 0;
+        }
         WM_MOUSEMOVE => {
             if state.hover.get().is_none_or(|hover| hover.list != id) {
                 let mut leave: TRACKMOUSEEVENT = unsafe { std::mem::zeroed() };
@@ -1106,6 +1153,49 @@ mod tests {
             [1, 2, 3].map(|row| has(row, 0xffff6b81)),
             [false, false, true]
         );
+    }
+
+    #[test]
+    fn a_circle_turns_while_a_playlist_is_read() {
+        let (mut ui, _receive) = open(96);
+        let list = ui.state[Id::Playlists];
+        // Around the mark of the row that is read, and of the one above.
+        let circle = |row: i32| -> Vec<u32> {
+            let picture = picture(list);
+            let spots = (row * 40 + 11..row * 40 + 29).flat_map(|y| (10..28).map(move |x| (x, y)));
+            spots.map(|(x, y)| picture.pixel(x, y)).collect()
+        };
+        let running = || unsafe { KillTimer(list, SPIN_TIMER) } != 0;
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(250));
+        ui.render(&model());
+        let (read, ready) = (circle(2), circle(1));
+        pause();
+        assert!(circle(2) != read && circle(1) == ready);
+
+        // A step repaints only the mark.
+        unsafe {
+            ValidateRect(list, null());
+            SendMessageW(list, WM_TIMER, SPIN_TIMER, 0);
+            let mut stale: RECT = std::mem::zeroed();
+            GetUpdateRect(list, &mut stale, 0);
+            assert_eq!((stale.left, stale.right), (10, 28));
+            assert!(stale.top >= 80 && stale.bottom <= 120);
+        }
+        assert!(running());
+
+        ui.render(&model());
+        ui.render(&ViewState::default());
+        assert!(!running(), "nothing is read");
+
+        ui.state.apply_settings(Settings {
+            animations: false,
+            ..ui.state.settings.get()
+        });
+        ui.render(&model());
+        assert!(!running(), "Windows animations are off");
+        let still = circle(2);
+        pause();
+        assert!(circle(2) == still && still != circle(1));
     }
 
     #[test]

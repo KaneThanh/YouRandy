@@ -2,6 +2,7 @@ use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
     rc::Rc,
+    time::Instant,
 };
 
 use windows::core::Error;
@@ -347,6 +348,7 @@ impl Ui {
             track_rows: RefCell::new([Rc::new(|_| None), Rc::new(|_| None)]),
             hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
             hover: Cell::new(None),
+            opened: Instant::now(),
             recording_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
             queue_total: Cell::new(0),
@@ -557,6 +559,7 @@ impl Ui {
             }
         }
         state.refresh_hover();
+        state.spin();
 
         let title = if model.title.is_empty() {
             "No track selected"
@@ -781,6 +784,8 @@ struct WindowState {
     /// `ViewState::track_favourite` and `queue_favourite`.
     hearts: RefCell<[Rc<dyn Fn(usize) -> bool>; 2]>,
     hover: Cell<Option<lists::Hover>>,
+    /// The start of the turning circles.
+    opened: Instant,
     recording_keys: RefCell<Rc<Vec<(TrackId, Option<VideoId>)>>>,
     queue_cursor: Cell<Option<usize>>,
     queue_total: Cell<usize>,

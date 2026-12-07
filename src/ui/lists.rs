@@ -660,7 +660,9 @@ impl WindowState {
                     true => (self.opened.elapsed().as_millis() % SPIN_MS) as f32 / SPIN_MS as f32,
                     false => 0.0,
                 };
-                painter.arc(centred(px(16)), px(2) as f32, part, accent);
+                let (circle, width) = (centred(px(16)), px(2) as f32);
+                painter.ring(circle, px(8) as f32, width, secondary.faded(0.35));
+                painter.arc(circle, width, part, accent);
                 let line = RECT {
                     left: area.left + px(10),
                     top: area.bottom - px(2),

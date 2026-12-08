@@ -268,6 +268,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn forget_playlist_link(&self, id: &PlaylistId) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM playlist_history WHERE provider=?1 AND id=?2",
+            playlist_key(id),
+        )?;
+        Ok(())
+    }
+
     pub fn playlist_history(&self) -> Result<Vec<SavedPlaylist>> {
         let mut query = self.db.prepare(
             "SELECT h.provider, h.id, p.title, p.unavailable + (

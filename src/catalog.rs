@@ -56,6 +56,8 @@ pub struct Listing {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputError(pub &'static str);
+pub(crate) const PLAYLIST_LINK_HINT: &str = "Use a public/unlisted playlist.";
+pub(crate) const VIDEO_LINK_HINT: &str = "Video link. Paste a playlist.";
 impl std::fmt::Display for InputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -73,7 +75,7 @@ fn youtube_playlist(id: &str) -> Result<PlaylistId, InputError> {
         ));
     }
     if matches!(id, "WL" | "LL") {
-        return Err(InputError("Choose a playlist accessible while signed out"));
+        return Err(InputError(PLAYLIST_LINK_HINT));
     }
     if !id.starts_with(|c: char| c.is_ascii_alphanumeric())
         || !(3..=128).contains(&id.len())
@@ -109,15 +111,34 @@ pub(crate) fn parse_playlist_with_spotify(
         Some(
             "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" | "youtu.be",
         ) => {
-            if u.host_str() != Some("youtu.be") && !matches!(u.path(), "/playlist" | "/watch") {
+            let short_host = u.host_str() == Some("youtu.be");
+            if !short_host && !matches!(u.path(), "/playlist" | "/watch") {
+                let video_path = ["/shorts/", "/live/", "/embed/"]
+                    .iter()
+                    .find_map(|prefix| u.path().strip_prefix(prefix));
                 return Err(InputError(
-                    "Choose a YouTube playlist or watch link with a list parameter",
+                    if video_path.is_some_and(|id| VideoId(id.into()).is_valid()) {
+                        VIDEO_LINK_HINT
+                    } else {
+                        PLAYLIST_LINK_HINT
+                    },
                 ));
             }
             let mut ids = u.query_pairs().filter(|(k, _)| k == "list");
-            let (_, id) = ids.next().ok_or(InputError(
-                "This video link has no playlist. Paste the playlist link.",
-            ))?;
+            let Some((_, id)) = ids.next() else {
+                let video = if short_host {
+                    VideoId(u.path().trim_start_matches('/').into()).is_valid()
+                } else {
+                    u.path() == "/watch"
+                        && u.query_pairs()
+                            .any(|(key, id)| key == "v" && VideoId(id.into_owned()).is_valid())
+                };
+                return Err(InputError(if video {
+                    VIDEO_LINK_HINT
+                } else {
+                    PLAYLIST_LINK_HINT
+                }));
+            };
             if ids.next().is_some() {
                 return Err(InputError("The link contains multiple playlist IDs"));
             }

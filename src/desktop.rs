@@ -22,7 +22,7 @@ use crate::{
     catalog::{parse_playlist_with_spotify, Listing, PlaylistId, Track, TrackId, VideoId},
     formats::ResolvedStream,
     matching::Candidate,
-    player::{Player, PlayerEvent},
+    player::{Player, PlayerError, PlayerEvent},
     recordings::{Lookup, Recordings},
     session::{Effect, Failure, Input, Session},
     shuffle::build_queue,
@@ -37,6 +37,8 @@ use crate::{
 pub type AppError = Box<dyn Error>;
 
 pub enum DesktopEvent {
+    /// The UI has finished processing queued commands and the selection is settled.
+    PrepareFirstShuffle,
     Action(UiAction),
     Progress {
         attempt: u64,
@@ -46,7 +48,7 @@ pub enum DesktopEvent {
     Imported {
         attempt: u64,
         row: usize,
-        result: Result<(Option<String>, Listing), String>,
+        result: Result<(Option<String>, Listing), ImportFailure>,
     },
     Candidates {
         generation: u64,
@@ -126,6 +128,57 @@ pub enum DesktopEffect {
     Shutdown,
 }
 
+#[derive(Debug)]
+pub struct ImportFailure {
+    message: String,
+    retryable: bool,
+    dismiss_at: Option<Instant>,
+}
+
+impl ImportFailure {
+    const WARNING_DURATION: Duration = Duration::from_secs(3);
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: false,
+            dismiss_at: None,
+        }
+    }
+
+    fn brief(message: impl Into<String>, now: Instant) -> Self {
+        Self {
+            dismiss_at: Some(now + Self::WARNING_DURATION),
+            ..Self::invalid(message)
+        }
+    }
+
+    fn youtube(error: SourceError, now: Instant) -> Self {
+        let message = match error {
+            SourceError::PrivatePlaylist => return Self::brief(error.to_string(), now),
+            SourceError::Unavailable(_) | SourceError::Removed(_) | SourceError::Unsupported(_) => {
+                return Self::invalid(crate::catalog::PLAYLIST_LINK_HINT);
+            }
+            SourceError::Network(_) => "Check your connection and retry shortly.",
+            SourceError::Incomplete(_) => "Only part of the playlist loaded. Retry import.",
+            SourceError::ExtractorStart => "Check yt-dlp.exe in the app folder, then retry.",
+            SourceError::Tool(_) => "Could not read the playlist. Retry import.",
+            SourceError::Cancelled => "Import cancelled. Retry to start again.",
+        };
+        message.to_owned().into()
+    }
+}
+
+impl From<String> for ImportFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retryable: true,
+            dismiss_at: None,
+        }
+    }
+}
+
 enum ImportState {
     Queued,
     Reading(usize),
@@ -133,7 +186,7 @@ enum ImportState {
         available: usize,
         unavailable: usize,
     },
-    Failed(String),
+    Failed(ImportFailure),
     Cancelled,
 }
 
@@ -146,7 +199,12 @@ struct PlaylistRow {
 
 struct Replacement {
     playlists: Vec<PlaylistId>,
-    opening: Vec<TrackId>,
+    order: QueueOrder,
+}
+
+enum QueueOrder {
+    Playlist,
+    Shuffle { opening: Vec<TrackId> },
 }
 
 /// Recent stream links, filled by one batched extractor job, so Next, Back and nearby clicks skip the extractor wait.
@@ -155,16 +213,19 @@ struct StreamCache {
     /// Playable links, or removals so a skip needs no new request. Most recently used at the back.
     entries: VecDeque<(VideoId, Instant, Result<ResolvedStream, SourceError>)>,
     job: Option<FetchJob>,
+    recent: VecDeque<VideoId>,
+    /// Skip speculative failures until a new selection or playback start.
+    failed: HashSet<VideoId>,
 }
 
 struct FetchJob {
     attempt: u64,
     /// Videos the job has not answered yet.
     pending: Vec<VideoId>,
+    /// The first pending entries belong to the small starter batch.
+    starter_count: usize,
     /// A load (generation, video) waiting for one of the pending videos.
     waiting: Option<(u64, VideoId)>,
-    /// A video got an answer that is not cached, so the end of this job must not start the same fetch again.
-    failed: bool,
 }
 
 impl StreamCache {
@@ -195,11 +256,18 @@ impl StreamCache {
         video: VideoId,
         now: Instant,
         result: Result<ResolvedStream, SourceError>,
+        protected: &[VideoId],
     ) {
         self.forget(&video);
         self.entries.push_back((video, now, result));
         if self.entries.len() > CACHE_CAPACITY {
-            self.entries.pop_front();
+            if let Some(index) = self
+                .entries
+                .iter()
+                .position(|(id, ..)| !protected.contains(id))
+            {
+                self.entries.remove(index);
+            }
         }
     }
 
@@ -212,7 +280,7 @@ impl StreamCache {
 const PREFETCH_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 /// YouTube entries after the wanted one that each fetch job also resolves.
 const LOOKAHEAD: usize = 6;
-const CACHE_CAPACITY: usize = 12;
+const CACHE_CAPACITY: usize = 14;
 
 /// Rows of a list that match its search text, as indices into the full list.
 #[derive(Default)]
@@ -296,6 +364,8 @@ pub struct Desktop {
     queue_cursor: Option<usize>,
     resumable: bool,
     replacement: Option<Replacement>,
+    prepared_shuffle: Option<Vec<TrackId>>,
+    prepare_requested: bool,
     importing: Option<(u64, usize, Instant)>,
     last_attempt: u64,
     active_title: String,
@@ -389,6 +459,8 @@ impl Desktop {
             queue_cursor: saved.as_ref().map(|s| s.cursor),
             resumable: saved.is_some(),
             replacement: None,
+            prepared_shuffle: None,
+            prepare_requested: false,
             importing: None,
             last_attempt: 0,
             active_title: String::new(),
@@ -435,6 +507,7 @@ impl Desktop {
                 )
         );
         match event {
+            DesktopEvent::PrepareFirstShuffle => self.prepare_first_shuffle(now, &mut effects),
             DesktopEvent::Action(action) => self.action(action, now, &mut effects),
             DesktopEvent::Progress { attempt, row, read } if self.is_import(attempt, row) => {
                 self.playlists[row].state = ImportState::Reading(read);
@@ -483,24 +556,35 @@ impl Desktop {
                 video,
                 result,
             } => {
-                // Other failures are not cached; the normal load path retries them.
-                let cached = matches!(result, Ok(_) | Err(SourceError::Removed(_)));
-                if cached {
-                    self.streams.insert(video.clone(), now, result.clone());
+                let Some(job) = self
+                    .streams
+                    .job
+                    .as_mut()
+                    .filter(|job| job.attempt == attempt)
+                else {
+                    return effects;
+                };
+                let Some(index) = job.pending.iter().position(|id| id == &video) else {
+                    return effects;
+                };
+                job.pending.remove(index);
+                if index < job.starter_count {
+                    job.starter_count -= 1;
                 }
-                let waiting = self.streams.job.as_mut().and_then(|job| {
-                    let current = job.attempt == attempt;
-                    if current {
-                        job.pending.retain(|id| *id != video);
-                        job.failed |= !cached;
-                    }
-                    // A link from an older job still serves the load waiting for that video.
-                    job.waiting
-                        .take_if(|(_, id)| *id == video && (current || result.is_ok()))
-                });
+                let cached = matches!(result, Ok(_) | Err(SourceError::Removed(_)));
+                if !cached {
+                    self.streams.failed.insert(video.clone());
+                }
+                let waiting = job.waiting.take_if(|(_, id)| *id == video);
+                if cached {
+                    let protected = self.protected_videos();
+                    self.streams
+                        .insert(video.clone(), now, result.clone(), &protected);
+                }
                 match waiting {
                     Some((generation, _)) => {
-                        self.complete_stream(generation, result, now, &mut effects)
+                        self.complete_stream(generation, result, now, &mut effects);
+                        self.prepare_requested |= self.can_shuffle();
                     }
                     None if matches!(result, Err(SourceError::Removed(_))) => {
                         self.note_unavailable(&TrackId::YouTube(video), true)
@@ -509,11 +593,13 @@ impl Desktop {
                 }
             }
             DesktopEvent::FetchDone { attempt } => {
-                if let Some(job) = self.streams.job.take_if(|job| job.attempt == attempt) {
-                    // A failed job is retried at the next track start, not in a loop.
-                    if !job.failed {
-                        self.refill(now, &mut effects);
-                    }
+                if self
+                    .streams
+                    .job
+                    .take_if(|job| job.attempt == attempt)
+                    .is_some()
+                {
+                    self.refill(now, &mut effects);
                 }
             }
             DesktopEvent::Connected { attempt, result } if self.connecting == Some(attempt) => {
@@ -551,6 +637,14 @@ impl Desktop {
                 };
                 self.update_session(input, now, &mut effects);
                 if started {
+                    self.streams.failed.clear();
+                    if let Some(video) = self.current_video() {
+                        self.streams.recent.retain(|id| id != &video);
+                        self.streams.recent.push_back(video);
+                        while self.streams.recent.len() > 5 {
+                            self.streams.recent.pop_front();
+                        }
+                    }
                     self.refill(now, &mut effects);
                 }
             }
@@ -576,6 +670,15 @@ impl Desktop {
                 self.update_session(Input::Failed { generation, cause }, now, &mut effects);
             }
             DesktopEvent::Timer => {
+                for row in &mut self.playlists {
+                    if let ImportState::Failed(issue) = &mut row.state {
+                        if issue.dismiss_at.is_some_and(|deadline| deadline <= now) {
+                            issue.dismiss_at = None;
+                            issue.message.clear();
+                            self.dirty = true;
+                        }
+                    }
+                }
                 self.update_session(Input::Timer, now, &mut effects);
                 // A regular checkpoint has no effects and changes nothing on screen.
                 self.dirty |= !effects.is_empty();
@@ -610,15 +713,25 @@ impl Desktop {
                     position_ms: position_ms.min(self.progress.1.unwrap()),
                 });
             }
-            UiAction::RecallLinks => {
-                match self.store.borrow().playlist_history().map(|mut links| {
+            UiAction::RecallLinks | UiAction::ForgetLink(_) => {
+                let store = self.store.borrow();
+                let result = match &action {
+                    UiAction::ForgetLink(id) => store.forget_playlist_link(id),
+                    _ => Ok(()),
+                };
+                if let Err(error) = result {
+                    self.status
+                        .set(Err(format!("Could not delete saved link. {error}")));
+                    return;
+                }
+                match store.playlist_history().map(|mut links| {
                     links.retain(|link| {
                         matches!(link.id, PlaylistId::YouTube(_))
                             || self.recordings.fixture_enabled()
                     });
                     links
                 }) {
-                    Ok(links) if links.is_empty() => {
+                    Ok(links) if links.is_empty() && matches!(action, UiAction::RecallLinks) => {
                         self.status.set(Ok("No saved playlist links yet.".into()))
                     }
                     Ok(links) => effects.push(DesktopEffect::ShowSavedLinks(links)),
@@ -629,7 +742,7 @@ impl Desktop {
             }
             UiAction::Import(input) => {
                 let mut submitted = Vec::new();
-                for (line, input) in input.lines().enumerate() {
+                for input in input.lines() {
                     if input.trim().is_empty() {
                         continue;
                     }
@@ -657,12 +770,28 @@ impl Desktop {
                                 });
                             }
                         }
-                        Err(error) => self.playlists.push(PlaylistRow {
-                            id: None,
-                            label: format!("Line {}", line + 1),
-                            selected: true,
-                            state: ImportState::Failed(error.to_string()),
-                        }),
+                        Err(error) => {
+                            let label = input.trim();
+                            let issue = if error.0 == crate::catalog::VIDEO_LINK_HINT {
+                                ImportFailure::brief(error.0, now)
+                            } else {
+                                ImportFailure::invalid(error.0)
+                            };
+                            if let Some(row) = self
+                                .playlists
+                                .iter_mut()
+                                .find(|row| row.id.is_none() && row.label == label)
+                            {
+                                row.state = ImportState::Failed(issue);
+                            } else {
+                                self.playlists.push(PlaylistRow {
+                                    id: None,
+                                    label: label.into(),
+                                    selected: false,
+                                    state: ImportState::Failed(issue),
+                                });
+                            }
+                        }
                     }
                 }
                 if let Err(error) = self.store.borrow_mut().remember_playlists(&submitted) {
@@ -681,7 +810,9 @@ impl Desktop {
                         .borrow()
                         .favourites()
                         .map_or(true, |f| f.is_empty());
-                if let Some(row) = self.playlists.get_mut(index).filter(|_| !empty) {
+                if let Some(row) = self.playlists.get_mut(index).filter(|row| {
+                    !empty && !matches!(&row.state, ImportState::Failed(issue) if !issue.retryable)
+                }) {
                     row.selected = !row.selected;
                     self.refresh_selection(now, effects);
                 }
@@ -702,7 +833,8 @@ impl Desktop {
             UiAction::RetryImport(index) => {
                 if let Some(row) = self.playlists.get_mut(index) {
                     if row.id.is_some()
-                        && matches!(row.state, ImportState::Failed(_) | ImportState::Cancelled)
+                        && (matches!(&row.state, ImportState::Failed(issue) if issue.retryable)
+                            || matches!(row.state, ImportState::Cancelled))
                     {
                         row.state = ImportState::Queued;
                         self.start_import(now, effects);
@@ -759,7 +891,7 @@ impl Desktop {
                 self.opening.swap(index, index + 1);
                 self.cancel_replacement(now, effects);
             }
-            UiAction::Shuffle if self.can_shuffle() => {
+            UiAction::PlayInOrder | UiAction::Shuffle if self.can_shuffle() => {
                 self.replacement = Some(Replacement {
                     playlists: self
                         .playlists
@@ -767,7 +899,13 @@ impl Desktop {
                         .filter(|row| row.selected)
                         .filter_map(|row| row.id.clone())
                         .collect(),
-                    opening: self.opening.clone(),
+                    order: if action == UiAction::Shuffle {
+                        QueueOrder::Shuffle {
+                            opening: self.opening.clone(),
+                        }
+                    } else {
+                        QueueOrder::Playlist
+                    },
                 });
                 self.update_session(Input::PrepareReplacement, now, effects);
             }
@@ -917,11 +1055,18 @@ impl Desktop {
         }
     }
 
-    fn finish_import(&mut self, row: usize, result: Result<(Option<String>, Listing), String>) {
+    fn finish_import(
+        &mut self,
+        row: usize,
+        result: Result<(Option<String>, Listing), ImportFailure>,
+    ) {
         let playlist = &mut self.playlists[row];
+        let was_selected = playlist.selected;
         let result = result.and_then(|(account, listing)| {
             if playlist.id.as_ref() != Some(&listing.id) {
-                return Err("The listing did not match the requested playlist".into());
+                return Err(ImportFailure::from(
+                    "Unexpected playlist. Retry import.".to_owned(),
+                ));
             }
             let saved = match account {
                 Some(account) => self
@@ -937,8 +1082,15 @@ impl Desktop {
                 unavailable: listing.unavailable,
             })
         });
-        playlist.state = result.unwrap_or_else(ImportState::Failed);
-        self.refresh_tracks();
+        playlist.state = result.unwrap_or_else(|issue| {
+            if !issue.retryable {
+                playlist.selected = false;
+            }
+            ImportState::Failed(issue)
+        });
+        if was_selected {
+            self.refresh_tracks();
+        }
         self.refresh_active_playlist();
     }
 
@@ -948,6 +1100,9 @@ impl Desktop {
     }
 
     fn refresh_tracks(&mut self) {
+        self.streams.failed.clear();
+        self.prepared_shuffle = None;
+        self.prepare_requested = true;
         let finished: Vec<_> = self
             .playlists
             .iter()
@@ -980,6 +1135,7 @@ impl Desktop {
     }
 
     fn cancel_replacement(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        self.prepare_requested = true;
         if self.replacement.take().is_some() {
             self.update_session(Input::CancelReplacement, now, effects);
         }
@@ -1088,8 +1244,13 @@ impl Desktop {
                                 }
                                 let waiting = Some((generation, video.clone()));
                                 match &mut self.streams.job {
-                                    // Wait only for the video the extractor is working on; a later one restarts the job with it first.
-                                    Some(job) if job.pending.first() == Some(&video) => {
+                                    Some(job)
+                                        if job
+                                            .pending
+                                            .iter()
+                                            .take(job.starter_count.max(1))
+                                            .any(|id| id == &video) =>
+                                    {
                                         job.waiting = waiting;
                                     }
                                     job => {
@@ -1097,13 +1258,7 @@ impl Desktop {
                                         if job.take().is_some() {
                                             output.push(DesktopEffect::CancelFetch);
                                         }
-                                        let mut videos = vec![video.clone()];
-                                        videos.extend(
-                                            self.uncached_ahead(now)
-                                                .into_iter()
-                                                .filter(|id| *id != video),
-                                        );
-                                        self.start_fetch(videos, waiting, output);
+                                        self.start_fetch(waiting, now, output);
                                     }
                                 }
                                 None
@@ -1342,17 +1497,35 @@ impl Desktop {
 
     fn start_fetch(
         &mut self,
-        videos: Vec<VideoId>,
         waiting: Option<(u64, VideoId)>,
+        now: Instant,
         effects: &mut Vec<DesktopEffect>,
     ) {
+        let mut videos: Vec<_> = waiting.iter().map(|(_, video)| video.clone()).collect();
+        for video in self.starters() {
+            if !videos.contains(&video)
+                && !self.streams.failed.contains(&video)
+                && !self.streams.is_fresh(&video, now)
+            {
+                videos.push(video);
+            }
+        }
+        let starter_count = videos.len();
+        for video in self.uncached_ahead(now) {
+            if !videos.contains(&video) && !self.streams.failed.contains(&video) {
+                videos.push(video);
+            }
+        }
+        if videos.is_empty() {
+            return;
+        }
         self.last_attempt += 1;
         let attempt = self.last_attempt;
         self.streams.job = Some(FetchJob {
             attempt,
             pending: videos.clone(),
+            starter_count,
             waiting,
-            failed: false,
         });
         effects.push(DesktopEffect::Fetch { attempt, videos });
     }
@@ -1360,10 +1533,7 @@ impl Desktop {
     /// Fetch the uncached entries just ahead, unless a job is already running.
     fn refill(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
         if self.streams.job.is_none() {
-            let videos = self.uncached_ahead(now);
-            if !videos.is_empty() {
-                self.start_fetch(videos, None, effects);
-            }
+            self.start_fetch(None, now, effects);
         }
     }
 
@@ -1372,17 +1542,114 @@ impl Desktop {
         if self.session.loaded_generation() != Some(generation) {
             return;
         }
-        // shortcut: only direct YouTube entries are found here; a Spotify entry's cached link is kept, revisit if that path ships.
-        if let Some(TrackId::YouTube(video)) = self
-            .snapshot()
-            .and_then(|saved| saved.entries.get(saved.cursor))
-            .map(|entry| entry.id.clone())
-        {
+        if let Some(video) = self.current_video() {
             self.streams.forget(&video);
         }
     }
 
+    fn starters(&self) -> Vec<VideoId> {
+        let mut videos = Vec::new();
+        if self.can_shuffle() {
+            let ordinary = self
+                .prepared_shuffle
+                .as_ref()
+                .and_then(|order| order.first());
+            for track in [
+                self.opening.first().or(ordinary),
+                self.tracks.first(),
+                ordinary,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let TrackId::YouTube(video) = track {
+                    if !videos.contains(video) {
+                        videos.push(video.clone());
+                    }
+                }
+            }
+        }
+        videos
+    }
+
+    fn protected_videos(&self) -> Vec<VideoId> {
+        let mut videos = self.starters();
+        let current = self.current_video();
+        videos.extend(
+            self.streams
+                .recent
+                .iter()
+                .rev()
+                .filter(|id| Some(*id) != current.as_ref())
+                .take(4)
+                .cloned(),
+        );
+        videos.extend(current);
+        if let Some(saved) = self.snapshot() {
+            videos.extend(
+                saved
+                    .entries
+                    .iter()
+                    .skip(saved.cursor + 1)
+                    .take(LOOKAHEAD)
+                    .filter_map(|entry| match &entry.id {
+                        TrackId::YouTube(video) => Some(video.clone()),
+                        _ => None,
+                    }),
+            );
+        }
+        videos
+    }
+
+    fn prepare_first_shuffle(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
+        if !std::mem::take(&mut self.prepare_requested) || self.exiting {
+            return;
+        }
+        if self.can_shuffle() && self.prepared_shuffle.is_none() {
+            let selected: Vec<_> = self
+                .playlists
+                .iter()
+                .filter(|row| row.selected)
+                .filter_map(|row| row.id.clone())
+                .collect();
+            if let Ok(tracks) = self.store.borrow().weighted_tracks(&selected) {
+                self.prepared_shuffle = random_order(&tracks, &[]).ok();
+            }
+        }
+        let starters = self.starters();
+        let missing = starters
+            .iter()
+            .find(|id| !self.streams.is_fresh(id, now) && !self.streams.failed.contains(id));
+        let ahead = self.uncached_ahead(now);
+        if self.streams.job.as_ref().is_some_and(|job| {
+            job.waiting.is_none()
+                && !job.pending.is_empty()
+                && match missing {
+                    Some(video) => !job
+                        .pending
+                        .iter()
+                        .take(job.starter_count.max(1))
+                        .any(|id| id == video),
+                    None => !job.pending.iter().any(|video| ahead.contains(video)),
+                }
+        }) {
+            self.streams.job = None;
+            effects.push(DesktopEffect::CancelFetch);
+        }
+        self.refill(now, effects);
+    }
+
     fn replace_queue(&mut self, replacement: Replacement) -> Option<Input> {
+        if let QueueOrder::Shuffle { opening } = &replacement.order {
+            self.prepare_requested = true;
+            if let Some(mut order) = self.prepared_shuffle.take() {
+                let pinned: HashSet<_> = opening.iter().collect();
+                order.retain(|track| !pinned.contains(track));
+                let mut effective = opening.clone();
+                effective.extend(order);
+                return self.commit(&replacement.playlists, &effective, opening.len());
+            }
+        }
         let result = self.store.borrow().weighted_tracks(&replacement.playlists);
         let tracks = match result {
             Ok(tracks) => tracks,
@@ -1391,19 +1658,21 @@ impl Desktop {
                 return None;
             }
         };
-        let order = match rand::rngs::StdRng::from_rng(OsRng)
-            .map_err(|error| error.to_string())
-            .and_then(|mut rng| {
-                build_queue(&tracks, &replacement.opening, &mut rng)
-                    .map_err(|error| format!("{error:?}"))
-            }) {
+        let opening = match replacement.order {
+            QueueOrder::Playlist => {
+                let order: Vec<_> = tracks.into_iter().map(|track| track.id).collect();
+                return self.commit(&replacement.playlists, &order, 0);
+            }
+            QueueOrder::Shuffle { opening } => opening,
+        };
+        let order = match random_order(&tracks, &opening) {
             Ok(order) => order,
             Err(error) => {
                 self.status.queue = Some(format!("Could not shuffle the selected tracks. {error}"));
                 return None;
             }
         };
-        self.commit(&replacement.playlists, &order, replacement.opening.len())
+        self.commit(&replacement.playlists, &order, opening.len())
     }
 
     fn commit(
@@ -1530,7 +1799,7 @@ impl Desktop {
                         available,
                         unavailable,
                     } => format!("Complete · {available} tracks · {unavailable} unavailable"),
-                    ImportState::Failed(reason) => reason.clone(),
+                    ImportState::Failed(issue) => issue.message.clone(),
                     ImportState::Cancelled => "Cancelled".into(),
                 };
                 format!("{selection} · {} · {state}", row.label)
@@ -1553,7 +1822,9 @@ impl Desktop {
                             unavailable: *unavailable,
                         },
                     ),
-                    ImportState::Failed(reason) => (None, PlaylistState::Failed(reason.clone())),
+                    ImportState::Failed(issue) => {
+                        (None, PlaylistState::Failed(issue.message.clone()))
+                    }
                     ImportState::Cancelled => (None, PlaylistState::Cancelled),
                 };
                 ui::PlaylistRow {
@@ -1566,7 +1837,8 @@ impl Desktop {
                     selected: row.selected,
                     count: if favourites { favourite_count } else { count },
                     state,
-                    can_retry: row.id.is_some(),
+                    can_retry: row.id.is_some()
+                        && !matches!(&row.state, ImportState::Failed(issue) if !issue.retryable),
                 }
             })
             .collect();
@@ -1623,6 +1895,7 @@ impl Desktop {
             can_play_pause: active && !self.session.waiting_for_retry(),
             can_retry_playback: self.session.waiting_for_retry() || self.save_error.is_some(),
             play_requested: self.session.play_requested(),
+            loading: self.session.loading(),
             playing: self.session.playing(),
             spotify_configured: self.spotify.is_some(),
             can_disconnect_spotify: self.spotify.is_some(),
@@ -1788,6 +2061,14 @@ enum NativeMessage {
     Open,
 }
 
+fn random_order(
+    tracks: &[crate::shuffle::WeightedTrack],
+    opening: &[TrackId],
+) -> Result<Vec<TrackId>, String> {
+    let mut rng = rand::rngs::StdRng::from_rng(OsRng).map_err(|error| error.to_string())?;
+    build_queue(tracks, opening, &mut rng).map_err(|error| format!("{error:?}"))
+}
+
 pub fn run_app() -> Result<(), AppError> {
     let Some(instance) = SingleInstance::acquire()? else {
         return Ok(());
@@ -1944,6 +2225,9 @@ impl NativeApp<'_> {
                 return Ok(true);
             }
         }
+        if self.desktop.prepare_requested {
+            self.handle(DesktopEvent::PrepareFirstShuffle)?;
+        }
         self.render()?;
         Ok(false)
     }
@@ -2079,7 +2363,16 @@ impl NativeApp<'_> {
     }
 
     fn render(&mut self) -> Result<(), AppError> {
-        let deadline = self.desktop.session.deadline();
+        let deadline = self
+            .desktop
+            .playlists
+            .iter()
+            .filter_map(|row| match &row.state {
+                ImportState::Failed(issue) => issue.dismiss_at,
+                _ => None,
+            })
+            .chain(self.desktop.session.deadline())
+            .min();
         if deadline != self.deadline {
             self.host.schedule(deadline)?;
             self.deadline = deadline;
@@ -2101,7 +2394,7 @@ impl NativeApp<'_> {
             .filter(|saved| !saved.finished && !self.desktop.exiting);
         if let Some(active) = active {
             let title = &self.desktop.active_title;
-            let playing = session.playing();
+            let playing = session.play_requested();
             let can_back = active.cursor > 0;
             if self.published.as_ref().is_none_or(|state| {
                 state.title != *title || state.playing != playing || state.can_back != can_back
@@ -2148,8 +2441,10 @@ impl NativeApp<'_> {
                 PlaylistId::YouTube(_) => source
                     .list(&id, cancel, progress)
                     .map(|listing| (None, listing))
-                    .map_err(|error| error.to_string()),
-                PlaylistId::Favourites => Err("Favourites is a local list.".to_string()),
+                    .map_err(|error| ImportFailure::youtube(error, Instant::now())),
+                PlaylistId::Favourites => {
+                    Err(ImportFailure::invalid("Favourites is a local list."))
+                }
                 PlaylistId::Spotify(_) => spotify
                     .ok_or_else(|| {
                         "Configure Spotify client access before importing this playlist."
@@ -2160,7 +2455,8 @@ impl NativeApp<'_> {
                             .list_for_account(&id, cancel, progress)
                             .map(|(account, listing)| (Some(account), listing))
                             .map_err(|error| error.to_string())
-                    }),
+                    })
+                    .map_err(ImportFailure::from),
             };
             sender.event(DesktopEvent::Imported {
                 attempt,
@@ -2172,7 +2468,7 @@ impl NativeApp<'_> {
             Err(error) => self.sender.event(DesktopEvent::Imported {
                 attempt,
                 row,
-                result: Err(error.to_string()),
+                result: Err(error.to_string().into()),
             }),
         }
     }
@@ -2259,25 +2555,40 @@ impl NativeApp<'_> {
             }
         });
         match started {
-            Ok(worker) => self.fetch = Some((attempt, worker)),
+            Ok(worker) => {
+                self.fetch = Some((attempt, worker));
+                // Load libmpv while the extractor is finding the first stream.
+                // A subsequent load reports any initialization failure via the session.
+                if self.player.is_none()
+                    && self
+                        .desktop
+                        .streams
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| job.waiting.is_some())
+                {
+                    let _ = self.player_for_load();
+                }
+            }
             Err(error) => send_fetch_failure(&self.sender, attempt, videos, error.into()),
         }
     }
 
+    fn player_for_load(&mut self) -> Result<&mut Player, PlayerError> {
+        if let Some(ref mut player) = self.player {
+            return Ok(player);
+        }
+        let mut player = Player::open()?;
+        player.set_volume(self.desktop.volume)?;
+        let wakeup = self.sender.wakeup.clone();
+        player.set_wakeup_callback(move || wakeup());
+        Ok(self.player.insert(player))
+    }
+
     fn load(&mut self, generation: u64, stream: ResolvedStream, offset_ms: u64, paused: bool) {
-        let result = (|| {
-            if self.player.is_none() {
-                let mut player = Player::open()?;
-                player.set_volume(self.desktop.volume)?;
-                let wakeup = self.sender.wakeup.clone();
-                player.set_wakeup_callback(move || wakeup());
-                self.player = Some(player);
-            }
-            self.player
-                .as_mut()
-                .unwrap()
-                .load(generation, stream, offset_ms, paused)
-        })();
+        let result = self
+            .player_for_load()
+            .and_then(|player| player.load(generation, stream, offset_ms, paused));
         match result {
             Ok(()) => self.loaded = Some((generation, offset_ms)),
             Err(error) => self.sender.event(DesktopEvent::PlaybackFailure {
@@ -2362,6 +2673,27 @@ fn send_fetch_failure(
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[test]
+    fn import_guidance_distinguishes_launch_errors_from_extractor_failures() {
+        let now = Instant::now();
+        let private = ImportFailure::youtube(SourceError::PrivatePlaylist, now);
+        let unavailable =
+            ImportFailure::youtube(SourceError::Unavailable("playlist unavailable".into()), now);
+        assert!(!private.retryable);
+        assert!(private.message.starts_with("Private."));
+        assert_eq!(private.dismiss_at, Some(now + Duration::from_secs(3)));
+        assert!(!unavailable.retryable);
+        assert_eq!(unavailable.message, crate::catalog::PLAYLIST_LINK_HINT);
+        assert_eq!(unavailable.dismiss_at, None);
+        let network = ImportFailure::youtube(SourceError::Network("offline".into()), now);
+        assert!(network.retryable && network.message.contains("connection"));
+        assert_eq!(network.dismiss_at, None);
+        let launch = ImportFailure::youtube(SourceError::ExtractorStart, now);
+        let unknown = ImportFailure::youtube(SourceError::Tool("unexpected exit".into()), now);
+        assert!(launch.retryable && launch.message.contains("yt-dlp.exe"));
+        assert!(unknown.retryable && !unknown.message.contains("yt-dlp.exe"));
+    }
 
     #[test]
     fn immediate_exit_joins_a_previously_cancelled_import() {

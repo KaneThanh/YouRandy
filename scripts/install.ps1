@@ -1,6 +1,8 @@
 param(
     [string]$RuntimeDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'target/runtime-input'),
-    [string]$Target = 'D:\Apps\YouRandy'
+    [string]$Target = 'D:\Apps\YouRandy',
+    [string]$Programs = [Environment]::GetFolderPath('Programs'),
+    [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory')
 )
 # Refresh the always-latest development build in one fixed folder.
 # Versioned releases are packaged separately with package.ps1.
@@ -8,8 +10,8 @@ $ErrorActionPreference = 'Stop'
 $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd('\')
 
 function Assert-NotRunning {
-    $running = Get-CimInstance Win32_Process -Filter "Name='yourandy.exe'" |
-        Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$targetPath\", [StringComparison]::OrdinalIgnoreCase) }
+    $running = Get-Process -Name yourandy -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith("$targetPath\", [StringComparison]::OrdinalIgnoreCase) }
     if ($running) {
         throw "YouRandy is running from $targetPath. Choose Exit from its tray icon, then run this script again."
     }
@@ -45,12 +47,17 @@ Set-Content -LiteralPath (Join-Path $targetPath 'BUILD.txt') -Encoding UTF8 -Val
 )
 Write-Output "Development build ready: $targetPath\yourandy.exe"
 
-# A shortcut in the Start menu is what makes Windows Search find the app. It points at the fixed
-# folder, so it stays valid after every refresh.
-$programs = Join-Path ([Environment]::GetFolderPath('Programs')) 'YouRandy.lnk'
-$link = (New-Object -ComObject WScript.Shell).CreateShortcut($programs)
-$link.TargetPath = Join-Path $targetPath 'yourandy.exe'
-$link.WorkingDirectory = $targetPath
-$link.Description = 'YouRandy music player'
-$link.Save()
-Write-Output "Start menu shortcut: $programs"
+# The development shortcuts stay valid across refreshes. Keep shortcuts owned by a packaged install.
+$exe = Join-Path $targetPath 'yourandy.exe'
+$shell = New-Object -ComObject WScript.Shell
+foreach ($folder in $Programs, $Desktop) {
+    $shortcut = Join-Path $folder 'YouRandy.lnk'
+    $link = $shell.CreateShortcut($shortcut)
+    if ($link.TargetPath -and $link.TargetPath -ne $exe) { continue }
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+    $link.TargetPath = $exe
+    $link.WorkingDirectory = $targetPath
+    $link.Description = 'YouRandy music player'
+    $link.Save()
+    Write-Output "Shortcut: $shortcut"
+}

@@ -20,7 +20,7 @@ use windows_sys::Win32::{
 };
 
 use super::{
-    get_text,
+    get_text, lists,
     paint::{Icon, Type},
     set_text,
     theme::{self, scale, Color},
@@ -45,11 +45,12 @@ enum Look {
     Footer,
 }
 
-const LOOKS: [(Id, Look); 17] = [
+const LOOKS: [(Id, Look); 18] = [
     (Id::Import, Look::Quiet),
     (Id::RecallLinks, Look::Quiet),
     (Id::ToggleUnavailable, Look::Footer),
     (Id::RetryPlayback, Look::Quiet),
+    (Id::PlayInOrder, Look::Quiet),
     (Id::Shuffle, Look::Primary),
     (Id::Resume, Look::Ghost),
     (Id::Replay, Look::Ghost),
@@ -263,6 +264,20 @@ impl WindowState {
         }
     }
 
+    pub(super) fn update_loading_timer(&self) {
+        let button = self[Id::PlayPause];
+        if button.is_null() {
+            return;
+        }
+        unsafe {
+            if self.loading.get() && self.settings.get().animations {
+                SetTimer(button, lists::SPIN_TIMER, lists::SPIN_FRAME_MS, None);
+            } else {
+                KillTimer(button, lists::SPIN_TIMER);
+            }
+        }
+    }
+
     /// Switches the heart or the play button. `names` are the window texts for off and on.
     pub(super) fn set_on(&self, id: Id, on: bool, names: [&str; 2]) {
         set_text(self[id], names[usize::from(on)]);
@@ -423,9 +438,11 @@ impl WindowState {
         let visual = self.visuals[id].get();
         let (hover, press) = (visual.hover.value(), visual.press.value());
         let enabled = unsafe { IsWindowEnabled(button) } != 0;
-        let checked = look == Look::Tab
-            && unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } as u32 == BST_CHECKED;
-        let focused = self.focused(button);
+        let saved_open = id == Id::RecallLinks as usize && self.saved_panel_open();
+        let checked = saved_open
+            || look == Look::Tab
+                && unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } as u32 == BST_CHECKED;
+        let focused = self.focused(button) || saved_open;
         let rect = self.child_rect(button);
         let text = get_text(button);
         let primary = matches!(look, Look::Primary | Look::Play);
@@ -537,6 +554,10 @@ impl WindowState {
                 painter.ring(body, radius(body), px(1) as f32, edge);
             }
             match icon {
+                _ if round && self.loading.get() => {
+                    let margin = ((body.right - body.left - px(20)) / 2).max(0);
+                    self.draw_spinner(inset(body, margin), px(2) as f32, ink, ink);
+                }
                 Some((icon, size)) => painter.icon(icon, body, size, ink),
                 None if look == Look::Footer => {
                     let (name, action) = text.split_once(": ").unwrap_or((&text, ""));
@@ -675,6 +696,10 @@ unsafe extern "system" fn button_proc(
             return 0;
         }
         WM_ERASEBKGND => return 1,
+        WM_TIMER if wparam == lists::SPIN_TIMER => {
+            unsafe { InvalidateRect(button, null(), 0) };
+            return 0;
+        }
         WM_TIMER if wparam == MOTION_TIMER => {
             state.tick(id);
             return 0;
@@ -914,6 +939,7 @@ mod tests {
                     Id::Import,
                     Id::RecallLinks,
                     Id::Playlists,
+                    Id::PlayInOrder,
                     Id::Shuffle,
                     Id::Resume,
                     // The arrow keys go on to the other tabs.
@@ -960,9 +986,14 @@ mod tests {
     fn buttons_have_names_and_send_their_action_once() {
         let (mut ui, sent) = open();
         ui.render(&model(true));
+        let play = ui.state.child_rect(ui.state[Id::PlayInOrder]);
+        let shuffle = ui.state.child_rect(ui.state[Id::Shuffle]);
+        assert_eq!(play.top, shuffle.top);
+        assert!(play.right < shuffle.left);
         for (id, name, action) in [
             (Id::Import, "Import", UiAction::Import("".into())),
             (Id::RecallLinks, "Saved links", UiAction::RecallLinks),
+            (Id::PlayInOrder, "Play", UiAction::PlayInOrder),
             (Id::Shuffle, "Shuffle", UiAction::Shuffle),
             (Id::Resume, "Resume last session", UiAction::Resume),
             (Id::Back, "Back", UiAction::Back),
@@ -995,6 +1026,44 @@ mod tests {
         assert_eq!(get_text(ui.state[Id::DismissStatus]), "Dismiss");
         click(&ui, Id::DismissStatus);
         assert_eq!(sent.take(), [UiAction::DismissStatus("Offline".into())]);
+    }
+
+    #[test]
+    fn saved_links_keep_the_blue_border_while_the_list_has_focus() {
+        let (ui, _) = open();
+        unsafe { SetFocus(ui.state[Id::Input]) };
+        assert_eq!(count(&pixels(&ui, Id::RecallLinks), FOCUS), 0);
+        ui.show_saved_links(vec![crate::store::SavedPlaylist {
+            id: crate::catalog::PlaylistId::YouTube("PLsaved".into()),
+            details: None,
+        }]);
+        assert_eq!(unsafe { GetFocus() }, ui.state[Id::SavedPlaylists]);
+        assert!(count(&pixels(&ui, Id::RecallLinks), FOCUS) > 10);
+    }
+
+    #[test]
+    fn reopening_loading_transport_restores_pause_action_and_animation_policy() {
+        let pending = ViewState {
+            loading: true,
+            play_requested: true,
+            ..model(false)
+        };
+        for _ in 0..2 {
+            let (mut ui, sent) = open();
+            ui.render(&pending);
+            let button = ui.state[Id::PlayPause];
+            assert_eq!(get_text(button), "Loading, Pause");
+            assert!(!timer(&ui, Id::PlayPause, lists::SPIN_TIMER));
+            settings(&ui, false, true);
+            assert!(timer(&ui, Id::PlayPause, lists::SPIN_TIMER));
+            click(&ui, Id::PlayPause);
+            assert_eq!(sent.take(), [UiAction::PlayPause]);
+            settings(&ui, false, true);
+            ui.render(&model(true));
+            assert_eq!(get_text(button), "Play");
+            assert!(!timer(&ui, Id::PlayPause, lists::SPIN_TIMER));
+            ui.render(&pending);
+        }
     }
 
     #[test]

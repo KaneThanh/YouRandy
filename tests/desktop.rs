@@ -87,7 +87,7 @@ fn finish(
         DesktopEvent::Imported {
             attempt,
             row,
-            result,
+            result: result.map_err(Into::into),
         },
         now,
     )
@@ -98,6 +98,238 @@ fn stream() -> ResolvedStream {
         url: "https://example.test/audio".into(),
         headers: Default::default(),
         format_id: "fixture".into(),
+    }
+}
+
+#[test]
+fn first_shuffle_reuses_the_single_prepared_lookup_before_or_after_it_finishes() {
+    for ready in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut desktop = Desktop::new(
+            Store::open(&dir.path().join("first.sqlite")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap();
+        let now = Instant::now();
+        let request = import(action(
+            &mut desktop,
+            UiAction::Import("PLfixture".into()),
+            now,
+        ));
+        assert!(desktop
+            .dispatch(DesktopEvent::PrepareFirstShuffle, now)
+            .is_empty());
+        let songs = listing(
+            request.2.clone(),
+            vec![track(youtube('A'), "A"), track(youtube('B'), "B")],
+        );
+        finish(&mut desktop, request, Ok(songs), now);
+        let (attempt, videos) =
+            fetch_of(&desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now)).unwrap();
+        assert_eq!(videos.last(), Some(&video('A')));
+        assert_eq!(videos.len(), if videos[0] == video('A') { 1 } else { 2 });
+        assert!(desktop.snapshot().is_none());
+        assert!(desktop
+            .dispatch(DesktopEvent::PrepareFirstShuffle, now)
+            .is_empty());
+        let first = videos[0].clone();
+        if ready {
+            assert!(loading(&fetched(
+                &mut desktop,
+                attempt,
+                first.clone(),
+                Ok(stream()),
+                now
+            ))
+            .is_none());
+            desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+        }
+        assert!(!desktop.view().loading);
+        let effects = action(&mut desktop, UiAction::Shuffle, now);
+        assert!(desktop.view().loading);
+        assert_eq!(
+            desktop.snapshot().unwrap().entries[0].id,
+            TrackId::YouTube(first.clone())
+        );
+        if ready {
+            assert!(loading(&effects).is_some());
+        } else {
+            assert!(fetch_of(&effects).is_none());
+            assert!(loading(&fetched(&mut desktop, attempt, first, Ok(stream()), now)).is_some());
+        }
+    }
+}
+
+#[test]
+fn ordered_play_uses_playlist_and_track_order_and_ignores_opening() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ordered.sqlite3");
+    let now = Instant::now();
+    let mut desktop = Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
+    let first = import(action(
+        &mut desktop,
+        UiAction::Import("PLplaylistZ\nPLplaylistA".into()),
+        now,
+    ));
+    let first_id = first.2.clone();
+    let second = import(finish(
+        &mut desktop,
+        first,
+        Ok(listing(
+            first_id.clone(),
+            vec![track(youtube('C'), "C"), track(youtube('A'), "A")],
+        )),
+        now,
+    ));
+    assert!(action(&mut desktop, UiAction::PlayInOrder, now).is_empty());
+    assert!(desktop.snapshot().is_none());
+    let second_id = second.2.clone();
+    finish(
+        &mut desktop,
+        second,
+        Ok(listing(
+            second_id.clone(),
+            vec![track(youtube('A'), "A"), track(youtube('B'), "B")],
+        )),
+        now,
+    );
+    action(&mut desktop, UiAction::AddOpening(2), now);
+    let (attempt, videos) =
+        fetch_of(&desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now)).unwrap();
+    assert_eq!(&videos[..2], &[video('B'), video('C')]);
+    let effects = action(&mut desktop, UiAction::PlayInOrder, now);
+    assert!(fetch_of(&effects).is_none() && !cancels_fetch(&effects));
+    assert!(loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('C'),
+        Ok(stream()),
+        now
+    ))
+    .is_some());
+    let saved = Store::open(&path).unwrap().resume().unwrap().unwrap();
+    assert_eq!(saved.playlists, [first_id.clone(), second_id.clone()]);
+    assert!(saved.entries.iter().all(|entry| !entry.pinned));
+    assert!(saved.entries.iter().map(|entry| &entry.id).eq([
+        &youtube('C'),
+        &youtube('A'),
+        &youtube('B')
+    ]));
+    let before = desktop.view();
+    let active = desktop.snapshot().cloned();
+    let effects = action(&mut desktop, UiAction::ForgetLink(first_id), now);
+    assert!(
+        matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.len() == 1 && links[0].id == second_id)
+    );
+    let after = desktop.view();
+    assert_eq!(before.playlist_rows, after.playlist_rows);
+    assert_eq!(before.queue.len(), after.queue.len());
+    assert_eq!(desktop.snapshot(), active.as_ref());
+    assert_eq!(Store::open(&path).unwrap().resume().unwrap(), Some(saved));
+    assert_eq!(desktop.view().opening.len(), 1);
+}
+
+#[test]
+fn opening_edits_retain_the_ordinary_draw_and_only_fetch_missing_starters() {
+    let (_directory, mut desktop) = numbered_queue(1);
+    let now = Instant::now();
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import("PLchoices".into()),
+        now,
+    ));
+    let songs = listing(
+        request.2.clone(),
+        ('A'..='F').map(|c| track(youtube(c), "Choice")).collect(),
+    );
+    finish(&mut desktop, request, Ok(songs), now);
+    let prepare = |desktop: &mut Desktop| desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now);
+    let (attempt, videos) = fetch_of(&prepare(&mut desktop)).unwrap();
+    let ordinary = videos[0].clone();
+    for id in &videos {
+        fetched(&mut desktop, attempt, id.clone(), Ok(stream()), now);
+    }
+    desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+    let choices: Vec<_> = ('A'..='F')
+        .enumerate()
+        .filter(|(_, c)| !videos.contains(&video(*c)))
+        .collect();
+    let [(first, a), (second, b)] = [choices[0], choices[1]];
+    action(&mut desktop, UiAction::AddOpening(first), now);
+    let (attempt, wanted) = fetch_of(&prepare(&mut desktop)).unwrap();
+    assert_eq!(wanted, [video(a)]);
+    action(&mut desktop, UiAction::AddOpening(second), now);
+    assert!(prepare(&mut desktop).is_empty());
+    fetched(&mut desktop, attempt, video(a), Ok(stream()), now);
+    desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+    action(&mut desktop, UiAction::MoveOpeningUp(1), now);
+    let (attempt, wanted) = fetch_of(&prepare(&mut desktop)).unwrap();
+    assert_eq!(wanted, [video(b)]);
+    fetched(&mut desktop, attempt, video(b), Ok(stream()), now);
+    desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+    for index in [1, 0] {
+        action(&mut desktop, UiAction::RemoveOpening(index), now);
+        assert!(prepare(&mut desktop).is_empty());
+    }
+    assert!(loading(&action(&mut desktop, UiAction::Shuffle, now)).is_some());
+    assert_eq!(
+        desktop.snapshot().unwrap().entries[0].id,
+        TrackId::YouTube(ordinary)
+    );
+}
+
+#[test]
+fn preparing_a_selection_preserves_resumable_playing_and_paused_sessions() {
+    for state in ["resumable", "playing", "paused"] {
+        let (directory, mut desktop) = numbered_queue(7);
+        let now = Instant::now();
+        let path = directory.path().join("cache.sqlite3");
+        if state != "resumable" {
+            let generation = resume_with_cache(&mut desktop, now, Ok(()));
+            desktop.dispatch(
+                DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+                now,
+            );
+            if state == "paused" {
+                desktop.dispatch(DesktopEvent::Media(MediaCommand::Pause), now);
+            }
+        }
+        let saved = Store::open(&path).unwrap().resume().unwrap();
+        let active = desktop.snapshot().cloned();
+        let request = import(action(
+            &mut desktop,
+            UiAction::Import("PLselection".into()),
+            now,
+        ));
+        let songs = listing(request.2.clone(), vec![track(youtube('A'), "A")]);
+        finish(&mut desktop, request, Ok(songs), now);
+        let prep = |desktop: &mut Desktop| desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now);
+        let (obsolete, ids) = fetch_of(&prep(&mut desktop)).unwrap();
+        assert_eq!(ids, [video('A')]);
+        action(&mut desktop, UiAction::TogglePlaylist(1), now);
+        assert!(cancels_fetch(&prep(&mut desktop)));
+        assert!(fetched(
+            &mut desktop,
+            obsolete,
+            video('A'),
+            Ok(numbered_stream(99)),
+            now
+        )
+        .is_empty());
+        action(&mut desktop, UiAction::TogglePlaylist(1), now);
+        let (attempt, ids) = fetch_of(&prep(&mut desktop)).unwrap();
+        assert_eq!(ids, [video('A')]);
+        assert!(fetched(&mut desktop, attempt, video('A'), Ok(stream()), now).is_empty());
+        assert!(desktop
+            .dispatch(DesktopEvent::FetchDone { attempt }, now)
+            .is_empty());
+        assert_eq!(desktop.snapshot(), active.as_ref(), "{state}");
+        assert_eq!(
+            Store::open(&path).unwrap().resume().unwrap(),
+            saved,
+            "{state}"
+        );
+        assert!(loading(&action(&mut desktop, UiAction::PlayInOrder, now)).is_some());
     }
 }
 
@@ -129,7 +361,62 @@ fn saved_links_survive_restart_and_recall_without_importing() {
     assert!(
         matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.iter().map(|link| &link.id).eq([&youtube]) && links.iter().all(|link| link.details.is_none()))
     );
+    let effects = action(&mut desktop, UiAction::ForgetLink(youtube), now);
+    assert!(
+        matches!(effects.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.is_empty())
+    );
+    let history = Store::open(&path).unwrap().playlist_history().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id, spotify);
     assert_eq!(desktop.view().playlists.len(), 1);
+}
+
+#[test]
+fn pasting_a_playlist_after_a_video_link_recovers_without_extra_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desktop = Desktop::new(
+        Store::open(&dir.path().join("links.sqlite3")).unwrap(),
+        Recordings::default(),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let video_link = "https://youtu.be/aaaaaaaaaaa";
+    let attempt = import(action(
+        &mut desktop,
+        UiAction::Import(format!(
+            "{video_link}\nhttps://www.youtube.com/watch?v=aaaaaaaaaaa&list=PLgood"
+        )),
+        now,
+    ));
+    let listing = listing(attempt.2.clone(), vec![track(youtube('A'), "A")]);
+    finish(&mut desktop, attempt, Ok(listing), now);
+    let view = desktop.view();
+    let failed = &view.playlist_rows[1];
+    assert_eq!(failed.name, video_link);
+    assert!(
+        matches!(&failed.state, yourandy::ui::PlaylistState::Failed(message) if message == "Video link. Paste a playlist.")
+    );
+    assert!(!failed.can_retry && !failed.selected);
+    assert!(view.can_shuffle);
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_millis(2_999));
+    assert!(matches!(
+        &desktop.view().playlist_rows[1].state,
+        yourandy::ui::PlaylistState::Failed(message) if !message.is_empty()
+    ));
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(3));
+    assert!(matches!(
+        &desktop.view().playlist_rows[1].state,
+        yourandy::ui::PlaylistState::Failed(message) if message.is_empty()
+    ));
+    action(
+        &mut desktop,
+        UiAction::Import(video_link.into()),
+        now + Duration::from_secs(4),
+    );
+    assert!(matches!(
+        &desktop.view().playlist_rows[1].state,
+        yourandy::ui::PlaylistState::Failed(message) if !message.is_empty()
+    ));
 }
 
 #[test]
@@ -651,9 +938,13 @@ fn numbered_queue(count: usize) -> (tempfile::TempDir, Desktop) {
 }
 
 /// Resume, then deliver entries 0 to 6 from the first job, with `entry_two` as an optional failure for entry 2, and finish it.
-fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), SourceError>) {
+fn resume_with_cache(
+    desktop: &mut Desktop,
+    now: Instant,
+    entry_two: Result<(), SourceError>,
+) -> u64 {
     let attempt = fetching(&action(desktop, UiAction::Resume, now), numbered(0));
-    loading(&fetched(
+    let generation = loading(&fetched(
         desktop,
         attempt,
         numbered(0),
@@ -674,6 +965,7 @@ fn resume_with_cache(desktop: &mut Desktop, now: Instant, entry_two: Result<(), 
             .is_empty(),
         "nothing left to fetch, or a failed job is not retried in a loop"
     );
+    generation
 }
 
 #[test]
@@ -856,6 +1148,56 @@ fn cold_load_fetches_wanted_video_first_then_lookahead() {
 }
 
 #[test]
+fn cold_resume_puts_the_requested_track_then_missing_playlist_starters_before_lookahead() {
+    let (_directory, mut desktop) = numbered_queue(12);
+    let now = Instant::now();
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import("PLchoices".into()),
+        now,
+    ));
+    let songs = listing(
+        request.2.clone(),
+        ('A'..='D').map(|c| track(youtube(c), "Choice")).collect(),
+    );
+    finish(&mut desktop, request, Ok(songs), now);
+    action(&mut desktop, UiAction::AddOpening(3), now);
+    let (_, starters) =
+        fetch_of(&desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now)).unwrap();
+    let effects = action(&mut desktop, UiAction::Resume, now);
+    assert!(cancels_fetch(&effects));
+    let (attempt, ids) = fetch_of(&effects).unwrap();
+    let expected: Vec<_> = [numbered(0)]
+        .into_iter()
+        .chain(starters.clone())
+        .chain((1..7).map(numbered))
+        .collect();
+    assert_eq!(ids, expected);
+
+    // Replace the first Opening during the active request. Its stream still starts first.
+    let replacement = ('A'..='D')
+        .enumerate()
+        .find(|(_, c)| !starters.contains(&video(*c)))
+        .unwrap();
+    action(&mut desktop, UiAction::AddOpening(replacement.0), now);
+    action(&mut desktop, UiAction::MoveOpeningUp(1), now);
+    assert!(desktop
+        .dispatch(DesktopEvent::PrepareFirstShuffle, now)
+        .is_empty());
+    assert!(loading(&fetched(
+        &mut desktop,
+        attempt,
+        numbered(0),
+        Ok(numbered_stream(0)),
+        now
+    ))
+    .is_some());
+    let effects = desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now);
+    assert!(cancels_fetch(&effects));
+    assert_eq!(fetch_of(&effects).unwrap().1[0], video(replacement.1));
+}
+
+#[test]
 fn burst_hits_cache_then_waits_on_running_job() {
     let (_directory, mut desktop) = numbered_queue(16);
     let now = Instant::now();
@@ -937,7 +1279,7 @@ fn burst_past_in_flight_restarts_with_wanted_first() {
 }
 
 #[test]
-fn stale_attempt_answer_completes_matching_wait() {
+fn retired_attempt_cannot_replace_the_current_link() {
     let (_directory, mut desktop) = numbered_queue(20);
     let now = Instant::now();
     let first = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
@@ -948,7 +1290,7 @@ fn stale_attempt_answer_completes_matching_wait() {
     let effects = action(&mut desktop, UiAction::PlayQueueRow(0), now);
     let current = fetching(&effects, numbered(0));
     assert_ne!(first, current);
-    // The first job's answer for v0 arrives late; the load waiting for v0 takes it.
+    // Only the current attempt can satisfy this wait, including after a URL was rejected.
     let effects = fetched(
         &mut desktop,
         first,
@@ -956,7 +1298,24 @@ fn stale_attempt_answer_completes_matching_wait() {
         Ok(numbered_stream(0)),
         now,
     );
-    assert_eq!(loaded_url(&effects), Some(numbered_stream(0).url));
+    assert!(loading(&effects).is_none());
+    assert_eq!(
+        loaded_url(&fetched(
+            &mut desktop,
+            current,
+            numbered(0),
+            Ok(numbered_stream(0)),
+            now
+        )),
+        Some(numbered_stream(0).url)
+    );
+    fetched(
+        &mut desktop,
+        first,
+        numbered(0),
+        Ok(numbered_stream(99)),
+        now,
+    );
     // A stale failure does not end a wait that the current job can still answer.
     let effects = action(&mut desktop, UiAction::PlayQueueRow(15), now);
     let latest = fetching(&effects, numbered(15));
@@ -976,6 +1335,10 @@ fn stale_attempt_answer_completes_matching_wait() {
         now,
     );
     assert_eq!(loaded_url(&effects), Some(numbered_stream(15).url));
+    assert_eq!(
+        loaded_url(&action(&mut desktop, UiAction::PlayQueueRow(0), now)),
+        Some(numbered_stream(0).url)
+    );
 }
 
 #[test]
@@ -1058,27 +1421,70 @@ fn incomplete_batch_results_are_not_cached() {
 
 #[test]
 fn cache_evicts_least_recent_past_capacity() {
-    let (_directory, mut desktop) = numbered_queue(14);
+    let (_directory, mut desktop) = numbered_queue(15);
     let now = Instant::now();
-    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
-    for index in 1..14 {
-        fetched(
-            &mut desktop,
-            attempt,
-            numbered(index),
-            Ok(numbered_stream(index)),
-            now,
-        );
+    let mut effects = action(&mut desktop, UiAction::Resume, now);
+    for start in [0, 7, 14] {
+        let (attempt, videos) = fetch_of(&effects).unwrap();
+        for (index, video) in (start..).zip(videos) {
+            fetched(
+                &mut desktop,
+                attempt,
+                video,
+                Ok(numbered_stream(index)),
+                now,
+            );
+        }
+        desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+        if start != 14 {
+            effects = action(&mut desktop, UiAction::PlayQueueRow(start + 7), now);
+        }
     }
-    // Entry 1 was inserted first of the 13, so it is the one evicted.
-    let effects = action(&mut desktop, UiAction::PlayQueueRow(1), now);
-    assert!(cancels_fetch(&effects));
-    assert_eq!(fetch_of(&effects).unwrap().1, [numbered(1)]);
-    for index in 2..14 {
+    for index in 1..15 {
         let effects = action(&mut desktop, UiAction::PlayQueueRow(index), now);
         assert_eq!(loaded_url(&effects), Some(numbered_stream(index).url));
-        assert!(fetch_of(&effects).is_none());
     }
+    fetching(
+        &action(&mut desktop, UiAction::PlayQueueRow(0), now),
+        numbered(0),
+    );
+}
+
+#[test]
+fn playlist_starters_survive_cache_churn_as_playback_moves() {
+    let (_directory, mut desktop) = numbered_queue(21);
+    let now = Instant::now();
+    resume_with_cache(&mut desktop, now, Ok(()));
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import("PLchoices".into()),
+        now,
+    ));
+    let songs = listing(
+        request.2.clone(),
+        ('A'..='D').map(|c| track(youtube(c), "Choice")).collect(),
+    );
+    finish(&mut desktop, request, Ok(songs), now);
+    action(&mut desktop, UiAction::AddOpening(3), now);
+    let (attempt, choices) =
+        fetch_of(&desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now)).unwrap();
+    assert_eq!(&choices[..2], &[video('D'), video('A')]);
+    for choice in &choices {
+        fetched(&mut desktop, attempt, choice.clone(), Ok(stream()), now);
+    }
+    desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+    for cursor in [7, 14] {
+        let effects = action(&mut desktop, UiAction::PlayQueueRow(cursor), now);
+        let (attempt, queue) = fetch_of(&effects).unwrap();
+        for (index, id) in (cursor..).zip(queue) {
+            fetched(&mut desktop, attempt, id, Ok(numbered_stream(index)), now);
+        }
+        assert!(desktop
+            .dispatch(DesktopEvent::FetchDone { attempt }, now)
+            .is_empty());
+    }
+    assert!(loading(&action(&mut desktop, UiAction::PlayInOrder, now)).is_some());
+    assert!(loading(&action(&mut desktop, UiAction::Shuffle, now)).is_some());
 }
 
 #[test]
@@ -1843,7 +2249,7 @@ fn playlist_rows_carry_name_selection_count_and_every_state() {
     action(&mut desktop, UiAction::TogglePlaylist(five), now);
 
     let expected = |name: &str, selected, count, state| PlaylistRow {
-        can_retry: name != "Line 4",
+        can_retry: name != "https://invalid.example",
         name: name.into(),
         favourites: name == "Favourites",
         selected,
@@ -1862,8 +2268,8 @@ fn playlist_rows_carry_name_selection_count_and_every_state() {
             expected("PLqueued", true, None, PlaylistState::Queued),
             expected("PLcancelled", true, None, PlaylistState::Cancelled),
             expected(
-                "Line 4",
-                true,
+                "https://invalid.example",
+                false,
                 None,
                 PlaylistState::Failed("Enter a YouTube playlist link or ID.".into())
             ),

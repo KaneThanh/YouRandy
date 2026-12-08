@@ -57,12 +57,13 @@ const DEFAULT_CLIENT: (i32, i32) = (1080, 700);
 const WIDE: i32 = 1000;
 /// In the system menu, where Windows uses the low four bits itself.
 const EXIT_COMMAND: usize = 0x0010;
-const LISTS: [Id; 5] = [
+const LISTS: [Id; 6] = [
     Id::Playlists,
     Id::Tracks,
     Id::Opening,
     Id::Queue,
     Id::Unavailable,
+    Id::SavedPlaylists,
 ];
 const TABS: [Id; 3] = [Id::TracksTab, Id::OpeningTab, Id::QueueTab];
 /// Text fields, whose frames are part of the surface behind them.
@@ -90,6 +91,7 @@ thread_local! {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UiAction {
     RecallLinks,
+    ForgetLink(crate::catalog::PlaylistId),
     Import(String),
     TogglePlaylist(usize),
     CancelImport(usize),
@@ -98,6 +100,7 @@ pub enum UiAction {
     RemoveOpening(usize),
     MoveOpeningUp(usize),
     MoveOpeningDown(usize),
+    PlayInOrder,
     Shuffle,
     Resume,
     PlayQueueRow(usize),
@@ -173,7 +176,7 @@ pub struct PlaylistRow {
     /// Tracks available; `None` until known.
     pub count: Option<usize>,
     pub state: PlaylistState,
-    /// False for a line that is no playlist link, so there is nothing to import again.
+    /// A retry is useful for an interrupted import with a valid, accessible source.
     pub can_retry: bool,
 }
 
@@ -226,6 +229,7 @@ pub struct ViewState {
     pub can_play_pause: bool,
     pub can_retry_playback: bool,
     pub play_requested: bool,
+    pub loading: bool,
     pub playing: bool,
     pub spotify_configured: bool,
     pub can_disconnect_spotify: bool,
@@ -273,6 +277,7 @@ impl Default for ViewState {
             can_play_pause: false,
             can_retry_playback: false,
             play_requested: false,
+            loading: false,
             playing: false,
             spotify_configured: false,
             can_disconnect_spotify: false,
@@ -345,6 +350,7 @@ impl Ui {
             saved_playlists: RefCell::default(),
             rows: RefCell::default(),
             playlist_rows: RefCell::default(),
+            playlist_lines: RefCell::default(),
             track_rows: RefCell::new([Rc::new(|_| None), Rc::new(|_| None)]),
             hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
             hover: Cell::new(None),
@@ -353,6 +359,7 @@ impl Ui {
             queue_cursor: Cell::new(None),
             queue_total: Cell::new(0),
             playing: Cell::new(false),
+            loading: Cell::new(false),
             unavailable_count: Cell::new(0),
             expanded: Cell::new(false),
             searching: Cell::new(false),
@@ -454,25 +461,10 @@ impl Ui {
     }
 
     pub fn show_saved_links(&self, links: Vec<SavedPlaylist>) {
-        let combo = self.state[Id::SavedPlaylists];
-        unsafe {
-            SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-            for (index, link) in links.iter().enumerate() {
-                let label = match &link.details {
-                    Some((name, 1)) => format!("{name} (1 track)"),
-                    Some((name, count)) => format!("{name} ({count} tracks)"),
-                    None => format!("{} (not imported yet)", link.id.provider_link()),
-                };
-                let row = SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-                if row >= 0 {
-                    SendMessageW(combo, CB_SETITEMDATA, row as usize, index as isize);
-                }
-            }
-            self.state.saved_playlists.replace(links);
-            ShowWindow(combo, SW_SHOW);
-            SetFocus(combo);
-            SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
-        }
+        let count = links.len();
+        self.state.saved_playlists.replace(links);
+        self.state.set_row_count(Id::SavedPlaylists, count);
+        self.state.show_saved_panel(count > 0);
     }
 
     /// Updates only the progress controls.
@@ -524,6 +516,32 @@ impl Ui {
         let track_rows = [&model.track_row, &model.queue_row].map(Rc::clone);
         state.track_rows.replace(track_rows);
         state.playlist_rows.replace(Rc::clone(&model.playlist_rows));
+        let mut playlist_lines = Vec::with_capacity(model.playlists.len);
+        for row in 0..model.playlists.len {
+            playlist_lines.push((row, false));
+            if model.playlist_rows.get(row).is_some_and(
+                |item| matches!(&item.state, PlaylistState::Failed(message) if !message.is_empty()),
+            ) {
+                playlist_lines.push((row, true));
+            }
+        }
+        let playlist_count = playlist_lines.len();
+        // An import may fail above the keyboard focus, inserting a detail line.
+        let focused = state.focused_row(Id::Playlists).and_then(|index| {
+            let current = *state.playlist_lines.borrow().get(index)?;
+            if playlist_lines.get(index) == Some(&current) {
+                return None;
+            }
+            playlist_lines
+                .iter()
+                .position(|line| *line == current)
+                .or_else(|| {
+                    playlist_lines
+                        .iter()
+                        .position(|line| *line == (current.0, false))
+                })
+        });
+        let previous_playlist_count = state.playlist_lines.replace(playlist_lines).len();
         let rows = [
             &model.playlists,
             &model.tracks,
@@ -534,10 +552,15 @@ impl Ui {
         for (index, (id, rows)) in LISTS.into_iter().zip(rows).enumerate() {
             let list = state[id];
             let previous = std::mem::replace(&mut state.rows.borrow_mut()[index], rows.clone());
-            if previous.len != rows.len {
+            if id == Id::Playlists && playlist_count != previous_playlist_count {
+                state.set_row_count(id, playlist_count);
+            } else if id != Id::Playlists && previous.len != rows.len {
                 state.set_row_count(id, rows.len);
             }
             unsafe { InvalidateRect(list, null(), 0) };
+        }
+        if let Some(row) = focused {
+            state.focus_row(Id::Playlists, row);
         }
         let opening = match model.opening.len {
             0 => "Opening".into(),
@@ -571,9 +594,19 @@ impl Ui {
         set_text(state[Id::Subtitle], &model.subtitle);
         let names = ["Add to favourites", "Remove from favourites"];
         state.set_on(Id::Favourite, model.favourite, names);
-        state.set_on(Id::PlayPause, model.play_requested, ["Play", "Pause"]);
+        if state.loading.replace(model.loading) != model.loading {
+            state.update_loading_timer();
+            unsafe { InvalidateRect(state[Id::PlayPause], null(), 0) };
+        }
+        let pause = if model.loading {
+            "Loading, Pause"
+        } else {
+            "Pause"
+        };
+        state.set_on(Id::PlayPause, model.play_requested, ["Play", pause]);
         state.set_toast(&model.status, model.status_error, model.can_retry_playback);
         for (id, enabled) in [
+            (Id::PlayInOrder, model.can_shuffle),
             (Id::Shuffle, model.can_shuffle),
             (Id::Resume, model.can_resume),
             (Id::Replay, model.can_replay),
@@ -659,6 +692,7 @@ enum Id {
     Recordings,
     Video,
     ConfirmRecording,
+    PlayInOrder,
     Shuffle,
     Resume,
     Replay,
@@ -700,7 +734,6 @@ type Controls = [HWND; Id::Count as usize];
 
 #[derive(Clone, Copy, PartialEq)]
 enum ControlClass {
-    Combo,
     Slider,
     Button,
     Text,
@@ -780,6 +813,8 @@ struct WindowState {
     saved_playlists: RefCell<Vec<SavedPlaylist>>,
     rows: RefCell<[Rows; LISTS.len()]>,
     playlist_rows: RefCell<Rc<Vec<PlaylistRow>>>,
+    /// Maps native list items to playlist rows, reserving a second item for each inline error.
+    playlist_lines: RefCell<Vec<(usize, bool)>>,
     /// `ViewState::track_row` and `queue_row`.
     track_rows: RefCell<[Rc<dyn Fn(usize) -> Option<TrackRow>>; 2]>,
     /// `ViewState::track_favourite` and `queue_favourite`.
@@ -791,6 +826,7 @@ struct WindowState {
     queue_cursor: Cell<Option<usize>>,
     queue_total: Cell<usize>,
     playing: Cell<bool>,
+    loading: Cell<bool>,
     unavailable_count: Cell<usize>,
     /// Whether the unavailable list is expanded over the play queue.
     expanded: Cell<bool>,
@@ -912,8 +948,6 @@ impl WindowState {
         for control in controls.chain([&self.tips]) {
             let name = if high_contrast {
                 null()
-            } else if self[Id::SavedPlaylists] == *control {
-                w!("DarkMode_CFD")
             } else {
                 w!("DarkMode_Explorer")
             };
@@ -944,6 +978,7 @@ impl WindowState {
 
     fn apply_settings(&self, settings: Settings) {
         self.settings.set(settings);
+        self.update_loading_timer();
         let backdrop = theme::apply_backdrop(self.window, settings);
         self.painter
             .set_palette(Palette::new(backdrop, settings.high_contrast));
@@ -1135,23 +1170,10 @@ impl WindowState {
         place(Id::Input, 43, first + 56, 194, 54);
         place(Id::Import, 32, first + 129, 104, 32);
         place(Id::RecallLinks, 144, first + 129, 104, 32);
-        // The list of saved links drops down from the place of the two buttons.
-        place(Id::SavedPlaylists, 32, first + 129, 216, 260);
-        unsafe {
-            // As high as the buttons, with the 3 pixels that the combo box adds on each side.
-            let inside = scale(32, dpi) as isize - 6;
-            SendMessageW(
-                self[Id::SavedPlaylists],
-                CB_SETITEMHEIGHT,
-                usize::MAX,
-                inside,
-            );
-            // Links that were never imported start alike and differ only at their end.
-            let width = scale(420, dpi) as usize;
-            SendMessageW(self[Id::SavedPlaylists], CB_SETDROPPEDWIDTH, width, 0);
-        }
+        place(Id::SavedPlaylists, 32, first + 177, 216, last - first - 281);
         place(Id::Playlists, 32, first + 177, 216, last - first - 281);
-        place(Id::Shuffle, 32, last - 92, 216, 44);
+        place(Id::PlayInOrder, 32, last - 92, 104, 44);
+        place(Id::Shuffle, 144, last - 92, 104, 44);
         place(Id::Resume, 32, last - 36, 216, 36);
         place(Id::Replay, 32, last - 36, 216, 36);
 
@@ -1307,14 +1329,64 @@ impl WindowState {
         usize::try_from(index).ok()
     }
 
+    fn saved_panel_open(&self) -> bool {
+        unsafe { GetWindowLongPtrW(self[Id::SavedPlaylists], GWL_STYLE) as u32 & WS_VISIBLE != 0 }
+    }
+
+    fn show_saved_panel(&self, open: bool) {
+        self.show(Id::SavedPlaylists, open);
+        self.show(Id::Playlists, !open);
+        unsafe {
+            SetFocus(
+                self[if open {
+                    Id::SavedPlaylists
+                } else {
+                    Id::RecallLinks
+                }],
+            );
+            InvalidateRect(self[Id::RecallLinks], null(), 0);
+            InvalidateRect(self[Id::SavedPlaylists], null(), 0);
+        }
+    }
+
+    fn choose_saved_link(&self, row: usize) {
+        let links = self.saved_playlists.borrow();
+        let Some(link) = links.get(row) else { return };
+        let input = self[Id::Input];
+        let mut draft = get_text(input);
+        if !draft
+            .lines()
+            .filter_map(|line| parse_playlist(line).ok())
+            .any(|id| id == link.id)
+        {
+            if !draft.is_empty() && !draft.ends_with('\n') {
+                draft.push_str("\r\n");
+            }
+            draft.push_str(&link.id.provider_link());
+            set_text(input, &draft);
+            self.fit_input();
+        }
+        self.show_saved_panel(false);
+    }
+
     fn command(&self, id: u16) -> Option<UiAction> {
         if self.controls.get(id as usize)?.is_null() {
             return None;
         }
         match id {
-            id if id == Id::Import as u16 => Some(UiAction::Import(get_text(self[Id::Input]))),
+            id if id == Id::Import as u16 => {
+                if self.saved_panel_open() {
+                    self.show_saved_panel(false);
+                }
+                Some(UiAction::Import(get_text(self[Id::Input])))
+            }
+            id if id == Id::RecallLinks as u16 && self.saved_panel_open() => {
+                self.show_saved_panel(false);
+                None
+            }
             id if id == Id::RecallLinks as u16 => Some(UiAction::RecallLinks),
             id if id == Id::ConfirmRecording as u16 => self.confirm_recording(),
+            id if id == Id::PlayInOrder as u16 => Some(UiAction::PlayInOrder),
             id if id == Id::Shuffle as u16 => Some(UiAction::Shuffle),
             id if id == Id::Resume as u16 => Some(UiAction::Resume),
             id if id == Id::Replay as u16 => Some(UiAction::Replay),
@@ -1447,15 +1519,11 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         ),
         (Id::Import, BUTTON, "Import", 0),
         (Id::RecallLinks, BUTTON, "Saved links", 0),
-        (
-            Id::SavedPlaylists,
-            ControlClass::Combo,
-            "",
-            CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
-        ),
+        (Id::SavedPlaylists, LIST, "Saved links", OWNER_DATA),
         (Id::ConnectSpotify, BUTTON, "Connect Spotify", 0),
         (Id::DisconnectSpotify, BUTTON, "Disconnect Spotify", 0),
         (Id::Playlists, LIST, "Playlists", OWNER_DATA),
+        (Id::PlayInOrder, BUTTON, "Play", 0),
         (Id::Shuffle, BUTTON, "Shuffle", 0),
         (Id::Resume, BUTTON, "Resume last session", 0),
         (Id::Replay, BUTTON, "Replay this order", 0),
@@ -1537,7 +1605,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
                 WS_TABSTOP
             };
         let class_name = match class {
-            ControlClass::Combo => w!("COMBOBOX"),
             ControlClass::Slider => TRACKBAR_CLASSW,
             BUTTON => w!("BUTTON"),
             TEXT => w!("STATIC"),
@@ -1567,7 +1634,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         if control.is_null() {
             return Err(Error::from_win32());
         }
-        if class == ControlClass::Combo || id == Id::Status {
+        if matches!(id, Id::SavedPlaylists | Id::Status) {
             unsafe { ShowWindow(control, SW_HIDE) };
         }
         if class == ControlClass::Slider {
@@ -1593,7 +1660,6 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
     for (id, message, hint) in [
         (Id::TracksSearch, EM_SETCUEBANNER, HINTS[1]),
         (Id::QueueSearch, EM_SETCUEBANNER, HINTS[2]),
-        (Id::SavedPlaylists, CB_SETCUEBANNER, "Choose a saved link"),
     ] {
         let (control, hint) = (controls[id as usize], wide(hint));
         unsafe { SendMessageW(control, message, 1, hint.as_ptr() as isize) };
@@ -1906,39 +1972,6 @@ unsafe extern "system" fn window_proc(
             }
         }
         WM_SIZE if wparam != SIZE_MINIMIZED as usize => state.layout(),
-        WM_COMMAND if wparam as u16 == Id::SavedPlaylists as u16 => {
-            let combo = state[Id::SavedPlaylists];
-            match (wparam >> 16) as u32 {
-                CBN_SELENDOK => {
-                    let row = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
-                    let index = unsafe { SendMessageW(combo, CB_GETITEMDATA, row as usize, 0) };
-                    if let Some(link) = state.saved_playlists.borrow().get(index as usize) {
-                        let input = state[Id::Input];
-                        let mut draft = get_text(input);
-                        if !draft
-                            .lines()
-                            .filter_map(|line| parse_playlist(line).ok())
-                            .any(|id| id == link.id)
-                        {
-                            if !draft.is_empty() && !draft.ends_with('\n') {
-                                draft.push_str("\r\n");
-                            }
-                            draft.push_str(&link.id.provider_link());
-                            set_text(input, &draft);
-                            // A field of several lines does not report this change.
-                            state.fit_input();
-                        }
-                    }
-                }
-                CBN_CLOSEUP => {
-                    if unsafe { GetFocus() } == combo {
-                        unsafe { SetFocus(state[Id::RecallLinks]) };
-                    }
-                    state.show(Id::SavedPlaylists, false);
-                }
-                _ => {}
-            }
-        }
         WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
             if let Some(action) = state.command(wparam as u16) {
                 (state.send)(action);
@@ -2372,20 +2405,9 @@ mod tests {
                 })
                 .to_vec(),
         );
-        let combo = ui.state[Id::SavedPlaylists];
         assert_eq!(get_text(ui.state[Id::Input]), "PLone\r\nUnfinished draft");
-        unsafe {
-            for row in [0, 1] {
-                SendMessageW(combo, CB_SETCURSEL, row, 0);
-                SendMessageW(
-                    ui.state.window,
-                    WM_COMMAND,
-                    ((CBN_SELENDOK as usize) << 16) | Id::SavedPlaylists as usize,
-                    combo as isize,
-                );
-            }
-            SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
-        }
+        ui.state.choose_saved_link(0);
+        ui.state.choose_saved_link(1);
         assert_eq!(
             get_text(ui.state[Id::Input]),
             "PLone\r\nUnfinished draft\r\nhttps://www.youtube.com/playlist?list=PLtwo"
@@ -2827,7 +2849,7 @@ mod tests {
     }
 
     #[test]
-    fn saved_links_drop_down_inside_the_library_and_return_the_focus() {
+    fn saved_links_open_below_buttons_and_return_focus_when_closed() {
         let ui = Ui::open(|_| {}).unwrap();
         ui.show_saved_links(vec![SavedPlaylist {
             id: crate::catalog::PlaylistId::YouTube("PLone".into()),
@@ -2838,13 +2860,11 @@ mod tests {
         let (field, card) = (ui.state.child_rect(combo), ui.state.surfaces.get()[0]);
         assert!(field.left >= card.left && field.right <= card.right);
         let buttons = ui.state.child_rect(ui.state[Id::Import]);
-        assert_eq!((field.top, field.left), (buttons.top, buttons.left));
-        let height = field.bottom - field.top;
-        assert!(
-            (height - (buttons.bottom - buttons.top)).abs() <= 2,
-            "{height}"
-        );
-        unsafe { SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0) };
+        assert!(field.top >= buttons.bottom);
+        assert_eq!(field.left, buttons.left);
+        assert!(visible(&ui, Id::RecallLinks));
+        assert!(!visible(&ui, Id::Playlists));
+        press(&ui, Id::RecallLinks);
         assert!(!visible(&ui, Id::SavedPlaylists));
         assert_eq!(unsafe { GetFocus() }, ui.state[Id::RecallLinks]);
     }
@@ -2884,6 +2904,7 @@ mod tests {
         // No wildcard: a new action must be given a place here.
         Some(match action {
             UiAction::RecallLinks => "RecallLinks",
+            UiAction::ForgetLink(_) => "ForgetLink",
             UiAction::Import(_) => "Import",
             UiAction::TogglePlaylist(_) => "TogglePlaylist",
             UiAction::CancelImport(_) => "CancelImport",
@@ -2892,6 +2913,7 @@ mod tests {
             UiAction::RemoveOpening(_) => "RemoveOpening",
             UiAction::MoveOpeningUp(_) => "MoveOpeningUp",
             UiAction::MoveOpeningDown(_) => "MoveOpeningDown",
+            UiAction::PlayInOrder => "PlayInOrder",
             UiAction::Shuffle => "Shuffle",
             UiAction::Resume => "Resume",
             UiAction::PlayQueueRow(_) => "PlayQueueRow",
@@ -2974,6 +2996,7 @@ mod tests {
             for id in [
                 Id::Import,
                 Id::RecallLinks,
+                Id::PlayInOrder,
                 Id::Shuffle,
                 Id::Resume,
                 Id::Back,
@@ -2985,6 +3008,16 @@ mod tests {
             ] {
                 use_button(&ui, id);
             }
+            ui.show_saved_links(
+                ["PLa", "PLb"]
+                    .map(|id| SavedPlaylist {
+                        id: crate::catalog::PlaylistId::YouTube(id.into()),
+                        details: None,
+                    })
+                    .to_vec(),
+            );
+            keys(&ui, Id::SavedPlaylists, &[(WM_KEYDOWN, VK_DELETE)]);
+            use_button(&ui, Id::RecallLinks);
             let list = [VK_SPACE, VK_DELETE, VK_F5].map(|key| (WM_KEYDOWN, key));
             keys(&ui, Id::Playlists, &list);
             use_button(&ui, Id::TracksTab);
@@ -3026,6 +3059,7 @@ mod tests {
             let sent: BTreeSet<_> = receive.try_iter().filter_map(|sent| name(&sent)).collect();
             let all = BTreeSet::from([
                 "RecallLinks",
+                "ForgetLink",
                 "Import",
                 "TogglePlaylist",
                 "CancelImport",
@@ -3034,6 +3068,7 @@ mod tests {
                 "RemoveOpening",
                 "MoveOpeningUp",
                 "MoveOpeningDown",
+                "PlayInOrder",
                 "Shuffle",
                 "Resume",
                 "PlayQueueRow",

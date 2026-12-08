@@ -164,6 +164,10 @@ impl Session {
         matches!(self.phase, Phase::Resolving | Phase::Loaded) && !self.want_pause
     }
 
+    pub fn loading(&self) -> bool {
+        self.play_requested() && !self.playing()
+    }
+
     pub fn deadline(&self) -> Option<Instant> {
         self.timer
     }

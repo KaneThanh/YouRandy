@@ -31,8 +31,10 @@ use windows_sys::Win32::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SourceError {
     Cancelled,
+    ExtractorStart,
     Network(String),
     Unavailable(String),
+    PrivatePlaylist,
     /// YouTube reports the video itself is gone for everyone signed out: removed, private or blocked here.
     Removed(String),
     Unsupported(String),
@@ -43,6 +45,10 @@ impl std::fmt::Display for SourceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("Request cancelled"),
+            Self::ExtractorStart => {
+                f.write_str("Cannot start yt-dlp.exe. Check the app installation.")
+            }
+            Self::PrivatePlaylist => f.write_str("Private. Use public/unlisted list."),
             Self::Network(s)
             | Self::Unavailable(s)
             | Self::Removed(s)
@@ -150,7 +156,10 @@ impl Source {
         if cancel.load(Ordering::Acquire) {
             return Err(SourceError::Cancelled);
         }
-        let exe = self.exe.canonicalize()?;
+        let exe = self
+            .exe
+            .canonicalize()
+            .map_err(|_| SourceError::ExtractorStart)?;
         let mut cmd = Command::new(&exe);
         cmd.current_dir(
             exe.parent()
@@ -167,7 +176,7 @@ impl Source {
         .stderr(Stdio::piped())
         .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let job = job()?;
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().map_err(|_| SourceError::ExtractorStart)?;
         if let Err(err) = attach_and_resume(&job, &child) {
             let _ = child.kill();
             let _ = child.wait();
@@ -358,6 +367,33 @@ fn classify(line: &str) -> Option<SourceError> {
             "YouTube is limiting requests right now. Try again later.".into(),
         ));
     }
+    if error && line.contains("playlist") {
+        let unavailable = [
+            "does not exist",
+            "doesn't exist",
+            "could not be found",
+            "not found",
+            "unavailable",
+            "not available",
+        ]
+        .iter()
+        .any(|phrase| line.contains(phrase));
+        let privacy = line
+            .split_once("playlist is private")
+            .or_else(|| line.split_once("private playlist"));
+        if let Some((before, after)) = privacy.filter(|_| !unavailable) {
+            // An alternative ("private, or ...") reports uncertain availability.
+            let after = after.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+            if !after.starts_with("or ") && !before.ends_with("or the ") {
+                return Some(SourceError::PrivatePlaylist);
+            }
+        }
+        if unavailable || line.contains("private") {
+            return Some(SourceError::Unavailable(
+                crate::catalog::PLAYLIST_LINK_HINT.into(),
+            ));
+        }
+    }
     if error
         && [
             "video unavailable",
@@ -520,6 +556,30 @@ fn attach_and_resume(job: &OwnedHandle, child: &Child) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{classify, error_video_id, SourceError};
+
+    #[test]
+    fn only_explicit_diagnostics_identify_private_playlists() {
+        let error = |message| classify(&format!("ERROR: [youtube:tab] PLfixture: {message}"));
+        for message in [
+            "This playlist is private",
+            "Private playlist. Sign in to view.",
+        ] {
+            assert_eq!(error(message), Some(SourceError::PrivatePlaylist));
+        }
+        for message in [
+            "The playlist does not exist",
+            "This playlist is unavailable or private",
+            "This playlist is private, or it does not exist",
+            "This playlist is inaccessible: it doesn't exist, or the playlist is private",
+        ] {
+            assert_eq!(
+                error(message),
+                Some(SourceError::Unavailable(
+                    crate::catalog::PLAYLIST_LINK_HINT.into()
+                ))
+            );
+        }
+    }
 
     #[test]
     fn error_video_id_reads_id_from_youtube_error_line() {

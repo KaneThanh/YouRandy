@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::{RectVisible, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT},
     UI::Input::KeyboardAndMouse::{
         GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN,
-        VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
+        VK_ESCAPE, VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
     },
 };
 
@@ -20,8 +20,8 @@ pub(super) struct Hover {
 }
 
 // Beside the timers of `controls`.
-const SPIN_TIMER: usize = 0x5903;
-const SPIN_FRAME_MS: u32 = 40;
+pub(super) const SPIN_TIMER: usize = 0x5903;
+pub(super) const SPIN_FRAME_MS: u32 = 40;
 /// One turn of the circle on a playlist that is being read.
 const SPIN_MS: u128 = 1_000;
 
@@ -113,7 +113,32 @@ pub(super) unsafe fn copy_text(text: &str, output: *mut u16, capacity: i32) {
 }
 
 impl WindowState {
+    fn playlist_line(&self, row: usize) -> (usize, bool) {
+        self.playlist_lines
+            .borrow()
+            .get(row)
+            .copied()
+            .unwrap_or((row, false))
+    }
+
     fn label(&self, id: Id, row: usize) -> String {
+        let row = if id == Id::Playlists {
+            self.playlist_line(row).0
+        } else {
+            row
+        };
+        if id == Id::SavedPlaylists {
+            return self
+                .saved_playlists
+                .borrow()
+                .get(row)
+                .map(|link| match &link.details {
+                    Some((name, 1)) => format!("{name} (1 track)"),
+                    Some((name, n)) => format!("{name} ({n} tracks)"),
+                    None => link.id.provider_link(),
+                })
+                .unwrap_or_default();
+        }
         let index = LISTS.iter().position(|list| *list == id);
         let rows = index.map(|index| self.rows.borrow()[index].clone());
         rows.and_then(|rows| rows.get(row)).unwrap_or_default()
@@ -167,8 +192,23 @@ impl WindowState {
                     vec![(Icon::Up, up), (Icon::Down, down), (Icon::Remove, remove)],
                 )
             }
+            Id::SavedPlaylists => (
+                4,
+                0,
+                vec![(
+                    Icon::Trash,
+                    self.saved_playlists
+                        .borrow()
+                        .get(row)
+                        .map(|link| UiAction::ForgetLink(link.id.clone())),
+                )],
+            ),
             Id::Playlists => {
                 let playlists = self.playlist_rows.borrow();
+                let (row, detail) = self.playlist_line(row);
+                if detail {
+                    return Vec::new();
+                }
                 let playlist = playlists.get(row);
                 let icon = match playlist.map(|row| &row.state) {
                     Some(PlaylistState::Queued | PlaylistState::Reading(_)) => {
@@ -253,10 +293,14 @@ impl WindowState {
         };
         let action = match self.icon_at(id, row, point) {
             // The first click on Retry may have put Cancel in its place.
-            Some(_) if double && id == Id::Playlists => None,
+            Some(_) if double && matches!(id, Id::Playlists | Id::SavedPlaylists) => None,
             Some(icon) => icon.action,
             None => match id {
-                Id::Playlists => Some(UiAction::TogglePlaylist(row)),
+                Id::SavedPlaylists if !double => {
+                    self.choose_saved_link(row);
+                    None
+                }
+                Id::Playlists => Some(UiAction::TogglePlaylist(self.playlist_line(row).0)),
                 // The first click already plays the row.
                 Id::Queue if !double => Some(UiAction::PlayQueueRow(row)),
                 _ => None,
@@ -282,7 +326,15 @@ impl WindowState {
     /// What a key does on the focused row.
     fn key_action(&self, id: Id, key: u16, alt: bool) -> Option<UiAction> {
         let row = self.focused_row(id)?;
+        let row = if id == Id::Playlists {
+            self.playlist_line(row).0
+        } else {
+            row
+        };
         Some(match (id, key, alt) {
+            (Id::SavedPlaylists, VK_DELETE, false) => {
+                UiAction::ForgetLink(self.saved_playlists.borrow().get(row)?.id.clone())
+            }
             (Id::Playlists, VK_SPACE | VK_RETURN, false) => UiAction::TogglePlaylist(row),
             (Id::Playlists, VK_DELETE, false) => UiAction::CancelImport(row),
             (Id::Playlists, VK_F5, false) => UiAction::RetryImport(row),
@@ -313,13 +365,13 @@ impl WindowState {
         }
     }
 
-    fn focused_row(&self, id: Id) -> Option<usize> {
+    pub(super) fn focused_row(&self, id: Id) -> Option<usize> {
         let focused = LVNI_FOCUSED as isize;
         let row = unsafe { SendMessageW(self[id], LVM_GETNEXTITEM, usize::MAX, focused) };
         usize::try_from(row).ok()
     }
 
-    fn focus_row(&self, id: Id, row: usize) {
+    pub(super) fn focus_row(&self, id: Id, row: usize) {
         let mut item: LVITEMW = unsafe { std::mem::zeroed() };
         item.stateMask = LVIS_FOCUSED;
         item.state = LVIS_FOCUSED;
@@ -380,6 +432,19 @@ impl WindowState {
 
     /// What a screen reader says for a row.
     fn row_text(&self, id: Id, row: usize) -> String {
+        if id == Id::Playlists {
+            let (index, detail) = self.playlist_line(row);
+            if detail {
+                if let Some(PlaylistState::Failed(message)) = self
+                    .playlist_rows
+                    .borrow()
+                    .get(index)
+                    .map(|playlist| &playlist.state)
+                {
+                    return message.clone();
+                }
+            }
+        }
         let Some(track) = self.track(id, row) else {
             return self.label(id, row);
         };
@@ -412,6 +477,7 @@ impl WindowState {
             Some(Icon::Heart) => "Add to favourites",
             Some(Icon::HeartFilled) => "Remove from favourites",
             Some(Icon::Add) => "Add to opening tracks",
+            Some(Icon::Trash) => "Delete saved link",
             Some(Icon::Remove) => "Remove",
             Some(Icon::Up) => "Move up",
             Some(Icon::Down) => "Move down",
@@ -457,8 +523,23 @@ impl WindowState {
         let mut number = track.as_ref().map(|track| track.number);
         let (mut title, mut meta, mut sign_size) = (String::new(), String::new(), 0);
         match id {
+            Id::SavedPlaylists => {
+                if let Some(link) = self.saved_playlists.borrow().get(row) {
+                    match &link.details {
+                        Some((name, count)) => {
+                            title = name.clone();
+                            meta = if *count == 1 {
+                                "1 track".into()
+                            } else {
+                                format!("{count} tracks")
+                            };
+                        }
+                        None => title = link.id.provider_link(),
+                    }
+                }
+            }
             Id::Playlists => {
-                if let Some(playlist) = self.playlist_rows.borrow().get(row) {
+                if let Some(playlist) = self.playlist_rows.borrow().get(self.playlist_line(row).0) {
                     title = playlist.name.clone();
                     let read = match playlist.state {
                         PlaylistState::Reading(read) => Some(read),
@@ -477,7 +558,7 @@ impl WindowState {
             Id::Opening => number = Some(row + 1),
             _ => {}
         }
-        if id != Id::Playlists {
+        if !matches!(id, Id::Playlists | Id::SavedPlaylists) {
             title = track.map_or_else(|| self.label(id, row), |track| track.title);
         }
         let number = number.map(|number| number.to_string()).unwrap_or_default();
@@ -486,6 +567,7 @@ impl WindowState {
         let (lead, gap, icon_gap) = match id {
             Id::Playlists => (18, 10, 4),
             Id::Queue => (24, 10, 4),
+            Id::SavedPlaylists => (0, 4, 4),
             Id::Unavailable => (0, 0, 0),
             _ => (28, 12, 12),
         };
@@ -541,12 +623,27 @@ impl WindowState {
         matches!(state, Some(PlaylistState::Reading(_)))
     }
 
+    pub(super) fn draw_spinner(&self, circle: RECT, width: f32, track: Color, arc: Color) {
+        let part = if self.settings.get().animations {
+            (self.opened.elapsed().as_millis() % SPIN_MS) as f32 / SPIN_MS as f32
+        } else {
+            0.0
+        };
+        self.painter.ring(
+            circle,
+            (circle.right - circle.left) as f32 / 2.0,
+            width,
+            track.faded(0.35),
+        );
+        self.painter.arc(circle, width, part, arc);
+    }
+
     /// Keeps the circle turning while a playlist is read, and redraws only its place.
     pub(super) fn spin(&self) {
         let list = self[Id::Playlists];
-        let count = self.playlist_rows.borrow().len();
+        let count = self.playlist_lines.borrow().len();
         let mut turning = false;
-        for row in (0..count).filter(|row| self.reading(*row)) {
+        for row in (0..count).filter(|row| self.reading(self.playlist_line(*row).0)) {
             turning = self.settings.get().animations;
             if let Some(area) = row_rect(list, row) {
                 let mark = self.content(Id::Playlists, row, area).lead;
@@ -588,7 +685,9 @@ impl WindowState {
 
     fn draw_row(&self, id: Id, row: usize, area: RECT, content: &Content) {
         let playlists = Rc::clone(&self.playlist_rows.borrow());
-        let playlist = playlists.get(row).filter(|_| id == Id::Playlists);
+        let playlist = (id == Id::Playlists)
+            .then(|| self.playlist_line(row))
+            .and_then(|(index, detail)| playlists.get(index).map(|item| (item, detail)));
         let cursor = self.queue_cursor.get().filter(|_| id == Id::Queue);
         let playing = cursor == Some(row);
         // In the queue the strong fill marks only the playing row.
@@ -634,7 +733,18 @@ impl WindowState {
             painter.fill(bar, px(3) as f32 / 2.0, accent);
         }
 
-        if let Some(playlist) = playlist {
+        if let Some((playlist, detail)) = playlist {
+            if detail {
+                if let PlaylistState::Failed(reason) = &playlist.state {
+                    let bounds = RECT {
+                        left: area.left + px(10),
+                        right: area.right - px(6),
+                        ..area
+                    };
+                    painter.text(reason, bounds, Type::Status, ink(theme::DANGER));
+                }
+                return;
+            }
             let reading = matches!(playlist.state, PlaylistState::Reading(_));
             let centred = |size: i32| {
                 let left = (content.lead.left + content.lead.right - size) / 2;
@@ -656,13 +766,7 @@ impl WindowState {
                 (false, false) => painter.outline(dot, round, secondary),
             }
             if reading {
-                let part = match self.settings.get().animations {
-                    true => (self.opened.elapsed().as_millis() % SPIN_MS) as f32 / SPIN_MS as f32,
-                    false => 0.0,
-                };
-                let (circle, width) = (centred(px(16)), px(2) as f32);
-                painter.ring(circle, px(8) as f32, width, secondary.faded(0.35));
-                painter.arc(circle, width, part, accent);
+                self.draw_spinner(centred(px(16)), px(2) as f32, secondary, accent);
                 let line = RECT {
                     left: area.left + px(10),
                     top: area.bottom - px(2),
@@ -758,6 +862,18 @@ pub(super) unsafe extern "system" fn list_proc(
         WM_MOUSELEAVE if state.hover.get().is_some_and(|hover| hover.list == id) => {
             state.set_hover(id, None);
         }
+        WM_KEYDOWN if id == Id::SavedPlaylists && wparam == VK_ESCAPE as usize => {
+            state.show_saved_panel(false);
+            return 0;
+        }
+        WM_KEYDOWN if id == Id::SavedPlaylists && matches!(wparam as u16, VK_RETURN | VK_SPACE) => {
+            if lparam & (1 << 30) == 0 {
+                if let Some(row) = state.focused_row(id) {
+                    state.choose_saved_link(row);
+                }
+            }
+            return 0;
+        }
         WM_KEYDOWN if unsafe { GetKeyState(VK_CONTROL.into()) } >= 0 => {
             if let Some(action) = state.key_action(id, wparam as u16, false) {
                 // Holding a key must not toggle or remove again and again.
@@ -776,7 +892,10 @@ pub(super) unsafe extern "system" fn list_proc(
         // Finding a title by its first letters would read the whole list.
         WM_CHAR => return 0,
         // Otherwise IsDialogMessage keeps Enter for a default button.
-        WM_GETDLGCODE if wparam == VK_RETURN as usize => {
+        WM_GETDLGCODE
+            if wparam == VK_RETURN as usize
+                || (id == Id::SavedPlaylists && wparam == VK_ESCAPE as usize) =>
+        {
             return default() | DLGC_WANTMESSAGE as isize;
         }
         // Coming in by Tab, the list view focuses no row.
@@ -941,6 +1060,32 @@ mod tests {
                 DispatchMessageW(&message);
             }
         }
+    }
+
+    #[test]
+    fn saved_link_trash_and_title_have_separate_click_targets() {
+        let (ui, receive) = open(96);
+        let link = SavedPlaylist {
+            id: crate::catalog::PlaylistId::YouTube("PLone".into()),
+            details: Some(("My saved playlist".into(), 3)),
+        };
+        ui.show_saved_links(vec![link.clone()]);
+        let list = ui.state[Id::SavedPlaylists];
+        let row = row_rect(list, 0);
+        let content = ui.state.content(Id::SavedPlaylists, 0, row);
+        assert_eq!(content.meta, "3 tracks");
+        let trash = &content.icons[0];
+        assert_eq!(trash.icon, Icon::Trash);
+        let y = (row.top + row.bottom) / 2;
+        click(list, (trash.area.left + trash.area.right) / 2, y);
+        assert_eq!(
+            receive.try_recv().unwrap(),
+            UiAction::ForgetLink(link.id.clone())
+        );
+        assert!(get_text(ui.state[Id::Input]).is_empty());
+        click(list, content.title_area.left + 2, y);
+        assert_eq!(get_text(ui.state[Id::Input]), link.id.provider_link());
+        assert!(!ui.state.saved_panel_open());
     }
 
     fn focus(list: HWND, row: usize) {
@@ -1158,6 +1303,33 @@ mod tests {
     }
 
     #[test]
+    fn playlist_warnings_fit_the_library_with_its_scrollbar() {
+        let (mut ui, _) = open(96);
+        resize(&ui, Id::Playlists, 216, 120);
+        ui.render(&model());
+        let mut client: RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetClientRect(ui.state[Id::Playlists], &mut client) };
+        assert!(client.right < 216);
+        let width = client.right - 16;
+        for warning in [
+            crate::catalog::VIDEO_LINK_HINT,
+            crate::catalog::PLAYLIST_LINK_HINT,
+            &crate::source::SourceError::PrivatePlaylist.to_string(),
+        ] {
+            let (used, height) = ui
+                .state
+                .painter
+                .measure(warning, Type::Status, width as f32);
+            assert!(used <= width);
+            assert_eq!(
+                height,
+                ui.state.painter.measure("M", Type::Status, width as f32).1,
+                "{warning}"
+            );
+        }
+    }
+
+    #[test]
     fn a_circle_turns_while_a_playlist_is_read() {
         let (mut ui, _receive) = open(96);
         let list = ui.state[Id::Playlists];
@@ -1303,12 +1475,24 @@ mod tests {
         });
         let list = ui.state[Id::Playlists];
         click(list, 276, 20);
-        click(list, 276, 60);
+        // Each failed link occupies a header and an inline text row.
+        assert_eq!(unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) }, 4);
+        assert!(!ink(&picture(list), 10..100, 40..80, CARD).is_empty());
+        click(list, 276, 100);
         let sent: Vec<_> = receive.try_iter().collect();
         assert_eq!(
             sent,
             [UiAction::RetryImport(0), UiAction::TogglePlaylist(1)]
         );
+        ui.render(&ViewState {
+            playlists: Rows::new(2, |_| String::new()),
+            playlist_rows: Rc::new(vec![
+                failed(true),
+                playlist(PlaylistState::Failed(String::new()), None),
+            ]),
+            ..model()
+        });
+        assert_eq!(unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) }, 3);
     }
 
     #[test]

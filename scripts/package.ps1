@@ -33,6 +33,9 @@ Copy-Item -LiteralPath $executable -Destination $stage
 foreach ($item in $runtimes) { Copy-Item -LiteralPath (Join-Path $runtime $item[0]) -Destination $stage }
 Copy-Item -LiteralPath (Join-Path $runtime 'notices') -Destination $stage -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-notices.md') -Destination $stage
+foreach ($installer in 'Install YouRandy.cmd', 'install-user.ps1') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $installer) -Destination $stage
+}
 $manifest = foreach ($item in $runtimes) {
     [pscustomobject]@{ name=$item[0]; version=$item[1]; sha256=(Get-FileHash -LiteralPath (Join-Path $stage $item[0])).Hash }
 }

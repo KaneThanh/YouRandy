@@ -116,6 +116,53 @@ fn request(effects: &[Effect], ch: char) -> u64 {
 }
 
 #[test]
+fn loading_tracks_only_the_current_generation_and_playback_intent() {
+    let mut f = Fixture::new("AB");
+    assert!(!f.session.loading());
+    let a = f.begin();
+    assert!(f.session.loading());
+    f.send(1, Input::Pause);
+    assert!(!f.session.loading());
+    f.send(2, Input::Play);
+    f.send(3, resolved(a, 'A'));
+    assert!(f.session.loading());
+    f.send(
+        4,
+        Input::Player(PlayerEvent::PlaybackRestarted { generation: a }),
+    );
+    assert!(!f.session.loading());
+    f.send(
+        5,
+        Input::Player(PlayerEvent::Buffering {
+            generation: a,
+            buffering: true,
+        }),
+    );
+    assert!(f.session.loading());
+    f.send(
+        6,
+        Input::Player(PlayerEvent::Buffering {
+            generation: a,
+            buffering: false,
+        }),
+    );
+    assert!(!f.session.loading());
+    let b = request(&f.send(7, Input::Next), 'B');
+    f.send(8, resolved(b, 'B'));
+    f.send(
+        9,
+        Input::Player(PlayerEvent::PlaybackRestarted { generation: a }),
+    );
+    assert!(f.session.loading());
+    f.send(10, failure(b, Failure::Network("offline".into())));
+    assert!(!f.session.loading());
+    f.send(11, Input::Retry);
+    assert!(f.session.loading());
+    f.send(12, Input::Discard);
+    assert!(!f.session.loading());
+}
+
+#[test]
 fn late_resolution_and_eof_cannot_replace_the_second_next() {
     let mut fixture = Fixture::new("ABC");
     let a = fixture.begin();

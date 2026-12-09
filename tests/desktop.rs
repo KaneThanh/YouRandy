@@ -10,6 +10,7 @@ use yourandy::{
     player::{AudioOutput, Player, PlayerEvent},
     recordings::Recordings,
     source::SourceError,
+    spotify_public::SpotifyPublicReader,
     store::{Checkpoint, Store},
     ui::{PlaylistRow, PlaylistState, TrackRow, UiAction},
     windows_host::MediaCommand,
@@ -420,6 +421,205 @@ fn pasting_a_playlist_after_a_video_link_recovers_without_extra_selection() {
 }
 
 #[test]
+fn unsupported_spotify_links_show_a_brief_error_below_each_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut desktop = Desktop::new(
+        Store::open(&dir.path().join("links.sqlite3")).unwrap(),
+        Recordings::default(),
+    )
+    .unwrap();
+    let now = Instant::now();
+    let links = ["album", "artist", "track"]
+        .map(|kind| format!("https://open.spotify.com/{kind}/01AAAAAAAAAAAAAAAAAAAA"));
+    let effects = action(&mut desktop, UiAction::Import(links.join("\n")), now);
+    assert!(effects.is_empty());
+    for (row, link) in desktop.view().playlist_rows[1..].iter().zip(&links) {
+        assert_eq!(&row.name, link);
+        assert!(
+            matches!(&row.state, PlaylistState::Failed(message) if message.contains("Spotify playlist"))
+        );
+        assert!(!row.selected && !row.can_retry);
+    }
+    desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(3));
+    for row in &desktop.view().playlist_rows[1..] {
+        assert!(matches!(&row.state, PlaylistState::Failed(message) if message.is_empty()));
+    }
+}
+
+const PUBLIC_SPOTIFY_ID: &str = "01AAAAAAAAAAAAAAAAAAAA";
+const PUBLIC_SPOTIFY_LINK: &str = "https://open.spotify.com/playlist/01AAAAAAAAAAAAAAAAAAAA";
+
+fn with_public_spotify_fixture(desktop: Desktop) -> Desktop {
+    let reader = SpotifyPublicReader::fixture(
+        "unused-python".into(),
+        "unused-script".into(),
+        "unused-fixture".into(),
+        Duration::from_secs(1),
+    );
+    desktop.with_public_spotify_fixture(PUBLIC_SPOTIFY_ID.into(), reader)
+}
+
+#[test]
+fn mixed_import_waits_for_every_selected_source_and_leaves_playback_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("mixed.sqlite3");
+    let mut store = Store::open(&database).unwrap();
+    let old_id = PlaylistId::YouTube("PLold".into());
+    let old_track = youtube('X');
+    store
+        .save_listing(&listing(
+            old_id.clone(),
+            vec![track(old_track.clone(), "Playing")],
+        ))
+        .unwrap();
+    let old_session = store.replace_session(&[old_id], &[old_track], 0).unwrap();
+    let mut desktop =
+        with_public_spotify_fixture(Desktop::new(store, Recordings::default()).unwrap());
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('X'));
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('X'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+
+    let first = import(action(
+        &mut desktop,
+        UiAction::Import(format!("PLmixed\n{PUBLIC_SPOTIFY_LINK}\nhttps://open.spotify.com/intl-th/playlist/{PUBLIC_SPOTIFY_ID}?si=shared")),
+        now,
+    ));
+    let spotify = import(finish(
+        &mut desktop,
+        first.clone(),
+        Ok(listing(first.2, vec![track(youtube('Y'), "New")])),
+        now,
+    ));
+    assert_eq!(
+        spotify.2,
+        PlaylistId::SpotifyPublic(PUBLIC_SPOTIFY_ID.into())
+    );
+    assert_eq!(desktop.view().playlist_rows.len(), 3);
+    assert!(!desktop.view().can_shuffle);
+    for start in [UiAction::PlayInOrder, UiAction::Shuffle] {
+        assert!(action(&mut desktop, start, now).is_empty());
+    }
+    finish(
+        &mut desktop,
+        spotify.clone(),
+        Err("Network unavailable".into()),
+        now,
+    );
+    assert!(!desktop.view().can_shuffle);
+    assert!(desktop.view().playlist_rows[spotify.1].can_retry);
+    action(&mut desktop, UiAction::TogglePlaylist(spotify.1), now);
+    assert!(desktop.view().can_shuffle);
+    action(&mut desktop, UiAction::TogglePlaylist(spotify.1), now);
+    let retry = import(action(&mut desktop, UiAction::RetryImport(spotify.1), now));
+    assert!(action(&mut desktop, UiAction::CancelImport(retry.1), now)
+        .iter()
+        .any(
+            |effect| matches!(effect, DesktopEffect::CancelImport(attempt) if *attempt == retry.0)
+        ));
+    finish(
+        &mut desktop,
+        retry.clone(),
+        Ok(listing(retry.2.clone(), vec![])),
+        now,
+    );
+    assert!(matches!(
+        desktop.view().playlist_rows[spotify.1].state,
+        PlaylistState::Cancelled
+    ));
+    let success = import(action(&mut desktop, UiAction::RetryImport(spotify.1), now));
+    finish(
+        &mut desktop,
+        success.clone(),
+        Ok(listing(success.2, vec![])),
+        now,
+    );
+    assert_eq!(desktop.view().playlist_rows[spotify.1].count, Some(0));
+    assert!(desktop.view().can_shuffle);
+    assert!(desktop.view().playing);
+    assert_eq!(
+        desktop.snapshot().unwrap().session_id,
+        old_session.session_id
+    );
+}
+
+#[test]
+fn completed_public_playlist_is_saved_and_forgetting_the_link_keeps_the_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spotify.sqlite3");
+    let open = || Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap();
+    let mut desktop = with_public_spotify_fixture(open());
+    let now = Instant::now();
+    let attempt = import(action(
+        &mut desktop,
+        UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+        now,
+    ));
+    let id = PlaylistId::SpotifyPublic(PUBLIC_SPOTIFY_ID.into());
+    let song = track(TrackId::Spotify("01BBBBBBBBBBBBBBBBBBBB".into()), "Song");
+    assert!(Store::open(&path)
+        .unwrap()
+        .playlist_history()
+        .unwrap()
+        .is_empty());
+    finish(
+        &mut desktop,
+        attempt,
+        Ok(listing(id.clone(), vec![song.clone()])),
+        now,
+    );
+    assert!(desktop.view().can_shuffle);
+    drop(desktop);
+
+    let mut desktop = open();
+    let links = action(&mut desktop, UiAction::RecallLinks, now);
+    assert!(
+        matches!(links.as_slice(), [DesktopEffect::ShowSavedLinks(links)] if links.len() == 1 && links[0].id == id)
+    );
+    let mut desktop = with_public_spotify_fixture(desktop);
+    let recalled = import(action(
+        &mut desktop,
+        UiAction::Import(id.provider_link()),
+        now,
+    ));
+    assert_eq!(recalled.2, id);
+    action(&mut desktop, UiAction::ForgetLink(id.clone()), now);
+    let store = Store::open(&path).unwrap();
+    assert!(store.playlist_history().unwrap().is_empty());
+    assert_eq!(store.weighted_tracks(&[id]).unwrap()[0].id, song.id);
+}
+
+#[test]
+fn account_fixture_does_not_handle_pasted_public_spotify_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("spotify.sqlite3")).unwrap();
+    let mut desktop = Desktop::new(
+        store,
+        Recordings::with_fixture_account("fixture-account".into()),
+    )
+    .unwrap();
+    let effects = action(
+        &mut desktop,
+        UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+        Instant::now(),
+    );
+    assert!(effects.is_empty());
+    assert!(matches!(&desktop.view().playlist_rows[1].state,
+        PlaylistState::Failed(message) if message.contains("unavailable")
+    ));
+}
+
+#[test]
 fn shipping_app_declines_spotify_import_without_saving_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("import.sqlite3");
@@ -431,7 +631,12 @@ fn shipping_app_declines_spotify_import_without_saving_it() {
     );
     assert!(effects.is_empty());
     assert!(!desktop.view().can_shuffle);
-    assert!(desktop.view().playlists.get(1).unwrap().contains("YouTube"));
+    assert!(matches!(
+        &desktop.view().playlist_rows[1].state,
+        PlaylistState::Failed(message) if message.contains("Spotify")
+            && message.contains("unavailable")
+    ));
+    assert!(!desktop.view().playlist_rows[1].can_retry);
     assert!(Store::open(&path)
         .unwrap()
         .playlist_history()
@@ -1572,9 +1777,8 @@ fn spotify_playback_searches_after_commit_and_remembers_manual_correction() {
     let now = Instant::now();
     let mut desktop =
         Desktop::new(store, Recordings::with_fixture_account(account.into())).unwrap();
-    let playlist = import(action(
-        &mut desktop,
-        UiAction::Import("https://open.spotify.com/playlist/01AAAAAAAAAAAAAAAAAAAA".into()),
+    let playlist = import(desktop.dispatch(
+        DesktopEvent::ImportAccountFixture(PUBLIC_SPOTIFY_ID.into()),
         now,
     ));
     let tracks: Vec<_> = (0..3_000)
@@ -2271,7 +2475,7 @@ fn playlist_rows_carry_name_selection_count_and_every_state() {
                 "https://invalid.example",
                 false,
                 None,
-                PlaylistState::Failed("Enter a YouTube playlist link or ID.".into())
+                PlaylistState::Failed("Choose a YouTube or Spotify playlist link".into())
             ),
         ]
     );

@@ -69,7 +69,7 @@ const TABS: [Id; 3] = [Id::TracksTab, Id::OpeningTab, Id::QueueTab];
 /// Text fields, whose frames are part of the surface behind them.
 const FIELDS: [Id; 3] = [Id::Input, Id::TracksSearch, Id::QueueSearch];
 const HINTS: [&str; FIELDS.len()] = [
-    "Paste YouTube playlist links",
+    "YouTube or Spotify playlist links",
     "Search tracks",
     "Search queue",
 ];
@@ -1354,15 +1354,16 @@ impl WindowState {
         let Some(link) = links.get(row) else { return };
         let input = self[Id::Input];
         let mut draft = get_text(input);
+        let canonical = link.id.provider_link();
         if !draft
             .lines()
             .filter_map(|line| parse_playlist(line).ok())
-            .any(|id| id == link.id)
+            .any(|id| id.provider_link() == canonical)
         {
             if !draft.is_empty() && !draft.ends_with('\n') {
                 draft.push_str("\r\n");
             }
-            draft.push_str(&link.id.provider_link());
+            draft.push_str(&canonical);
             set_text(input, &draft);
             self.fit_input();
         }
@@ -2867,6 +2868,33 @@ mod tests {
         press(&ui, Id::RecallLinks);
         assert!(!visible(&ui, Id::SavedPlaylists));
         assert_eq!(unsafe { GetFocus() }, ui.state[Id::RecallLinks]);
+    }
+
+    #[test]
+    fn choosing_a_saved_spotify_link_canonicalizes_and_avoids_duplicate_input() {
+        let ui = Ui::open(|_| {}).unwrap();
+        let key = "01AAAAAAAAAAAAAAAAAAAA";
+        let id = crate::catalog::PlaylistId::SpotifyPublic(key.into());
+        let input = ui.state[Id::Input];
+        let show = || {
+            ui.show_saved_links(vec![SavedPlaylist {
+                id: id.clone(),
+                details: None,
+            }])
+        };
+        show();
+        ui.state.choose_saved_link(0);
+        assert_eq!(
+            get_text(input),
+            format!("https://open.spotify.com/playlist/{key}")
+        );
+        assert!(!visible(&ui, Id::SavedPlaylists));
+
+        let localized = format!("https://open.spotify.com/intl-th/playlist/{key}?si=share");
+        set_text(input, &localized);
+        show();
+        ui.state.choose_saved_link(0);
+        assert_eq!(get_text(input), localized);
     }
 
     #[test]

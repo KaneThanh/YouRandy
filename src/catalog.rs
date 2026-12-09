@@ -61,6 +61,7 @@ pub struct Listing {
 pub struct InputError(pub &'static str);
 pub(crate) const PLAYLIST_LINK_HINT: &str = "Use a public/unlisted playlist.";
 pub(crate) const VIDEO_LINK_HINT: &str = "Video link. Paste a playlist.";
+pub(crate) const SPOTIFY_PLAYLIST_LINK_HINT: &str = "Choose a Spotify playlist link";
 impl std::fmt::Display for InputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -94,13 +95,6 @@ fn youtube_playlist(id: &str) -> Result<PlaylistId, InputError> {
     Ok(PlaylistId::YouTube(id.into()))
 }
 pub fn parse_playlist(input: &str) -> Result<PlaylistId, InputError> {
-    parse_playlist_with_spotify(input, true)
-}
-
-pub(crate) fn parse_playlist_with_spotify(
-    input: &str,
-    spotify: bool,
-) -> Result<PlaylistId, InputError> {
     let input = input.trim();
     if !input.contains(':') {
         return youtube_playlist(input);
@@ -150,22 +144,21 @@ pub(crate) fn parse_playlist_with_spotify(
             }
             youtube_playlist(&id)
         }
-        Some("open.spotify.com") if spotify => {
+        Some("open.spotify.com") => {
             let mut path = u.path().trim_matches('/').split('/').peekable();
             if path.peek().is_some_and(|p| p.starts_with("intl-")) {
                 path.next();
             }
             if path.next() != Some("playlist") {
-                return Err(InputError("Choose a Spotify playlist link"));
+                return Err(InputError(SPOTIFY_PLAYLIST_LINK_HINT));
             }
             let id = path.next().unwrap_or_default();
             if path.next().is_some() || !is_spotify_id(id) {
                 return Err(InputError("Invalid Spotify playlist ID"));
             }
-            Ok(PlaylistId::Spotify(id.into()))
+            Ok(PlaylistId::SpotifyPublic(id.into()))
         }
-        _ if spotify => Err(InputError("Choose a YouTube or Spotify playlist link")),
-        _ => Err(InputError("Enter a YouTube playlist link or ID.")),
+        _ => Err(InputError("Choose a YouTube or Spotify playlist link")),
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

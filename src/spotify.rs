@@ -18,6 +18,8 @@ const PAGE_SIZE: usize = 50;
 pub enum SpotifyError {
     ConsentRequired,
     AccessDenied,
+    PrivatePlaylist,
+    Network,
     RateLimited { retry_after: Option<u64> },
     ChangedSnapshot,
     IncompleteImport,
@@ -36,6 +38,8 @@ impl fmt::Display for SpotifyError {
         match self {
             Self::ConsentRequired => formatter.write_str("Connect your Spotify account to import this playlist."),
             Self::AccessDenied => formatter.write_str("Spotify denied access. Use a playlist this account owns or collaborates on and check the app's Spotify access."),
+            Self::PrivatePlaylist => formatter.write_str("Use a public Spotify playlist."),
+            Self::Network => formatter.write_str("Could not connect to Spotify."),
             Self::RateLimited { retry_after: Some(seconds) } => write!(formatter, "Spotify limited requests. Try again in {seconds} seconds."),
             Self::RateLimited { retry_after: None } => formatter.write_str("Spotify limited requests. Try again shortly."),
             Self::ChangedSnapshot => formatter.write_str("The Spotify playlist changed during import. Try importing it again."),
@@ -102,7 +106,7 @@ impl SpotifyCatalog {
         identify_account: bool,
         mut progress: impl FnMut(usize),
     ) -> Result<(Option<String>, Listing), SpotifyError> {
-        let PlaylistId::Spotify(playlist_id) = id else {
+        let (PlaylistId::Spotify(playlist_id) | PlaylistId::SpotifyPublic(playlist_id)) = id else {
             return Err(SpotifyError::InvalidPlaylist);
         };
         if !is_spotify_id(playlist_id) {
@@ -212,7 +216,7 @@ impl SpotifyCatalog {
             Ok((
                 account,
                 Listing {
-                    id: id.clone(),
+                    id: PlaylistId::Spotify(playlist_id.clone()),
                     title: after.name,
                     tracks,
                     unavailable,

@@ -37,8 +37,43 @@ fn public_fixture(
 }
 
 #[test]
+fn public_reader_preserves_explicit_fixture_failures() {
+    let id = PlaylistId::SpotifyPublic(PLAYLIST.into());
+    for (fault, expected) in [
+        ("private", SpotifyError::PrivatePlaylist),
+        ("network", SpotifyError::Network),
+        (
+            "rate_limited",
+            SpotifyError::RateLimited {
+                retry_after: Some(10),
+            },
+        ),
+    ] {
+        let (_dir, reader) = public_fixture(0, fault, Duration::from_secs(5));
+        assert_eq!(
+            reader.list(&id, &AtomicBool::new(false), |_| panic!(
+                "unexpected progress"
+            )),
+            Err(expected),
+        );
+    }
+}
+
+#[test]
+fn public_reader_rejects_private_diagnostics_without_clean_completion() {
+    let id = PlaylistId::SpotifyPublic(PLAYLIST.into());
+    for fault in ["private_exit_error", "private_trailing"] {
+        let (_dir, reader) = public_fixture(0, fault, Duration::from_secs(5));
+        assert_eq!(
+            reader.list(&id, &AtomicBool::new(false), |_| {}),
+            Err(SpotifyError::IncompleteImport),
+        );
+    }
+}
+
+#[test]
 fn public_reader_preserves_order_and_counts_every_position() {
-    let id = PlaylistId::Spotify(PLAYLIST.into());
+    let id = PlaylistId::SpotifyPublic(PLAYLIST.into());
     for (size, unique, unavailable) in [
         (0, 0, 0),
         (1, 1, 0),
@@ -405,9 +440,14 @@ fn account_bound_import_reads_all_three_thousand_tracks_under_the_stable_account
     });
     let (account, listing) = fixture
         .catalog()
-        .list_for_account(&playlist(), &AtomicBool::new(false), |_| ())
+        .list_for_account(
+            &parse_playlist(&format!("https://open.spotify.com/playlist/{PLAYLIST}")).unwrap(),
+            &AtomicBool::new(false),
+            |_| {},
+        )
         .unwrap();
     assert_eq!(account, "stable-id");
+    assert_eq!(listing.id, playlist());
     assert_eq!(listing.tracks.len(), TRACKS);
     assert_eq!(
         listing.tracks.last().unwrap().id,
@@ -423,7 +463,7 @@ fn accepts_spotify_playlist_share_urls_only() {
     ] {
         assert_eq!(
             parse_playlist(&format!("https://open.spotify.com/{path}")).unwrap(),
-            playlist()
+            PlaylistId::SpotifyPublic(PLAYLIST.into())
         );
     }
     for kind in ["album", "track", "artist"] {

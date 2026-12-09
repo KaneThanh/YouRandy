@@ -106,7 +106,7 @@ impl SpotifyPublicReader {
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             };
-            let result = read_listing(playlist_id, next, progress);
+            let result = read_listing(id, playlist_id, next, progress);
             drop(rx);
             drop(job);
             let waited = child.wait();
@@ -133,6 +133,10 @@ impl SpotifyPublicReader {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Record {
+    Error {
+        kind: ReadError,
+        retry_after: Option<u64>,
+    },
     Header {
         id: String,
         title: String,
@@ -157,6 +161,14 @@ enum Record {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
+enum ReadError {
+    Private,
+    Network,
+    RateLimited,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum ItemKind {
     Track,
     Episode,
@@ -166,16 +178,29 @@ enum ItemKind {
 }
 
 fn read_listing(
+    requested_id: &PlaylistId,
     playlist_id: &str,
     mut next: impl FnMut() -> Result<Option<Record>, SpotifyError>,
     mut progress: impl FnMut(usize),
 ) -> Result<Listing, SpotifyError> {
+    let first = next()?;
+    if let Some(Record::Error { kind, retry_after }) = first {
+        if next()?.is_some() {
+            return Err(SpotifyError::IncompleteImport);
+        }
+        return Err(match (kind, retry_after) {
+            (ReadError::Private, None) => SpotifyError::PrivatePlaylist,
+            (ReadError::Network, None) => SpotifyError::Network,
+            (ReadError::RateLimited, retry_after) => SpotifyError::RateLimited { retry_after },
+            _ => SpotifyError::IncompleteImport,
+        });
+    }
     let Some(Record::Header {
         id,
         title,
         revision,
         total,
-    }) = next()?
+    }) = first
     else {
         return Err(SpotifyError::IncompleteImport);
     };
@@ -242,7 +267,7 @@ fn read_listing(
         return Err(SpotifyError::ChangedSnapshot);
     }
     Ok(Listing {
-        id: PlaylistId::Spotify(id),
+        id: requested_id.clone(),
         title,
         tracks,
         unavailable,

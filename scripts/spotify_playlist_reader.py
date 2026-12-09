@@ -33,6 +33,14 @@ def item(position):
 
 
 def replay(playlist_id, size, fault):
+    if fault in ("private", "network", "rate_limited", "private_exit_error", "private_trailing"):
+        kind = "private" if fault.startswith("private") else fault
+        emit({"type": "error", "kind": kind,
+              "retry_after": 10 if kind == "rate_limited" else None})
+        if fault == "private_trailing":
+            emit(item(1))
+        return int(fault == "private_exit_error")
+
     revision = "fixture-initial"
     emit({
         "type": "header",

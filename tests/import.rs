@@ -44,6 +44,27 @@ fn finite_links_and_provider_namespaces() {
     }
 }
 #[test]
+fn spotify_share_links_use_the_public_playlist_identity() {
+    let key = "01AAAAAAAAAAAAAAAAAAAA";
+    let canonical = format!("https://open.spotify.com/playlist/{key}");
+    for link in [
+        canonical.clone(),
+        format!("https://open.spotify.com/intl-th/playlist/{key}?si=shared"),
+    ] {
+        let id = parse_playlist(&link).unwrap();
+        assert_eq!(id, PlaylistId::SpotifyPublic(key.into()));
+        assert_eq!(id.provider_link(), canonical);
+    }
+    for kind in ["album", "artist", "track"] {
+        assert!(parse_playlist(&format!("https://open.spotify.com/{kind}/{key}")).is_err());
+    }
+    assert_eq!(
+        parse_playlist(key).unwrap(),
+        PlaylistId::YouTube(key.into())
+    );
+}
+
+#[test]
 fn every_selected_listing_must_finish_before_merge() {
     let q = PlaylistId::YouTube("PLq".into());
     let first = Listing {

@@ -2,7 +2,7 @@ use rusqlite::Connection;
 use tempfile::tempdir;
 use yourandy::{
     catalog::{Listing, PlaylistId, Track, TrackId, VideoId},
-    store::{Checkpoint, Store, StoredMatch},
+    store::{Checkpoint, RecordingScope, Store, StoredMatch},
 };
 
 fn listing() -> Listing {
@@ -216,7 +216,7 @@ fn catalog_merges_in_selection_order_and_rolls_back_an_incomplete_refresh() {
         finished: false,
     })
     .unwrap();
-    db.disconnect_account("active").unwrap();
+    db.disconnect_saved_spotify().unwrap();
     assert!(db.resume().unwrap().is_none());
     assert!(db.track(&spotify.tracks[0].id).unwrap().is_none());
     assert!(db.weighted_tracks(&[spotify.id]).is_err());
@@ -230,13 +230,13 @@ fn opening_a_future_schema_leaves_the_version_untouched() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 6).unwrap();
+    connection.pragma_update(None, "user_version", 7).unwrap();
     assert!(Store::open(&path).is_err());
     assert_eq!(
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        6
+        7
     );
 }
 
@@ -327,7 +327,7 @@ fn opens_version_one_with_its_recording_choices_and_legacy_catalog() {
     assert_eq!(
         db.recording_match("owner", &TrackId::Spotify("song".into()))
             .unwrap(),
-        None
+        Some(StoredMatch::Manual(VideoId("abcdefghijk".into())))
     );
 }
 
@@ -370,38 +370,15 @@ fn missing_recording_enters_review_only_if_it_is_still_the_selected_video() {
 }
 
 #[test]
-fn schema_v4_upgrades_to_v5_with_empty_favourites() {
+fn schema_v4_upgrades_with_empty_favourites() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("version-four.sqlite");
     let old = Connection::open(&path).unwrap();
     old.execute_batch(include_str!("../src/schema.sql"))
         .unwrap();
-    // The version 2 to 4 migrations as they shipped.
+    old.execute_batch(SCHEMA_2_TO_4).unwrap();
     old.execute_batch(
-        "CREATE TABLE spotify_account (
-            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-            account TEXT NOT NULL CHECK (length(account)>0)
-         );
-         ALTER TABLE recording_matches ADD COLUMN candidates TEXT;
-         CREATE TABLE unavailable_tracks (
-            provider INTEGER NOT NULL,
-            id TEXT NOT NULL,
-            detected_at INTEGER NOT NULL,
-            PRIMARY KEY (provider,id),
-            FOREIGN KEY (provider,id) REFERENCES tracks ON DELETE CASCADE
-         ) WITHOUT ROWID;
-         CREATE TABLE playlist_history (
-            provider INTEGER NOT NULL CHECK (provider IN (0,1)),
-            id TEXT NOT NULL,
-            PRIMARY KEY (provider,id)
-         ) WITHOUT ROWID;
-         CREATE TABLE player_settings (
-            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-            volume INTEGER NOT NULL CHECK (volume BETWEEN 0 AND 100)
-         );
-         INSERT INTO player_settings VALUES (1,100);
-         PRAGMA user_version = 4;
-         INSERT INTO playlists VALUES (0,'playlist','My playlist',0);
+        "INSERT INTO playlists VALUES (0,'playlist','My playlist',0);
          INSERT INTO tracks(provider,id,title,artists) VALUES (0,'first______','first','[]');
          INSERT INTO sessions DEFAULT VALUES;
          INSERT INTO session_playlists VALUES (1,0,0,'playlist');
@@ -418,7 +395,7 @@ fn schema_v4_upgrades_to_v5_with_empty_favourites() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert!(db.favourites().unwrap().is_empty());
     let saved = db.resume().unwrap().unwrap();
     assert_eq!(saved.playlists, [list.id.clone()]);
@@ -543,3 +520,270 @@ fn playlist_name_is_the_first_given_playlist_that_contains_the_track() {
     db.save_listing(&one).unwrap();
     assert_eq!(name(&db, &[&one.id, &both.id], &second), None);
 }
+fn schema_five(path: &std::path::Path) -> Connection {
+    let old = Connection::open(path).unwrap();
+    old.execute_batch(include_str!("../src/schema.sql"))
+        .unwrap();
+    old.execute_batch(SCHEMA_2_TO_4).unwrap();
+    old.execute_batch(
+        "CREATE TABLE favourites (
+            provider TEXT NOT NULL, id TEXT NOT NULL, added_at INTEGER NOT NULL,
+            PRIMARY KEY (provider, id)
+         ) WITHOUT ROWID;
+         DROP TABLE session_playlists;
+         CREATE TABLE session_playlists (
+            session_id INTEGER NOT NULL REFERENCES sessions ON DELETE CASCADE,
+            ordinal INTEGER NOT NULL, provider INTEGER NOT NULL CHECK (provider IN (0,1,2)),
+            playlist_id TEXT NOT NULL,
+            PRIMARY KEY (session_id,ordinal), UNIQUE (session_id,provider,playlist_id)
+         );
+         PRAGMA user_version = 5;",
+    )
+    .unwrap();
+    old
+}
+
+#[test]
+fn disconnect_of_a_named_account_does_not_claim_an_ownerless_catalog() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("ownerless.sqlite");
+    let old = schema_five(&path);
+    old.execute_batch(
+        "INSERT INTO playlists VALUES (1,'old','Unknown owner',0);
+         INSERT INTO playlist_history VALUES (1,'old');
+         INSERT INTO recording_matches VALUES
+            ('one','song','review',NULL,NULL),('two','song','manual','abcdefghijk',NULL);",
+    )
+    .unwrap();
+    drop(old);
+
+    let mut db = Store::open(&path).unwrap();
+    let song = TrackId::Spotify("song".into());
+    db.disconnect_account("one").unwrap();
+    assert_eq!(db.playlist_history().unwrap().len(), 1);
+    assert_eq!(db.recording_match("one", &song).unwrap(), None);
+    let other = Some(StoredMatch::Manual(VideoId("abcdefghijk".into())));
+    assert_eq!(db.recording_match("two", &song).unwrap(), other);
+    assert_eq!(
+        db.recording_match(RecordingScope::Public, &song).unwrap(),
+        None
+    );
+
+    db.disconnect_saved_spotify().unwrap();
+    assert!(db.playlist_history().unwrap().is_empty());
+    assert_eq!(db.recording_match("two", &song).unwrap(), other);
+}
+
+#[test]
+fn public_spotify_and_account_catalogs_survive_migration_and_disconnect_independently() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("schema-five.sqlite");
+    let old = schema_five(&path);
+    old.execute_batch(
+        "INSERT INTO spotify_account VALUES (1,'owner');
+         INSERT INTO playlists VALUES (0,'playlist','YouTube',0),(1,'same','Account',0);
+         INSERT INTO playlist_history VALUES (0,'playlist'),(1,'same');
+         INSERT INTO tracks VALUES
+            (0,'first______','YouTube song','[]',NULL,7),
+            (1,'shared','Account song','[]',NULL,2),
+            (1,'private','Private song','[]',NULL,1);
+         INSERT INTO membership VALUES
+            (0,'playlist',0,0,'first______'), (1,'same',0,1,'shared'), (1,'same',1,1,'private');
+         INSERT INTO favourites VALUES ('youtube','first______',0),('spotify','shared',1),('spotify','private',2);
+         INSERT INTO recording_matches VALUES
+            ('owner','shared','manual','old________',NULL),
+            ('other','shared','manual','other______',NULL);
+         INSERT INTO sessions VALUES (1,1,8000,'old________',0);
+         INSERT INTO session_playlists VALUES (1,0,0,'playlist'),(1,1,1,'same');
+         INSERT INTO entries VALUES (1,0,0,'first______',0,7000,1),(1,1,1,'shared',1,5000,1);",
+    ).unwrap();
+    drop(old);
+
+    let mut db = Store::open(&path).unwrap();
+    let youtube = PlaylistId::YouTube("playlist".into());
+    let account_playlist = PlaylistId::Spotify("same".into());
+    let public_playlist = PlaylistId::SpotifyPublic("same".into());
+    let shared = TrackId::Spotify("shared".into());
+    let private = TrackId::Spotify("private".into());
+    let new = TrackId::Spotify("new".into());
+    let youtube_track = TrackId::YouTube(VideoId("first______".into()));
+    let old_session = db.resume().unwrap().unwrap();
+    assert_eq!(
+        old_session.playlists,
+        [youtube.clone(), account_playlist.clone()]
+    );
+    assert_eq!(old_session.offset_ms, 8000);
+    assert!(!old_session.entries[1].spotify_public);
+    assert_eq!(db.heard_count(&youtube_track).unwrap(), Some(7));
+    assert!(db
+        .weighted_tracks(std::slice::from_ref(&public_playlist))
+        .is_err());
+    assert!(!db.is_public_spotify_track(&shared).unwrap());
+    assert_eq!(
+        db.recording_match(RecordingScope::Public, &shared).unwrap(),
+        None
+    );
+
+    let mut public = Listing {
+        id: account_playlist.clone(),
+        title: "Public".into(),
+        tracks: [new.clone(), shared.clone()]
+            .into_iter()
+            .map(|id| Track {
+                id,
+                title: "Public song".into(),
+                artists: vec![],
+                duration_ms: None,
+            })
+            .collect(),
+        unavailable: 0,
+    };
+    assert_eq!(
+        db.save_public_spotify_listing(&public).unwrap(),
+        public_playlist
+    );
+    assert_eq!(db.resume().unwrap().unwrap(), old_session);
+    assert!(db.is_public_spotify_track(&shared).unwrap());
+    assert!(!db.is_public_spotify_track(&private).unwrap());
+    let ordered = |db: &Store, id: &PlaylistId| {
+        db.weighted_tracks(std::slice::from_ref(id))
+            .unwrap()
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ordered(&db, &account_playlist),
+        [shared.clone(), private.clone()]
+    );
+    assert_eq!(
+        ordered(&db, &public_playlist),
+        [new.clone(), shared.clone()]
+    );
+    let mut account_refresh = public.clone();
+    account_refresh.tracks[1].title = "Account metadata".into();
+    account_refresh.tracks.remove(0);
+    account_refresh
+        .tracks
+        .push(db.track(&private).unwrap().unwrap());
+    db.save_spotify_listing("owner", &account_refresh).unwrap();
+    assert_eq!(db.track(&shared).unwrap().unwrap().title, "Public song");
+
+    let verified = StoredMatch::Manual(VideoId("public_____".into()));
+    db.save_recording_match(RecordingScope::Public, &shared, &verified)
+        .unwrap();
+    db.save_recording_match(
+        RecordingScope::Public,
+        &shared,
+        &StoredMatch::Automatic(VideoId("auto_______".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        db.recording_match("owner", &shared).unwrap(),
+        Some(StoredMatch::Manual(VideoId("old________".into())))
+    );
+    db.disconnect_account("other").unwrap();
+    assert_eq!(db.resume().unwrap().unwrap(), old_session);
+    assert_eq!(db.recording_match("other", &shared).unwrap(), None);
+
+    let session = db
+        .replace_session(
+            &[youtube.clone(), public_playlist.clone()],
+            &[new.clone(), youtube_track.clone(), shared.clone()],
+            1,
+        )
+        .unwrap();
+    db.checkpoint(&Checkpoint {
+        session_id: session.session_id,
+        entry_index: 2,
+        heard_ms: 3000,
+        cursor: 2,
+        offset_ms: 7200,
+        video_id: Some(VideoId("public_____".into())),
+        finished: false,
+    })
+    .unwrap();
+    let saved = db.resume().unwrap().unwrap();
+    assert_eq!(
+        saved
+            .entries
+            .iter()
+            .map(|entry| entry.spotify_public)
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    public.title = "Failed refresh".into();
+    public.tracks.reverse();
+    public.tracks[0].title = "Uncommitted".into();
+    public.tracks[1].duration_ms = Some(u64::MAX);
+    assert!(db.save_public_spotify_listing(&public).is_err());
+    assert_eq!(db.track(&shared).unwrap().unwrap().title, "Public song");
+    assert_eq!(
+        ordered(&db, &public_playlist),
+        [new.clone(), shared.clone()]
+    );
+    assert_eq!(db.resume().unwrap().unwrap(), saved);
+
+    db.save_recording_match("other", &shared, &StoredMatch::NeedsReview)
+        .unwrap();
+    db.disconnect_saved_spotify().unwrap();
+    db.disconnect_saved_spotify().unwrap();
+    drop(db);
+
+    let db = Store::open(&path).unwrap();
+    assert_eq!(db.spotify_account().unwrap(), None);
+    assert_eq!(db.resume().unwrap().unwrap(), saved);
+    assert_eq!(db.heard_count(&youtube_track).unwrap(), Some(7));
+    assert_eq!(db.heard_count(&shared).unwrap(), Some(2));
+    assert!(db
+        .weighted_tracks(std::slice::from_ref(&account_playlist))
+        .is_err());
+    assert_eq!(ordered(&db, &public_playlist), [new, shared.clone()]);
+    assert_eq!(db.favourites().unwrap(), [youtube_track, shared.clone()]);
+    assert!(db.track(&private).unwrap().is_none());
+    assert_eq!(db.recording_match("owner", &shared).unwrap(), None);
+    assert_eq!(
+        db.recording_match("other", &shared).unwrap(),
+        Some(StoredMatch::NeedsReview)
+    );
+    assert_eq!(
+        db.recording_match(RecordingScope::Public, &shared).unwrap(),
+        Some(verified)
+    );
+    assert_eq!(
+        db.playlist_history()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.id, row.details))
+            .collect::<Vec<_>>(),
+        [
+            (public_playlist, Some(("Public".into(), 2))),
+            (youtube, Some(("YouTube".into(), 1)))
+        ]
+    );
+}
+
+// The version 2 to 4 migrations as they shipped.
+const SCHEMA_2_TO_4: &str = "CREATE TABLE spotify_account (
+            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+            account TEXT NOT NULL CHECK (length(account)>0)
+         );
+         ALTER TABLE recording_matches ADD COLUMN candidates TEXT;
+         CREATE TABLE unavailable_tracks (
+            provider INTEGER NOT NULL,
+            id TEXT NOT NULL,
+            detected_at INTEGER NOT NULL,
+            PRIMARY KEY (provider,id),
+            FOREIGN KEY (provider,id) REFERENCES tracks ON DELETE CASCADE
+         ) WITHOUT ROWID;
+         CREATE TABLE playlist_history (
+            provider INTEGER NOT NULL CHECK (provider IN (0,1)),
+            id TEXT NOT NULL,
+            PRIMARY KEY (provider,id)
+         ) WITHOUT ROWID;
+         CREATE TABLE player_settings (
+            singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+            volume INTEGER NOT NULL CHECK (volume BETWEEN 0 AND 100)
+         );
+         INSERT INTO player_settings VALUES (1,100);
+         PRAGMA user_version = 4;";

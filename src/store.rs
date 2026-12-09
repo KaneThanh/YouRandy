@@ -59,6 +59,7 @@ pub struct SessionEntry {
     pub pinned: bool,
     pub heard_ms: u64,
     pub counted: bool,
+    pub spotify_public: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Checkpoint {
@@ -77,6 +78,33 @@ pub enum StoredMatch {
     NeedsReview,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordingScope<'a> {
+    Account(&'a str),
+    Public,
+}
+
+impl<'a> From<&'a str> for RecordingScope<'a> {
+    fn from(account: &'a str) -> Self {
+        Self::Account(account)
+    }
+}
+
+impl<'a> From<&'a String> for RecordingScope<'a> {
+    fn from(account: &'a String) -> Self {
+        Self::Account(account)
+    }
+}
+
+impl<'a> RecordingScope<'a> {
+    fn account(self) -> Option<&'a str> {
+        match self {
+            Self::Account(account) => Some(account),
+            Self::Public => None,
+        }
+    }
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -85,8 +113,9 @@ fn playlist_key(id: &PlaylistId) -> (i64, &str) {
     match id {
         PlaylistId::YouTube(id) => (0, id),
         PlaylistId::Spotify(id) => (1, id),
-        // Only session_playlists accepts provider 2; the other tables check for 0 or 1.
+        // Only session_playlists accepts provider 2.
         PlaylistId::Favourites => (2, ""),
+        PlaylistId::SpotifyPublic(id) => (3, id),
     }
 }
 fn playlist_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistId> {
@@ -94,6 +123,7 @@ fn playlist_id(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistId> {
     Ok(match row.get::<_, i64>(0)? {
         0 => PlaylistId::YouTube(id),
         2 => PlaylistId::Favourites,
+        3 => PlaylistId::SpotifyPublic(id),
         _ => PlaylistId::Spotify(id),
     })
 }
@@ -134,7 +164,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=5 => (),
+            1..=6 => (),
             _ => return Err(StoreError::Invalid("Unsupported YouRandy database version")),
         }
         if version < 2 {
@@ -197,6 +227,9 @@ impl Store {
                  ALTER TABLE session_playlists_v5 RENAME TO session_playlists;
                  PRAGMA user_version = 5;",
             )?;
+        }
+        if version < 6 {
+            tx.execute_batch(include_str!("schema-v6.sql"))?;
         }
         tx.commit()?;
         Ok(Self { db })
@@ -328,8 +361,13 @@ impl Store {
     }
 
     pub fn save_listing(&mut self, listing: &Listing) -> Result<()> {
+        if matches!(listing.id, PlaylistId::SpotifyPublic(_)) {
+            return Err(StoreError::Invalid(
+                "Use the verified public Spotify listing",
+            ));
+        }
         let tx = self.db.transaction()?;
-        Self::write_listing(&tx, listing)?;
+        Self::write_listing(&tx, &listing.id, listing)?;
         tx.commit()?;
         Ok(())
     }
@@ -377,13 +415,57 @@ impl Store {
             }
             Some(_) => {}
         }
-        Self::write_listing(&tx, listing)?;
+        Self::write_listing(&tx, &listing.id, listing)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn write_listing(db: &Connection, listing: &Listing) -> Result<()> {
-        let (provider, id) = playlist_key(&listing.id);
+    /// Save only a listing produced by the completed public import.
+    pub fn save_public_spotify_listing(&mut self, listing: &Listing) -> Result<PlaylistId> {
+        let (PlaylistId::Spotify(id) | PlaylistId::SpotifyPublic(id)) = &listing.id else {
+            return Err(StoreError::Invalid("Expected a public Spotify playlist"));
+        };
+        if listing
+            .tracks
+            .iter()
+            .any(|track| !matches!(track.id, TrackId::Spotify(_)))
+        {
+            return Err(StoreError::Invalid(
+                "A public Spotify listing requires Spotify tracks",
+            ));
+        }
+        let public = PlaylistId::SpotifyPublic(id.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_listing(&tx, &public, listing)?;
+        tx.execute(
+            "INSERT INTO public_spotify_tracks(id)
+             SELECT track_id FROM membership WHERE playlist_provider=3 AND playlist_id=?1
+             ON CONFLICT(id) DO NOTHING",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO playlist_history VALUES (3,?1) ON CONFLICT(provider,id) DO NOTHING",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(public)
+    }
+
+    pub fn is_public_spotify_track(&self, track: &TrackId) -> Result<bool> {
+        let TrackId::Spotify(id) = track else {
+            return Ok(false);
+        };
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM public_spotify_tracks WHERE id=?1)",
+            [id],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn write_listing(db: &Connection, key: &PlaylistId, listing: &Listing) -> Result<()> {
+        let (provider, id) = playlist_key(key);
         db.execute(
             "INSERT INTO playlists(provider, id, title, unavailable) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(provider, id) DO UPDATE SET
@@ -400,7 +482,10 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(provider, id) DO UPDATE SET
                      title = excluded.title, artists = excluded.artists,
-                     duration_ms = excluded.duration_ms",
+                     duration_ms = excluded.duration_ms
+                 WHERE ?6=3 OR tracks.provider=0 OR NOT EXISTS (
+                     SELECT 1 FROM public_spotify_tracks WHERE id=excluded.id
+                 )",
             )?;
             let mut member = db.prepare(
                 "INSERT INTO membership(playlist_provider, playlist_id, ordinal, provider, track_id)
@@ -413,7 +498,8 @@ impl Store {
                     key,
                     track.title,
                     serde_json::to_string(&track.artists)?,
-                    track.duration_ms
+                    track.duration_ms,
+                    provider
                 ])?;
                 member.execute(params![provider, id, ordinal, source, key])?;
             }
@@ -504,7 +590,7 @@ impl Store {
             let mut rows = match playlist {
                 // The local list is always complete, even when empty.
                 PlaylistId::Favourites => favourites.query([])?,
-                PlaylistId::YouTube(_) | PlaylistId::Spotify(_) => {
+                PlaylistId::YouTube(_) | PlaylistId::Spotify(_) | PlaylistId::SpotifyPublic(_) => {
                     query.query(playlist_key(playlist))?
                 }
             };
@@ -554,8 +640,17 @@ impl Store {
                 save.execute(params![session_id, index, provider, id])?;
             }
             let mut entry = tx.prepare(
-                "INSERT INTO entries(session_id, ordinal, provider, track_id, pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO entries(session_id, ordinal, provider, track_id, pinned, spotify_public)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?3=1 AND EXISTS (
+                     SELECT 1 FROM session_playlists p WHERE p.session_id=?1 AND (
+                         (p.provider=3 AND EXISTS (
+                             SELECT 1 FROM membership m WHERE m.playlist_provider=3
+                             AND m.playlist_id=p.playlist_id AND m.provider=1 AND m.track_id=?4
+                         )) OR (p.provider=2 AND EXISTS (
+                             SELECT 1 FROM public_spotify_tracks WHERE id=?4
+                         ))
+                     )
+                 ))",
             )?;
             for (index, track) in order.iter().enumerate() {
                 let (provider, id) = track_key(track);
@@ -626,7 +721,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn recording_match(&self, account: &str, key: &TrackId) -> Result<Option<StoredMatch>> {
+    pub fn recording_match<'a>(
+        &self,
+        scope: impl Into<RecordingScope<'a>>,
+        key: &TrackId,
+    ) -> Result<Option<StoredMatch>> {
         let TrackId::Spotify(id) = key else {
             return Err(StoreError::Invalid(
                 "Recording matches require a Spotify track",
@@ -635,8 +734,8 @@ impl Store {
         Ok(self
             .db
             .query_row(
-                "SELECT origin,video_id FROM recording_matches WHERE account=?1 AND spotify_id=?2",
-                (account, id),
+                "SELECT origin,video_id FROM recording_matches WHERE account IS ?1 AND spotify_id=?2",
+                (scope.into().account(), id),
                 |r| {
                     Ok(match r.get::<_, String>(0)?.as_str() {
                         "manual" => StoredMatch::Manual(VideoId(r.get(1)?)),
@@ -648,26 +747,31 @@ impl Store {
             .optional()?)
     }
 
-    pub(crate) fn recording_review_keys(&self, account: &str) -> Result<Vec<TrackId>> {
+    pub(crate) fn recording_review_keys<'a>(
+        &self,
+        scope: impl Into<RecordingScope<'a>>,
+    ) -> Result<Vec<TrackId>> {
         let mut query = self.db.prepare(
-            "SELECT spotify_id FROM recording_matches WHERE account=?1 AND origin='review'
+            "SELECT spotify_id FROM recording_matches WHERE account IS ?1 AND origin='review'
              ORDER BY spotify_id",
         )?;
-        let rows = query.query_map([account], |row| Ok(TrackId::Spotify(row.get(0)?)))?;
+        let rows = query.query_map([scope.into().account()], |row| {
+            Ok(TrackId::Spotify(row.get(0)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    pub(crate) fn recording_review(
+    pub(crate) fn recording_review<'a>(
         &self,
-        account: &str,
+        scope: impl Into<RecordingScope<'a>>,
         key: &TrackId,
     ) -> Result<Option<Vec<Candidate>>> {
         let TrackId::Spotify(id) = key else {
             return Ok(None);
         };
         let row = self.db.query_row(
-            "SELECT candidates FROM recording_matches WHERE account=?1 AND spotify_id=?2 AND origin='review'",
-            (account, id),
+            "SELECT candidates FROM recording_matches WHERE account IS ?1 AND spotify_id=?2 AND origin='review'",
+            (scope.into().account(), id),
             |row| row.get::<_, Option<String>>(0),
         ).optional()?;
         row.map(|json| match json {
@@ -677,28 +781,28 @@ impl Store {
         .transpose()
     }
 
-    pub fn save_recording_match(
+    pub fn save_recording_match<'a>(
         &mut self,
-        account: &str,
+        scope: impl Into<RecordingScope<'a>>,
         key: &TrackId,
         value: &StoredMatch,
     ) -> Result<()> {
-        self.write_recording_match(account, key, value, None)
+        self.write_recording_match(scope.into(), key, value, None)
     }
 
-    pub(crate) fn save_recording_review(
+    pub(crate) fn save_recording_review<'a>(
         &mut self,
-        account: &str,
+        scope: impl Into<RecordingScope<'a>>,
         key: &TrackId,
         candidates: &[Candidate],
     ) -> Result<()> {
         let json = serde_json::to_string(candidates)?;
-        self.write_recording_match(account, key, &StoredMatch::NeedsReview, Some(&json))
+        self.write_recording_match(scope.into(), key, &StoredMatch::NeedsReview, Some(&json))
     }
 
     fn write_recording_match(
         &mut self,
-        account: &str,
+        scope: RecordingScope<'_>,
         key: &TrackId,
         value: &StoredMatch,
         candidates: Option<&str>,
@@ -708,8 +812,13 @@ impl Store {
                 "Recording matches require a Spotify track",
             ));
         };
-        if account.is_empty() {
+        if scope.account().is_some_and(str::is_empty) {
             return Err(StoreError::Invalid("Recording match needs an account"));
+        }
+        if scope == RecordingScope::Public && !self.is_public_spotify_track(key)? {
+            return Err(StoreError::Invalid(
+                "Recording match needs a verified public Spotify track",
+            ));
         }
         let (origin, video) = match value {
             StoredMatch::Automatic(v) => ("automatic", Some(v)),
@@ -720,10 +829,10 @@ impl Store {
         self.db.execute(
             "INSERT INTO recording_matches(account, spotify_id, origin, video_id, candidates)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(account, spotify_id) DO UPDATE SET
+             ON CONFLICT DO UPDATE SET
                  origin = excluded.origin, video_id = excluded.video_id, candidates = excluded.candidates
              WHERE excluded.origin = 'manual' OR recording_matches.origin != 'manual'",
-            params![account, id, origin, video.map(|v| &v.0), candidates],
+            params![scope.account(), id, origin, video.map(|v| &v.0), candidates],
         )?;
         Ok(())
     }
@@ -732,9 +841,9 @@ impl Store {
     /// Pass the video ID from the failed load. A newer choice, a disconnected
     /// account, or a repeated report returns false without changing the store.
     /// Transient network and authorization errors should be retried separately.
-    pub fn invalidate_recording_match(
+    pub fn invalidate_recording_match<'a>(
         &mut self,
-        account: &str,
+        scope: impl Into<RecordingScope<'a>>,
         key: &TrackId,
         expected_video: &VideoId,
     ) -> Result<bool> {
@@ -746,20 +855,20 @@ impl Store {
         validate_video(Some(expected_video))?;
         let changed = self.db.execute(
             "UPDATE recording_matches SET origin = 'review', video_id = NULL, candidates = NULL
-             WHERE account = ?1 AND spotify_id = ?2 AND video_id = ?3",
-            (account, id, &expected_video.0),
+             WHERE account IS ?1 AND spotify_id = ?2 AND video_id = ?3",
+            (scope.into().account(), id, &expected_video.0),
         )?;
         Ok(changed == 1)
     }
 
     /// Clear the currently connected account's Spotify catalog and recording choices.
-    /// Any queue containing Spotify data is removed. YouTube-only queues survive.
+    /// A queue is removed when it still needs the account's catalog.
     pub fn disconnect_account(&mut self, account: &str) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM recording_matches WHERE account=?1", [account])?;
-        if spotify_account(&tx)?.is_none_or(|owner| owner == account) {
+        if spotify_account(&tx)?.as_deref() == Some(account) {
             clear_spotify_catalog(&tx)?;
         }
         tx.commit()?;
@@ -773,13 +882,6 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(account) = spotify_account(&tx)? {
             tx.execute("DELETE FROM recording_matches WHERE account=?1", [&account])?;
-        } else {
-            // Version 1 had no persisted catalog owner. Once that catalog is
-            // gone, repeating Disconnect must not erase other accounts' rows.
-            tx.execute(
-                "DELETE FROM recording_matches WHERE EXISTS (SELECT 1 FROM playlists WHERE provider=1)",
-                [],
-            )?;
         }
         clear_spotify_catalog(&tx)?;
         tx.commit()?;
@@ -798,18 +900,24 @@ fn spotify_account(db: &Connection) -> Result<Option<String>> {
 }
 
 fn clear_spotify_catalog(db: &Connection) -> Result<()> {
-    // A mixed queue contains private playlist IDs. Removing the whole snapshot
+    // An account-dependent queue can contain private playlist or track IDs. Removing the whole snapshot
     // preserves the meaning of the saved ordinals and leaves YouTube history intact.
     db.execute_batch(
         "DELETE FROM sessions WHERE id IN (
              SELECT session_id FROM session_playlists WHERE provider = 1
-             UNION SELECT session_id FROM entries WHERE provider = 1
+             UNION SELECT session_id FROM entries WHERE provider = 1 AND spotify_public=0
          );
          DELETE FROM playlists WHERE provider = 1;
          DELETE FROM playlist_history WHERE provider = 1;
-         DELETE FROM membership WHERE provider = 1;
-         DELETE FROM favourites WHERE provider = 'spotify';
-         DELETE FROM tracks WHERE provider = 1;
+         DELETE FROM membership WHERE provider = 1 AND NOT EXISTS (
+             SELECT 1 FROM public_spotify_tracks WHERE id=membership.track_id
+         );
+         DELETE FROM favourites WHERE provider = 'spotify' AND NOT EXISTS (
+             SELECT 1 FROM public_spotify_tracks WHERE id=favourites.id
+         );
+         DELETE FROM tracks WHERE provider = 1 AND NOT EXISTS (
+             SELECT 1 FROM public_spotify_tracks WHERE id=tracks.id
+         );
          DELETE FROM spotify_account;",
     )?;
     Ok(())
@@ -851,7 +959,7 @@ fn snapshot(db: &Connection) -> Result<Option<SessionSnapshot>> {
         .query_map([session.session_id], playlist_id)?
         .collect::<rusqlite::Result<_>>()?;
     let mut entries = db.prepare(
-        "SELECT provider, track_id, pinned, heard_ms, counted FROM entries
+        "SELECT provider, track_id, pinned, heard_ms, counted, spotify_public FROM entries
          WHERE session_id = ?1 ORDER BY ordinal",
     )?;
     session.entries = entries
@@ -861,6 +969,7 @@ fn snapshot(db: &Connection) -> Result<Option<SessionSnapshot>> {
                 pinned: r.get(2)?,
                 heard_ms: r.get(3)?,
                 counted: r.get(4)?,
+                spotify_public: r.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;

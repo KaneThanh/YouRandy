@@ -48,7 +48,7 @@ impl SpotifyPublicReader {
         cancel: &AtomicBool,
         progress: impl FnMut(usize),
     ) -> Result<Listing, SpotifyError> {
-        let PlaylistId::Spotify(playlist_id) = id else {
+        let (PlaylistId::Spotify(playlist_id) | PlaylistId::SpotifyPublic(playlist_id)) = id else {
             return Err(SpotifyError::InvalidPlaylist);
         };
         if !is_spotify_id(playlist_id) {

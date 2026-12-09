@@ -2445,6 +2445,9 @@ impl NativeApp<'_> {
                 PlaylistId::Favourites => {
                     Err(ImportFailure::invalid("Favourites is a local list."))
                 }
+                PlaylistId::SpotifyPublic(_) => Err(ImportFailure::invalid(
+                    "Public Spotify importing is unavailable in this build.",
+                )),
                 PlaylistId::Spotify(_) => spotify
                     .ok_or_else(|| {
                         "Configure Spotify client access before importing this playlist."

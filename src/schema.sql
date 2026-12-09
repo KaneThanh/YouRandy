@@ -1,3 +1,4 @@
+-- Original bootstrap schema. Store::open applies subsequent migrations in order.
 CREATE TABLE playlists (
     provider INTEGER NOT NULL CHECK (provider IN (0,1)),
     id TEXT NOT NULL,

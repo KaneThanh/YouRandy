@@ -33,7 +33,7 @@ Copy-Item -LiteralPath $executable -Destination $stage
 foreach ($item in $runtimes) { Copy-Item -LiteralPath (Join-Path $runtime $item[0]) -Destination $stage }
 Copy-Item -LiteralPath (Join-Path $runtime 'notices') -Destination $stage -Recurse
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'runtime-notices.md') -Destination $stage
-foreach ($installer in 'Install YouRandy.cmd', 'install-user.ps1') {
+foreach ($installer in 'Install YouRandy.cmd', 'install-user.ps1', 'ShellShortcut.cs') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $installer) -Destination $stage
 }
 $manifest = foreach ($item in $runtimes) {

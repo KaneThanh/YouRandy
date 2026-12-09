@@ -17,6 +17,9 @@ function Assert-NotRunning {
     }
 }
 Assert-NotRunning
+if (!('ShellShortcut' -as [type])) {
+    Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ShellShortcut.cs')
+}
 
 $parent = Split-Path -Parent $targetPath
 New-Item -ItemType Directory -Force -Path $parent | Out-Null
@@ -49,15 +52,10 @@ Write-Output "Development build ready: $targetPath\yourandy.exe"
 
 # The development shortcuts stay valid across refreshes. Keep shortcuts owned by a packaged install.
 $exe = Join-Path $targetPath 'yourandy.exe'
-$shell = New-Object -ComObject WScript.Shell
 foreach ($folder in $Programs, $Desktop) {
     $shortcut = Join-Path $folder 'YouRandy.lnk'
-    $link = $shell.CreateShortcut($shortcut)
-    if ($link.TargetPath -and $link.TargetPath -ne $exe) { continue }
     [IO.Directory]::CreateDirectory($folder) | Out-Null
-    $link.TargetPath = $exe
-    $link.WorkingDirectory = $targetPath
-    $link.Description = 'YouRandy music player'
-    $link.Save()
-    Write-Output "Shortcut: $shortcut"
+    if ([ShellShortcut]::Save($shortcut, $exe, $targetPath, $true)) {
+        Write-Output "Shortcut: $shortcut"
+    }
 }

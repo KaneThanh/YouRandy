@@ -18,6 +18,9 @@ $exe = Join-Path $Destination 'yourandy.exe'
 if (Get-Process -Name yourandy -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }) {
     throw 'Choose Exit on the YouRandy tray icon, then run Install YouRandy again.'
 }
+if (!('ShellShortcut' -as [type])) {
+    Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ShellShortcut.cs')
+}
 [IO.Directory]::CreateDirectory((Join-Path $Destination 'notices')) | Out-Null
 # Serialize upgrades. The OS releases this lock if the installer exits.
 $lockPath = Join-Path $Destination '.install.lock'
@@ -79,14 +82,8 @@ try {
     $lock.Dispose()
     foreach ($file in $temporary) { [IO.File]::Delete($file) }
 }
-$shell = New-Object -ComObject WScript.Shell
 foreach ($folder in @($Programs, $Desktop)) {
     [IO.Directory]::CreateDirectory($folder) | Out-Null
-    $shortcut = $shell.CreateShortcut((Join-Path $folder 'YouRandy.lnk'))
-    $shortcut.TargetPath = $exe
-    $shortcut.WorkingDirectory = $Destination
-    $shortcut.IconLocation = "$exe,0"
-    $shortcut.Description = 'YouRandy music player'
-    $shortcut.Save()
+    $null = [ShellShortcut]::Save((Join-Path $folder 'YouRandy.lnk'), $exe, $Destination, $false)
 }
 Write-Output 'YouRandy is ready. Open it from Start or the desktop.'

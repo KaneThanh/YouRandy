@@ -13,6 +13,8 @@ pub mod shuffle;
 pub mod source;
 pub mod spotify;
 pub mod spotify_auth;
+#[cfg(windows)]
+pub mod spotify_public;
 pub mod store;
 #[cfg(windows)]
 pub mod ui;

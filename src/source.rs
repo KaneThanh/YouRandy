@@ -173,15 +173,8 @@ impl Source {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-        let job = job()?;
-        let mut child = cmd.spawn().map_err(|_| SourceError::ExtractorStart)?;
-        if let Err(err) = attach_and_resume(&job, &child) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err.into());
-        }
+        .stderr(Stdio::piped());
+        let (mut child, job) = spawn_worker(&mut cmd)?;
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
         thread::scope(|scope| {
@@ -190,14 +183,14 @@ impl Source {
             let (tx, rx) = mpsc::sync_channel::<Event>(8);
             let diagnostics = tx.clone();
             let out = scope.spawn(move || {
-                if let Err(e) = read_lines(stdout, 16 * 1024 * 1024, |line| {
+                if let Err(e) = read_lines(stdout, 16 * 1024 * 1024, |line, _| {
                     tx.send(Ok((line.into(), None))).is_ok()
                 }) {
                     let _ = tx.send(Err(e.into()));
                 }
             });
             let err = scope.spawn(move || {
-                let read = read_lines(stderr, 32 * 1024, |line| {
+                let read = read_lines(stderr, 32 * 1024, |line, _| {
                     if let Some(issue) = classify(line) {
                         let _ = diagnostics.send(Ok((line.into(), Some(issue))));
                     }
@@ -471,7 +464,11 @@ fn classify(line: &str) -> Option<SourceError> {
     }
 }
 // Limit one record while it is being read, including output without a newline.
-fn read_lines(r: impl Read, limit: usize, mut consume: impl FnMut(&str) -> bool) -> io::Result<()> {
+pub(crate) fn read_lines(
+    r: impl Read,
+    limit: usize,
+    mut consume: impl FnMut(&str, bool) -> bool,
+) -> io::Result<()> {
     let mut r = BufReader::new(r);
     let mut line = Vec::new();
     loop {
@@ -491,7 +488,7 @@ fn read_lines(r: impl Read, limit: usize, mut consume: impl FnMut(&str) -> bool)
             let s = std::str::from_utf8(&line).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "Worker output was not UTF-8")
             })?;
-            if !consume(s.trim_end_matches('\r')) {
+            if !consume(s.trim_end_matches('\r'), newline.is_some()) {
                 break;
             }
             line.clear();
@@ -502,6 +499,20 @@ fn read_lines(r: impl Read, limit: usize, mut consume: impl FnMut(&str) -> bool)
     }
     Ok(())
 }
+pub(crate) fn spawn_worker(cmd: &mut Command) -> Result<(Child, OwnedHandle), SourceError> {
+    let job = job()?;
+    let mut child = cmd
+        .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|_| SourceError::ExtractorStart)?;
+    if let Err(err) = attach_and_resume(&job, &child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
+    }
+    Ok((child, job))
+}
+
 fn handle(raw: HANDLE) -> io::Result<OwnedHandle> {
     if raw.is_null() || raw == INVALID_HANDLE_VALUE {
         Err(io::Error::last_os_error())

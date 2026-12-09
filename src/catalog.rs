@@ -68,6 +68,9 @@ fn youtube_chars(s: &str) -> bool {
     s.bytes()
         .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
+pub(crate) fn is_spotify_id(id: &str) -> bool {
+    id.len() == 22 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 fn youtube_playlist(id: &str) -> Result<PlaylistId, InputError> {
     if id.starts_with("RD") && !id.starts_with("RDCLAK5uy") {
         return Err(InputError(
@@ -153,10 +156,7 @@ pub(crate) fn parse_playlist_with_spotify(
                 return Err(InputError("Choose a Spotify playlist link"));
             }
             let id = path.next().unwrap_or_default();
-            if path.next().is_some()
-                || id.len() != 22
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
+            if path.next().is_some() || !is_spotify_id(id) {
                 return Err(InputError("Invalid Spotify playlist ID"));
             }
             Ok(PlaylistId::Spotify(id.into()))

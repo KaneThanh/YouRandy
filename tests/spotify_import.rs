@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -11,10 +12,156 @@ use url::Url;
 use yourandy::catalog::{parse_playlist, PlaylistId, TrackId};
 use yourandy::spotify::{SpotifyCatalog, SpotifyError};
 use yourandy::spotify_auth::{RefreshTokenStore, SpotifyAuth};
+use yourandy::spotify_public::SpotifyPublicReader;
 
 const PLAYLIST: &str = "37i9dQZF1DXcBWIGoYBM5M";
 const ITEMS: &str = "/v1/playlists/37i9dQZF1DXcBWIGoYBM5M/items";
 const META: &str = "/v1/playlists/37i9dQZF1DXcBWIGoYBM5M?fields=name%2Csnapshot_id";
+
+fn public_fixture(
+    size: usize,
+    fault: &str,
+    timeout: Duration,
+) -> (tempfile::TempDir, SpotifyPublicReader) {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = dir.path().join("fixture data.json");
+    std::fs::write(&fixture, json!({"size": size, "fault": fault}).to_string()).unwrap();
+    let python = std::env::var_os("YOURANDY_TEST_PYTHON")
+        .map_or_else(|| PathBuf::from("python.exe"), PathBuf::from);
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/spotify_playlist_reader.py");
+    (
+        dir,
+        SpotifyPublicReader::fixture(python, script, fixture, timeout),
+    )
+}
+
+#[test]
+fn public_reader_preserves_order_and_counts_every_position() {
+    let id = PlaylistId::Spotify(PLAYLIST.into());
+    for (size, unique, unavailable) in [
+        (0, 0, 0),
+        (1, 1, 0),
+        (99, 97, 2),
+        (100, 98, 2),
+        (101, 98, 2),
+        (1201, 1198, 2),
+    ] {
+        let (_dir, reader) = public_fixture(size, "", Duration::from_secs(5));
+        let mut progress = Vec::new();
+        let listing = reader
+            .list(&id, &AtomicBool::new(false), |n| progress.push(n))
+            .unwrap();
+        assert_eq!(progress, (1..=size).collect::<Vec<_>>());
+        assert_eq!(listing.id, id);
+        assert_eq!(listing.title, "Danh s\u{e1}ch th\u{1eed}");
+        assert_eq!(listing.unavailable, unavailable);
+        let ids: Vec<_> = listing
+            .tracks
+            .iter()
+            .map(|track| track.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            (1..=size)
+                .filter(|i| !matches!(i, 49 | 50 | 101))
+                .map(|i| TrackId::Spotify(format!("track{i:017}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(listing.tracks.len(), unique);
+        if let Some(track) = listing.tracks.first() {
+            assert_eq!(track.title, "B\u{e0}i th\u{1eed} 1");
+            assert_eq!(track.artists, ["Ngh\u{1ec7} s\u{129}, A", "B"]);
+            assert_eq!(track.duration_ms, Some(12_345));
+        }
+    }
+}
+
+#[test]
+fn public_reader_refuses_incomplete_or_inconsistent_output() {
+    let id = PlaylistId::Spotify(PLAYLIST.into());
+    for fault in [
+        "short",
+        "truncated",
+        "bad_total",
+        "bad_position",
+        "wrong_id",
+        "missing_end",
+        "not_ended",
+        "after_end",
+        "page_error",
+        "exit_error",
+        "missing_revision",
+        "overlong",
+        "unterminated_end",
+    ] {
+        let (_dir, reader) = public_fixture(101, fault, Duration::from_secs(5));
+        assert_eq!(
+            reader.list(&id, &AtomicBool::new(false), |_| {}),
+            Err(SpotifyError::IncompleteImport),
+            "{fault}"
+        );
+    }
+    let (_dir, reader) = public_fixture(101, "changed", Duration::from_secs(5));
+    assert_eq!(
+        reader.list(&id, &AtomicBool::new(false), |_| {}),
+        Err(SpotifyError::ChangedSnapshot)
+    );
+}
+
+#[test]
+fn public_reader_timeout_interrupts_an_unresponsive_worker() {
+    let (_dir, reader) = public_fixture(101, "hang", Duration::from_secs(2));
+    let started = Instant::now();
+    let mut rows = 0;
+    assert_eq!(
+        reader.list(
+            &PlaylistId::Spotify(PLAYLIST.into()),
+            &AtomicBool::new(false),
+            |n| rows = n
+        ),
+        Err(SpotifyError::IncompleteImport)
+    );
+    assert_eq!(rows, 100);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn public_reader_cancels_after_last_row_and_allows_retry() {
+    let (_dir, reader) = public_fixture(1, "hang_after_end", Duration::from_secs(8));
+    let id = PlaylistId::Spotify(PLAYLIST.into());
+    let cancel = AtomicBool::new(false);
+    let started = Instant::now();
+    assert_eq!(
+        reader.list(&id, &cancel, |_| cancel.store(true, Ordering::Release)),
+        Err(SpotifyError::Cancelled)
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let (_dir, reader) = public_fixture(1, "", Duration::from_secs(5));
+    assert_eq!(
+        reader
+            .list(&id, &AtomicBool::new(false), |_| {})
+            .unwrap()
+            .tracks
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn public_reader_rejects_invalid_playlist_ids_before_startup() {
+    let (_dir, reader) = public_fixture(1, "", Duration::ZERO);
+    for id in [
+        PlaylistId::Favourites,
+        PlaylistId::Spotify("--option".into()),
+        PlaylistId::Spotify("tooShort".into()),
+    ] {
+        assert_eq!(
+            reader.list(&id, &AtomicBool::new(false), |_| {}),
+            Err(SpotifyError::InvalidPlaylist)
+        );
+    }
+}
 
 #[derive(Default)]
 struct Credentials(Mutex<Option<String>>);

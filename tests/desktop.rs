@@ -4,14 +4,14 @@ use std::time::{Duration, Instant};
 
 use yourandy::{
     catalog::{Listing, PlaylistId, Track, TrackId, VideoId},
-    desktop::{Desktop, DesktopEffect, DesktopEvent},
+    desktop::{Desktop, DesktopEffect, DesktopEvent, PublicRecordingFixture},
     formats::ResolvedStream,
     matching::Candidate,
     player::{AudioOutput, Player, PlayerEvent},
     recordings::Recordings,
     source::SourceError,
     spotify_public::SpotifyPublicReader,
-    store::{Checkpoint, Store},
+    store::{Checkpoint, RecordingScope, Store, StoredMatch},
     ui::{PlaylistRow, PlaylistState, TrackRow, UiAction},
     windows_host::MediaCommand,
 };
@@ -56,6 +56,7 @@ fn listing(id: PlaylistId, tracks: Vec<Track>) -> Listing {
         title: "Test playlist".into(),
         tracks,
         unavailable: 0,
+        duplicates: 0,
     }
 }
 
@@ -459,6 +460,420 @@ fn with_public_spotify_fixture(desktop: Desktop) -> Desktop {
     desktop.with_public_spotify_fixture(PUBLIC_SPOTIFY_ID.into(), reader)
 }
 
+fn prepared_recording(effects: &[DesktopEffect]) -> (u64, TrackId) {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::PrepareRecording { attempt, track } => {
+                Some((*attempt, track.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("a public recording lookup")
+}
+
+fn public_fetch(effects: &[DesktopEffect]) -> (u64, Vec<VideoId>) {
+    effects
+        .iter()
+        .find_map(|effect| match effect {
+            DesktopEffect::FetchPublic { attempt, videos } => Some((*attempt, videos.clone())),
+            _ => None,
+        })
+        .expect("an offline stream fetch")
+}
+
+fn public_candidate(song: &Track, video_id: VideoId) -> Candidate {
+    Candidate {
+        video_id,
+        title: song.title.clone(),
+        artists: song.artists.clone(),
+        channel: Some("Artist - Topic".into()),
+        duration_ms: song.duration_ms,
+        official: true,
+    }
+}
+
+fn finish_public_match(
+    desktop: &mut Desktop,
+    attempt: u64,
+    song: &Track,
+    video_id: VideoId,
+    now: Instant,
+) -> Vec<DesktopEffect> {
+    desktop.dispatch(
+        DesktopEvent::PreparedRecording {
+            attempt,
+            result: Ok(vec![public_candidate(song, video_id)]),
+        },
+        now,
+    )
+}
+
+#[test]
+fn preparing_a_public_spotify_starter_reuses_the_lookup_when_play_is_pressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("public-starter.sqlite");
+    let mut desktop = with_public_spotify_fixture(
+        Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap(),
+    )
+    .with_public_recording_fixture(Default::default());
+    let now = Instant::now();
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+        now,
+    ));
+    let song = track(TrackId::Spotify("01BBBBBBBBBBBBBBBBBBBB".into()), "Song");
+    finish(
+        &mut desktop,
+        request.clone(),
+        Ok(listing(request.2, vec![song.clone()])),
+        now,
+    );
+
+    let effects = desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now);
+    let (attempt, id) = prepared_recording(&effects);
+    assert_eq!(id, song.id);
+    assert!(!desktop.view().loading);
+    assert!(desktop.snapshot().is_none());
+    let effects = action(&mut desktop, UiAction::PlayInOrder, now);
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        DesktopEffect::PrepareRecording { .. } | DesktopEffect::Search { .. }
+    )));
+    assert!(desktop.view().loading);
+    assert_eq!(desktop.snapshot().unwrap().entries[0].id, song.id);
+    action(&mut desktop, UiAction::Close, now);
+    desktop.dispatch(DesktopEvent::Media(MediaCommand::Pause), now);
+    let (attempt, videos) = public_fetch(&finish_public_match(
+        &mut desktop,
+        attempt,
+        &song,
+        video('S'),
+        now,
+    ));
+    assert_eq!(videos, [video('S')]);
+    assert!(matches!(
+        fetched(&mut desktop, attempt, video('S'), Ok(stream()), now).as_slice(),
+        [DesktopEffect::Load { paused: true, .. }]
+    ));
+    assert_eq!(
+        Store::open(&path)
+            .unwrap()
+            .recording_match(RecordingScope::Public, &song.id)
+            .unwrap(),
+        Some(StoredMatch::Automatic(video('S')))
+    );
+}
+
+#[test]
+fn failed_public_foreground_match_waits_for_explicit_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let mut desktop = with_public_spotify_fixture(
+        Desktop::new(
+            Store::open(&dir.path().join("public-match-retry.sqlite")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap(),
+    )
+    .with_public_recording_fixture(Default::default());
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+        now,
+    ));
+    let song = track(TrackId::Spotify("01BBBBBBBBBBBBBBBBBBBB".into()), "Song");
+    finish(
+        &mut desktop,
+        request.clone(),
+        Ok(listing(request.2, vec![song.clone()])),
+        now,
+    );
+    let (attempt, _) = prepared_recording(&action(&mut desktop, UiAction::PlayInOrder, now));
+    let effects = desktop.dispatch(
+        DesktopEvent::PreparedRecording {
+            attempt,
+            result: Err(SourceError::Tool("Temporary lookup failure".into())),
+        },
+        now,
+    );
+    assert!(effects
+        .iter()
+        .all(|effect| !matches!(effect, DesktopEffect::PrepareRecording { .. })));
+    assert!(!desktop.view().loading);
+    assert_eq!(desktop.snapshot().unwrap().cursor, 0);
+    let (retry, id) = prepared_recording(&action(&mut desktop, UiAction::RetryPlayback, now));
+    assert_ne!(attempt, retry);
+    assert_eq!(id, song.id);
+}
+
+#[test]
+fn public_starter_and_youtube_entry_share_an_offline_link_in_playlist_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let song = track(
+        TrackId::Spotify("01BBBBBBBBBBBBBBBBBBBB".into()),
+        "Shared recording",
+    );
+    let recording = video('S');
+    let mut fixture = PublicRecordingFixture::default();
+    fixture.streams.insert(recording.clone(), Ok(stream()));
+    let mut desktop = with_public_spotify_fixture(
+        Desktop::new(
+            Store::open(&dir.path().join("shared.sqlite")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap(),
+    )
+    .with_public_recording_fixture(fixture);
+    let first = import(action(
+        &mut desktop,
+        UiAction::Import(format!("PLmixed\n{PUBLIC_SPOTIFY_LINK}")),
+        now,
+    ));
+    let youtube_playlist = first.2.clone();
+    let second = import(finish(
+        &mut desktop,
+        first,
+        Ok(listing(
+            youtube_playlist,
+            vec![track(youtube('S'), "Same video")],
+        )),
+        now,
+    ));
+    finish(
+        &mut desktop,
+        second.clone(),
+        Ok(listing(second.2, vec![song.clone()])),
+        now,
+    );
+    action(&mut desktop, UiAction::AddOpening(1), now);
+    let (lookup, id) =
+        prepared_recording(&desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now));
+    assert_eq!(id, song.id);
+    let (batch, videos) = public_fetch(&finish_public_match(
+        &mut desktop,
+        lookup,
+        &song,
+        recording.clone(),
+        now,
+    ));
+    assert_eq!(videos, [recording.clone()]);
+    assert!(fetched(&mut desktop, batch, recording, Ok(stream()), now).is_empty());
+    assert!(desktop
+        .dispatch(DesktopEvent::FetchDone { attempt: batch }, now)
+        .is_empty());
+
+    let first = loading(&action(&mut desktop, UiAction::PlayInOrder, now)).unwrap();
+    let entries = &desktop.snapshot().unwrap().entries;
+    assert_eq!(
+        entries.iter().map(|entry| &entry.id).collect::<Vec<_>>(),
+        [&youtube('S'), &song.id]
+    );
+    assert!(entries.iter().all(|entry| !entry.pinned));
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation: first }),
+        now,
+    );
+    action(&mut desktop, UiAction::Close, now);
+    let next = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    assert!(matches!(
+        next.last(),
+        Some(DesktopEffect::Load { offset_ms: 0, .. })
+    ));
+    assert_eq!(desktop.snapshot().unwrap().cursor, 1);
+    let back = desktop.dispatch(DesktopEvent::Media(MediaCommand::Back), now);
+    assert!(loading(&back).is_some());
+    assert_eq!(desktop.snapshot().unwrap().cursor, 0);
+}
+
+#[test]
+fn changing_public_opening_discards_obsolete_matches_and_keeps_the_ordinary_shuffle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("public-opening.sqlite");
+    let now = Instant::now();
+    let mut desktop = with_public_spotify_fixture(
+        Desktop::new(Store::open(&path).unwrap(), Recordings::default()).unwrap(),
+    )
+    .with_public_recording_fixture(Default::default());
+    let request = import(action(
+        &mut desktop,
+        UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+        now,
+    ));
+    let songs: Vec<_> = ('A'..='D')
+        .map(|letter| {
+            track(
+                TrackId::Spotify(letter.to_string()),
+                &format!("Song {letter}"),
+            )
+        })
+        .collect();
+    finish(
+        &mut desktop,
+        request.clone(),
+        Ok(listing(request.2, songs.clone())),
+        now,
+    );
+    let prepare = |desktop: &mut Desktop| desktop.dispatch(DesktopEvent::PrepareFirstShuffle, now);
+    let (attempt, ordinary) = prepared_recording(&prepare(&mut desktop));
+    let song = songs.iter().find(|song| song.id == ordinary).unwrap();
+    let (fetch, _) = public_fetch(&finish_public_match(
+        &mut desktop,
+        attempt,
+        song,
+        video('Q'),
+        now,
+    ));
+    fetched(&mut desktop, fetch, video('Q'), Ok(stream()), now);
+    let remaining = desktop.dispatch(DesktopEvent::FetchDone { attempt: fetch }, now);
+    if ordinary != songs[0].id {
+        let (attempt, id) = prepared_recording(&remaining);
+        assert_eq!(id, songs[0].id);
+        let (fetch, _) = public_fetch(&finish_public_match(
+            &mut desktop,
+            attempt,
+            &songs[0],
+            video('P'),
+            now,
+        ));
+        fetched(&mut desktop, fetch, video('P'), Ok(stream()), now);
+        desktop.dispatch(DesktopEvent::FetchDone { attempt: fetch }, now);
+    }
+
+    let openings: Vec<_> = (1..songs.len())
+        .filter(|&index| songs[index].id != ordinary)
+        .collect();
+    action(&mut desktop, UiAction::AddOpening(openings[0]), now);
+    let (old, _) = prepared_recording(&prepare(&mut desktop));
+    action(&mut desktop, UiAction::AddOpening(openings[1]), now);
+    action(&mut desktop, UiAction::MoveOpeningUp(1), now);
+    let (new, id) = prepared_recording(&prepare(&mut desktop));
+    assert_eq!(id, songs[openings[1]].id);
+    assert!(
+        finish_public_match(&mut desktop, old, &songs[openings[0]], video('O'), now).is_empty()
+    );
+    assert_eq!(
+        Store::open(&path)
+            .unwrap()
+            .recording_match(RecordingScope::Public, &songs[openings[0]].id)
+            .unwrap(),
+        None
+    );
+    action(&mut desktop, UiAction::RemoveOpening(1), now);
+    action(&mut desktop, UiAction::RemoveOpening(0), now);
+    assert!(prepare(&mut desktop).is_empty());
+    assert!(
+        finish_public_match(&mut desktop, new, &songs[openings[1]], video('N'), now).is_empty()
+    );
+
+    let effects = action(&mut desktop, UiAction::Shuffle, now);
+    assert!(loading(&effects).is_some());
+    assert_eq!(desktop.snapshot().unwrap().entries[0].id, ordinary);
+    assert!(desktop
+        .snapshot()
+        .unwrap()
+        .entries
+        .iter()
+        .all(|entry| !entry.pinned));
+}
+
+#[test]
+fn public_resume_preloads_six_and_rapid_next_retires_the_old_fetch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("public-resume.sqlite");
+    let open = || {
+        Desktop::new(Store::open(&path).unwrap(), Recordings::default())
+            .unwrap()
+            .with_public_recording_fixture(Default::default())
+    };
+    let mut store = Store::open(&path).unwrap();
+    let playlist = PlaylistId::SpotifyPublic(PUBLIC_SPOTIFY_ID.into());
+    let songs: Vec<_> = (0..10)
+        .map(|index| {
+            track(
+                TrackId::Spotify(format!("track{index}")),
+                &format!("Song {index}"),
+            )
+        })
+        .collect();
+    store
+        .save_public_spotify_listing(&listing(playlist.clone(), songs.clone()))
+        .unwrap();
+    for (index, song) in songs.iter().enumerate() {
+        store
+            .save_recording_match(
+                RecordingScope::Public,
+                &song.id,
+                &StoredMatch::Manual(numbered(index)),
+            )
+            .unwrap();
+    }
+    store
+        .replace_session(
+            &[playlist],
+            &songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>(),
+            0,
+        )
+        .unwrap();
+    drop(store);
+
+    let now = Instant::now();
+    let mut desktop = open();
+    let (original, videos) = public_fetch(&action(&mut desktop, UiAction::Resume, now));
+    assert_eq!(videos, (0..7).map(numbered).collect::<Vec<_>>());
+    action(&mut desktop, UiAction::Close, now);
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    assert!(cancels_fetch(&effects));
+    let (second, videos) = public_fetch(&effects);
+    assert_eq!(videos, (1..8).map(numbered).collect::<Vec<_>>());
+    let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
+    assert!(cancels_fetch(&effects));
+    let (latest, videos) = public_fetch(&effects);
+    assert_eq!(videos, (2..9).map(numbered).collect::<Vec<_>>());
+    for stale in [original, second] {
+        assert!(fetched(&mut desktop, stale, numbered(2), Ok(stream()), now).is_empty());
+    }
+    assert!(desktop.view().loading);
+    let generation = loading(&fetched(
+        &mut desktop,
+        latest,
+        numbered(2),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    desktop.dispatch(
+        DesktopEvent::SeekAccepted {
+            generation,
+            position_ms: 42_000,
+        },
+        now,
+    );
+    let saved = desktop.snapshot().unwrap().clone();
+    assert_eq!(saved.cursor, 2);
+    action(&mut desktop, UiAction::Exit, now);
+    drop(desktop);
+
+    let mut desktop = open();
+    let (resumed, videos) = public_fetch(&action(&mut desktop, UiAction::Resume, now));
+    assert_eq!(videos.first(), Some(&numbered(2)));
+    let effects = fetched(&mut desktop, resumed, numbered(2), Ok(stream()), now);
+    assert!(effects.iter().any(|effect| matches!(
+        effect,
+        DesktopEffect::Load {
+            offset_ms: 42_000,
+            ..
+        }
+    )));
+    assert_eq!(desktop.snapshot().unwrap().entries, saved.entries);
+}
+
 #[test]
 fn mixed_import_waits_for_every_selected_source_and_leaves_playback_running() {
     let dir = tempfile::tempdir().unwrap();
@@ -648,7 +1063,9 @@ fn resolving(effects: Vec<DesktopEffect>, expected: VideoId) -> u64 {
     effects
         .into_iter()
         .find_map(|effect| match effect {
-            DesktopEffect::Resolve { generation, video } if video == expected => Some(generation),
+            DesktopEffect::Resolve {
+                generation, video, ..
+            } if video == expected => Some(generation),
             _ => None,
         })
         .expect("a stream resolution for the expected recording")
@@ -1849,7 +2266,7 @@ fn spotify_playback_searches_after_commit_and_remembers_manual_correction() {
     assert_eq!(desktop.snapshot().unwrap().entries[1].heard_ms, 0);
     action(
         &mut desktop,
-        UiAction::ConfirmRecording(b.clone(), video('B')),
+        UiAction::ConfirmRecording(b.clone(), false, video('B')),
         next,
     );
     action(&mut desktop, UiAction::Exit, next);
@@ -1874,7 +2291,9 @@ fn search(effects: Vec<DesktopEffect>, expected: &TrackId) -> u64 {
     let searches = effects
         .into_iter()
         .filter_map(|effect| match effect {
-            DesktopEffect::Search { generation, track } => Some((generation, track.id)),
+            DesktopEffect::Search {
+                generation, track, ..
+            } => Some((generation, track.id)),
             _ => None,
         })
         .collect::<Vec<_>>();

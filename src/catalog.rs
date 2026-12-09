@@ -55,6 +55,8 @@ pub struct Listing {
     pub title: String,
     pub tracks: Vec<Track>,
     pub unavailable: usize,
+    /// Valid positions already represented by an earlier track.
+    pub duplicates: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

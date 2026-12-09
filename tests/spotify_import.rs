@@ -74,13 +74,13 @@ fn public_reader_rejects_private_diagnostics_without_clean_completion() {
 #[test]
 fn public_reader_preserves_order_and_counts_every_position() {
     let id = PlaylistId::SpotifyPublic(PLAYLIST.into());
-    for (size, unique, unavailable) in [
-        (0, 0, 0),
-        (1, 1, 0),
-        (99, 97, 2),
-        (100, 98, 2),
-        (101, 98, 2),
-        (1201, 1198, 2),
+    for (size, unique, unavailable, duplicates) in [
+        (0, 0, 0, 0),
+        (1, 1, 0, 0),
+        (99, 97, 2, 0),
+        (100, 98, 2, 0),
+        (101, 98, 2, 1),
+        (1201, 1198, 2, 1),
     ] {
         let (_dir, reader) = public_fixture(size, "", Duration::from_secs(5));
         let mut progress = Vec::new();
@@ -91,6 +91,7 @@ fn public_reader_preserves_order_and_counts_every_position() {
         assert_eq!(listing.id, id);
         assert_eq!(listing.title, "Danh s\u{e1}ch th\u{1eed}");
         assert_eq!(listing.unavailable, unavailable);
+        assert_eq!(listing.duplicates, duplicates);
         let ids: Vec<_> = listing
             .tracks
             .iter()
@@ -772,6 +773,7 @@ fn disconnect_clears_credentials_and_the_saved_recording() {
                 duration_ms: None,
             }],
             unavailable: 0,
+            duplicates: 0,
         })
         .unwrap();
     store

@@ -45,10 +45,12 @@ enum Look {
     Footer,
 }
 
-const LOOKS: [(Id, Look); 18] = [
+const LOOKS: [(Id, Look); 20] = [
     (Id::Import, Look::Quiet),
     (Id::RecallLinks, Look::Quiet),
     (Id::ToggleUnavailable, Look::Footer),
+    (Id::ToggleRecordings, Look::Quiet),
+    (Id::ConfirmRecording, Look::Quiet),
     (Id::RetryPlayback, Look::Quiet),
     (Id::PlayInOrder, Look::Quiet),
     (Id::Shuffle, Look::Primary),
@@ -823,7 +825,7 @@ mod tests {
     use super::*;
     use crate::ui::{
         paint::tests::Bitmap,
-        tests::{press as click, resize, visible},
+        tests::{press as click, resize, visible, with_recording_review},
         theme::Settings,
         Ui, ViewState, TABS,
     };
@@ -1182,13 +1184,19 @@ mod tests {
         let window = ui.state.window;
         resize(&ui, 900, 610, 96);
         let mut seen = std::collections::BTreeSet::new();
-        for (retry, can_resume, tab) in [(true, true, Id::TracksTab), (false, false, Id::QueueTab)]
-        {
-            ui.render(&ViewState {
+        for (retry, can_resume, tab, review) in [
+            (true, true, Id::TracksTab, false),
+            (false, false, Id::QueueTab, false),
+            (false, false, Id::QueueTab, true),
+        ] {
+            ui.render(&with_recording_review(ViewState {
                 can_resume,
                 ..model(retry)
-            });
+            }));
             click(&ui, tab);
+            if review {
+                click(&ui, Id::ToggleRecordings);
+            }
             let ids = LOOKS.map(|(id, _)| id);
             for id in ids.into_iter().chain([Id::Volume, Id::Progress]) {
                 let control = ui.state[id];
@@ -1214,6 +1222,33 @@ mod tests {
             LOOKS.len() + 2 - 1,
             "all but one tab of the same look"
         );
+    }
+
+    #[test]
+    fn keyboard_opens_recording_review_and_returns_to_the_queue() {
+        let (mut ui, _) = open();
+        let activate = || unsafe {
+            let button = GetFocus();
+            SendMessageW(button, WM_KEYDOWN, VK_SPACE as usize, 0);
+            SendMessageW(button, WM_KEYUP, VK_SPACE as usize, 0);
+        };
+        for (width, tab) in [(900, Id::QueueTab), (1080, Id::TracksTab)] {
+            resize(&ui, width, 610, 96);
+            ui.render(&with_recording_review(model(true)));
+            click(&ui, tab);
+            unsafe { SetFocus(ui.state[Id::ToggleUnavailable]) };
+            key(&ui, VK_TAB);
+            assert_eq!(unsafe { GetFocus() }, ui.state[Id::ToggleRecordings]);
+            activate();
+            assert!(visible(&ui, Id::Recordings));
+            assert_eq!(unsafe { GetFocus() }, ui.state[Id::Recordings]);
+            for id in [Id::Video, Id::ConfirmRecording, Id::ToggleRecordings] {
+                key(&ui, VK_TAB);
+                assert_eq!(unsafe { GetFocus() }, ui.state[id]);
+            }
+            activate();
+            assert_eq!(unsafe { GetFocus() }, ui.state[Id::Queue]);
+        }
     }
 
     #[test]

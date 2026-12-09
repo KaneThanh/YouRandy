@@ -211,6 +211,7 @@ fn read_listing(
     let mut tracks = Vec::new();
     let mut track_ids = HashSet::new();
     let mut unavailable = 0;
+    let mut duplicates = 0;
     for expected in 1..=total {
         let Some(Record::Item {
             position,
@@ -244,6 +245,8 @@ fn read_listing(
                         artists,
                         duration_ms,
                     });
+                } else {
+                    duplicates += 1;
                 }
             }
             _ => unavailable += 1,
@@ -271,5 +274,6 @@ fn read_listing(
         title,
         tracks,
         unavailable,
+        duplicates,
     })
 }

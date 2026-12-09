@@ -164,7 +164,7 @@ impl Store {
         let version = tx.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?;
         match version {
             0 => tx.execute_batch(include_str!("schema.sql"))?,
-            1..=6 => (),
+            1..=7 => (),
             _ => return Err(StoreError::Invalid("Unsupported YouRandy database version")),
         }
         if version < 2 {
@@ -230,6 +230,13 @@ impl Store {
         }
         if version < 6 {
             tx.execute_batch(include_str!("schema-v6.sql"))?;
+        }
+        if version < 7 {
+            tx.execute_batch(
+                "ALTER TABLE playlists ADD COLUMN duplicates INTEGER NOT NULL DEFAULT 0
+                    CHECK (duplicates >= 0);
+                 PRAGMA user_version = 7;",
+            )?;
         }
         tx.commit()?;
         Ok(Self { db })
@@ -311,7 +318,7 @@ impl Store {
 
     pub fn playlist_history(&self) -> Result<Vec<SavedPlaylist>> {
         let mut query = self.db.prepare(
-            "SELECT h.provider, h.id, p.title, p.unavailable + (
+            "SELECT h.provider, h.id, p.title, p.unavailable + p.duplicates + (
                 SELECT COUNT(*) FROM membership m
                 WHERE m.playlist_provider=h.provider AND m.playlist_id=h.id)
              FROM playlist_history h LEFT JOIN playlists p USING(provider,id)
@@ -464,13 +471,43 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn playlist_has_public_track(
+        &self,
+        playlist: &PlaylistId,
+        track: &TrackId,
+    ) -> Result<bool> {
+        let TrackId::Spotify(track) = track else {
+            return Ok(false);
+        };
+        match playlist {
+            PlaylistId::SpotifyPublic(playlist) => Ok(self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM membership WHERE playlist_provider=3
+                 AND playlist_id=?1 AND provider=1 AND track_id=?2)",
+                params![playlist, track],
+                |row| row.get(0),
+            )?),
+            PlaylistId::Favourites => {
+                self.is_public_spotify_track(&TrackId::Spotify(track.clone()))
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn write_listing(db: &Connection, key: &PlaylistId, listing: &Listing) -> Result<()> {
         let (provider, id) = playlist_key(key);
         db.execute(
-            "INSERT INTO playlists(provider, id, title, unavailable) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO playlists(provider, id, title, unavailable, duplicates)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(provider, id) DO UPDATE SET
-                 title = excluded.title, unavailable = excluded.unavailable",
-            params![provider, id, listing.title, listing.unavailable],
+                 title = excluded.title, unavailable = excluded.unavailable,
+                 duplicates = excluded.duplicates",
+            params![
+                provider,
+                id,
+                listing.title,
+                listing.unavailable,
+                listing.duplicates
+            ],
         )?;
         db.execute(
             "DELETE FROM membership WHERE playlist_provider=?1 AND playlist_id=?2",

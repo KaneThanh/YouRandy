@@ -12,7 +12,7 @@ use yourandy::{
     session::{Effect, Failure, Input, Session},
     shuffle::build_queue,
     source::SourceError,
-    store::{Store, StoredMatch},
+    store::{RecordingScope, Store, StoredMatch},
 };
 
 const ACCOUNT: &str = "fixture-account";
@@ -59,6 +59,7 @@ struct Fixture {
     playback: Session,
     recordings: Recordings,
     start: Instant,
+    public: bool,
 }
 
 impl Fixture {
@@ -71,28 +72,46 @@ impl Fixture {
             playback: Session::default(),
             recordings: Recordings::with_fixture_account(ACCOUNT.into()),
             start: Instant::now(),
+            public: false,
+        }
+    }
+
+    fn public() -> Self {
+        Self {
+            recordings: Recordings::with_public_fixture(),
+            public: true,
+            ..Self::new()
         }
     }
 
     fn reopen(&mut self) {
         self.db = Store::open(&self.dir.path().join("music.db")).unwrap();
         self.playback = Session::default();
-        self.recordings = Recordings::with_fixture_account(ACCOUNT.into());
+        self.recordings = if self.public {
+            Recordings::with_public_fixture()
+        } else {
+            Recordings::with_fixture_account(ACCOUNT.into())
+        };
     }
 
     fn listing(&mut self, tracks: Vec<Track>) -> PlaylistId {
-        let id = PlaylistId::Spotify("fixture".into());
-        self.db
-            .save_spotify_listing(
-                ACCOUNT,
-                &Listing {
-                    id: id.clone(),
-                    title: "Fixture playlist".into(),
-                    tracks,
-                    unavailable: 0,
-                },
-            )
-            .unwrap();
+        let id = if self.public {
+            PlaylistId::SpotifyPublic("fixture".into())
+        } else {
+            PlaylistId::Spotify("fixture".into())
+        };
+        let listing = Listing {
+            id: id.clone(),
+            title: "Fixture playlist".into(),
+            tracks,
+            unavailable: 0,
+            duplicates: 0,
+        };
+        if self.public {
+            self.db.save_public_spotify_listing(&listing).unwrap();
+        } else {
+            self.db.save_spotify_listing(ACCOUNT, &listing).unwrap();
+        }
         id
     }
 
@@ -139,7 +158,9 @@ impl Fixture {
             .expect("current queue entry should resolve");
         (
             generation,
-            self.recordings.begin(generation, track, &self.db).unwrap(),
+            self.recordings
+                .begin_scoped(generation, track, self.public, &self.db)
+                .unwrap(),
         )
     }
 
@@ -214,7 +235,7 @@ fn commits_three_thousand_source_ids_before_searching_the_pinned_opener() {
 
 #[test]
 fn ambiguity_skips_forward_and_a_saved_correction_plays_on_back_after_reopen() {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::public();
     let (a, _) = fixture.commit_abc();
     fixture.finish_search(a, vec![candidate("A", 'a')]).unwrap();
     fixture.finish_stream(a, 1);
@@ -233,7 +254,10 @@ fn ambiguity_skips_forward_and_a_saved_correction_plays_on_back_after_reopen() {
     let (c, lookup) = fixture.lookup(&effects);
     assert_eq!(lookup, Lookup::Search(metadata("C")));
     assert_eq!(
-        fixture.recordings.review(&track("B"), &fixture.db).unwrap(),
+        fixture
+            .recordings
+            .review_scoped(&track("B"), true, &fixture.db)
+            .unwrap(),
         Some(b_candidates.clone())
     );
     fixture.finish_search(c, vec![candidate("C", 'c')]).unwrap();
@@ -246,16 +270,22 @@ fn ambiguity_skips_forward_and_a_saved_correction_plays_on_back_after_reopen() {
 
     fixture.reopen();
     assert_eq!(
-        fixture.recordings.review_keys(&fixture.db).unwrap(),
+        fixture
+            .recordings
+            .review_keys_scoped(true, &fixture.db)
+            .unwrap(),
         vec![track("B")]
     );
     assert_eq!(
-        fixture.recordings.review(&track("B"), &fixture.db).unwrap(),
+        fixture
+            .recordings
+            .review_scoped(&track("B"), true, &fixture.db)
+            .unwrap(),
         Some(b_candidates)
     );
     fixture
         .recordings
-        .confirm(&track("B"), video('x'), &mut fixture.db)
+        .confirm_scoped(&track("B"), true, video('x'), &mut fixture.db)
         .unwrap();
     fixture.reopen();
     let snapshot = fixture.db.resume().unwrap().unwrap();
@@ -343,7 +373,7 @@ fn network_failure_waits_for_retry_and_a_newer_manual_choice_wins() {
 
 #[test]
 fn resumed_video_keeps_its_offset_and_a_correction_keeps_the_source_heard_count() {
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::public();
     let (a, _) = fixture.commit_abc();
     fixture.finish_search(a, vec![candidate("A", 'a')]).unwrap();
     fixture.finish_stream(a, 1);
@@ -385,7 +415,7 @@ fn resumed_video_keeps_its_offset_and_a_correction_keeps_the_source_heard_count(
         )));
     fixture
         .recordings
-        .confirm(&track("A"), video('x'), &mut fixture.db)
+        .confirm_scoped(&track("A"), true, video('x'), &mut fixture.db)
         .unwrap();
     assert_eq!(
         fixture.playback.snapshot().unwrap().video_id,
@@ -404,7 +434,7 @@ fn resumed_video_keeps_its_offset_and_a_correction_keeps_the_source_heard_count(
 }
 
 #[test]
-fn unavailable_video_becomes_review_only_if_it_is_still_the_saved_choice() {
+fn removed_video_becomes_review_only_if_it_is_still_the_saved_choice() {
     let mut fixture = Fixture::new();
     let (a, _) = fixture.commit_abc();
     fixture.finish_search(a, vec![candidate("A", 'a')]).unwrap();
@@ -412,12 +442,12 @@ fn unavailable_video_becomes_review_only_if_it_is_still_the_saved_choice() {
         .recordings
         .confirm(&track("A"), video('x'), &mut fixture.db)
         .unwrap();
-    let gone = || SourceError::Unavailable("Video was removed".into());
+    let gone = || SourceError::Removed("Video was removed".into());
     assert!(matches!(
         fixture
             .recordings
             .complete_stream(a, Err(gone()), &mut fixture.db),
-        Some(Err(Failure::Unavailable(_)))
+        Some(Err(Failure::Removed(_)))
     ));
     assert_eq!(
         fixture.db.recording_match(ACCOUNT, &track("A")).unwrap(),
@@ -499,6 +529,7 @@ fn changing_account_requires_disconnecting_the_saved_catalog_first() {
         title: "Another account's playlist".into(),
         tracks: vec![metadata("another")],
         unavailable: 0,
+        duplicates: 0,
     };
     assert!(fixture.db.save_spotify_listing("other", &other).is_err());
     assert_eq!(
@@ -524,6 +555,166 @@ fn changing_account_requires_disconnecting_the_saved_catalog_first() {
         fixture.db.spotify_account().unwrap().as_deref(),
         Some("other")
     );
+}
+
+#[test]
+fn public_recordings_use_only_the_explicit_fixture_and_the_public_scope() {
+    let mut fixture = Fixture::new();
+    let id = track("A");
+    fixture.listing(vec![metadata("A")]);
+    let public = Listing {
+        id: PlaylistId::SpotifyPublic("fixture".into()),
+        title: "Public fixture".into(),
+        tracks: vec![metadata("A")],
+        unavailable: 0,
+        duplicates: 0,
+    };
+    fixture.db.save_public_spotify_listing(&public).unwrap();
+    fixture
+        .db
+        .save_recording_match(ACCOUNT, &id, &StoredMatch::Manual(video('x')))
+        .unwrap();
+    assert!(Recordings::default()
+        .begin_scoped(1, id.clone(), true, &fixture.db)
+        .is_err());
+    let mut recordings = Recordings::with_public_fixture();
+    assert!(matches!(
+        recordings.begin_scoped(1, id.clone(), true, &fixture.db),
+        Ok(Lookup::Search(_))
+    ));
+    assert_eq!(
+        recordings
+            .complete_search(1, Ok(vec![candidate("A", 'a')]), &mut fixture.db)
+            .unwrap()
+            .unwrap(),
+        video('a')
+    );
+    assert!(recordings
+        .complete_stream(1, Err(SourceError::Removed("gone".into())), &mut fixture.db)
+        .unwrap()
+        .is_err());
+    assert_eq!(
+        recordings.review_keys_scoped(true, &fixture.db).unwrap(),
+        vec![id.clone()]
+    );
+    recordings
+        .confirm_scoped(
+            &id,
+            true,
+            parse_video("https://youtu.be/bbbbbbbbbbb").unwrap(),
+            &mut fixture.db,
+        )
+        .unwrap();
+    assert_eq!(
+        recordings
+            .begin_scoped(2, id.clone(), true, &fixture.db)
+            .unwrap(),
+        Lookup::Video(video('b'))
+    );
+    assert_eq!(
+        fixture
+            .db
+            .recording_match(RecordingScope::Public, &id)
+            .unwrap(),
+        Some(StoredMatch::Manual(video('b')))
+    );
+    assert_eq!(
+        fixture.db.recording_match(ACCOUNT, &id).unwrap(),
+        Some(StoredMatch::Manual(video('x')))
+    );
+}
+
+#[test]
+fn an_all_unmatched_public_playlist_stops_at_the_failure_limit() {
+    let mut fixture = Fixture::public();
+    let (mut generation, _) = fixture.commit_abc();
+    let network = fixture
+        .recordings
+        .complete_search(
+            generation,
+            Err(SourceError::Network("offline".into())),
+            &mut fixture.db,
+        )
+        .unwrap()
+        .unwrap_err();
+    fixture.send(
+        1,
+        Input::Failed {
+            generation,
+            cause: network,
+        },
+    );
+    assert_eq!(fixture.playback.snapshot().unwrap().cursor, 0);
+    assert!(fixture
+        .recordings
+        .review_keys_scoped(true, &fixture.db)
+        .unwrap()
+        .is_empty());
+    let effects = fixture.send(2, Input::Retry);
+    (generation, _) = fixture.lookup(&effects);
+    for (cursor, id) in ["A", "B", "C"].into_iter().enumerate() {
+        let cause = fixture.finish_search(generation, Vec::new()).unwrap_err();
+        let effects = fixture.send(3 + cursor as u64, Input::Failed { generation, cause });
+        if cursor == 2 {
+            assert!(fixture.playback.waiting_for_retry());
+            assert!(!effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Resolve { .. })));
+        } else {
+            (generation, _) = fixture.lookup(&effects);
+        }
+        assert_eq!(
+            fixture
+                .recordings
+                .review_scoped(&track(id), true, &fixture.db)
+                .unwrap(),
+            Some(Vec::new())
+        );
+    }
+    let saved = fixture.db.resume().unwrap().unwrap();
+    assert_eq!(saved.cursor, 2);
+    assert!(saved
+        .entries
+        .iter()
+        .all(|entry| entry.heard_ms == 0 && !entry.counted));
+}
+
+#[test]
+fn a_sign_in_restriction_preserves_the_confirmed_public_recording() {
+    let mut fixture = Fixture::public();
+    fixture.listing(vec![metadata("A")]);
+    let id = track("A");
+    let chosen = video('a');
+    fixture
+        .recordings
+        .confirm_scoped(&id, true, chosen.clone(), &mut fixture.db)
+        .unwrap();
+    fixture
+        .recordings
+        .begin_scoped(1, id.clone(), true, &fixture.db)
+        .unwrap();
+    assert!(matches!(
+        fixture.recordings.complete_stream(
+            1,
+            Err(SourceError::Unavailable(
+                "This recording is unavailable while signed out".into()
+            )),
+            &mut fixture.db,
+        ),
+        Some(Err(Failure::Unavailable(_)))
+    ));
+    assert_eq!(
+        fixture
+            .db
+            .recording_match(RecordingScope::Public, &id)
+            .unwrap(),
+        Some(StoredMatch::Manual(chosen))
+    );
+    assert!(fixture
+        .recordings
+        .review_keys_scoped(true, &fixture.db)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

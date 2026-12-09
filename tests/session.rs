@@ -60,6 +60,7 @@ impl Fixture {
                 title: "fixture".into(),
                 tracks,
                 unavailable: 0,
+                duplicates: 0,
             })
             .unwrap();
         let order: Vec<_> = order.chars().map(track).collect();
@@ -520,6 +521,7 @@ fn replay_after_eof_starts_fresh_entries_in_the_saved_order() {
         title: "playlist after removal".into(),
         tracks: Vec::new(),
         unavailable: 0,
+        duplicates: 0,
     };
     f.store.save_listing(&empty_listing).unwrap();
     f.session = Session::default();

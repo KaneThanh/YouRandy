@@ -72,12 +72,14 @@ fn every_selected_listing_must_finish_before_merge() {
         title: "first".into(),
         tracks: (0..6000).map(track).collect(),
         unavailable: 1,
+        duplicates: 0,
     };
     let mut last = Listing {
         id: q.clone(),
         title: "second".into(),
         tracks: (4000..10000).map(track).collect(),
         unavailable: 0,
+        duplicates: 0,
     };
     let selection = [p(), q, p()];
     assert!(merge_complete(&selection, std::slice::from_ref(&first)).is_err());

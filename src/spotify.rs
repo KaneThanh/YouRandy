@@ -220,6 +220,7 @@ impl SpotifyCatalog {
                     title: after.name,
                     tracks,
                     unavailable,
+                    duplicates: 0,
                 },
             ))
         })

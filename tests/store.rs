@@ -18,6 +18,7 @@ fn listing() -> Listing {
             })
             .to_vec(),
         unavailable: 0,
+        duplicates: 0,
     }
 }
 
@@ -230,13 +231,13 @@ fn opening_a_future_schema_leaves_the_version_untouched() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("future.sqlite");
     let connection = Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 7).unwrap();
+    connection.pragma_update(None, "user_version", 8).unwrap();
     assert!(Store::open(&path).is_err());
     assert_eq!(
         connection
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
 }
 
@@ -266,6 +267,7 @@ fn unavailable_tracks_survive_reopen_and_clear_when_played_again() {
                 },
             ],
             unavailable: 0,
+            duplicates: 0,
         })
         .unwrap();
         db.mark_unavailable(&gone).unwrap();
@@ -395,7 +397,7 @@ fn schema_v4_upgrades_with_empty_favourites() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert!(db.favourites().unwrap().is_empty());
     let saved = db.resume().unwrap().unwrap();
     assert_eq!(saved.playlists, [list.id.clone()]);
@@ -544,6 +546,32 @@ fn schema_five(path: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn version_six_public_history_keeps_its_known_count() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("schema-six.sqlite");
+    let old = schema_five(&path);
+    old.execute_batch(include_str!("../src/schema-v6.sql"))
+        .unwrap();
+    old.execute_batch(
+        "INSERT INTO playlists VALUES (3,'public','Public',2);
+         INSERT INTO playlist_history VALUES (3,'public');
+         INSERT INTO tracks(provider,id,title,artists) VALUES (1,'song','Song','[]');
+         INSERT INTO membership VALUES (3,'public',0,1,'song');",
+    )
+    .unwrap();
+    drop(old);
+
+    let db = Store::open(&path).unwrap();
+    assert_eq!(
+        db.playlist_history().unwrap(),
+        [yourandy::store::SavedPlaylist {
+            id: PlaylistId::SpotifyPublic("public".into()),
+            details: Some(("Public".into(), 3)),
+        }]
+    );
+}
+
+#[test]
 fn disconnect_of_a_named_account_does_not_claim_an_ownerless_catalog() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("ownerless.sqlite");
@@ -636,7 +664,8 @@ fn public_spotify_and_account_catalogs_survive_migration_and_disconnect_independ
                 duration_ms: None,
             })
             .collect(),
-        unavailable: 0,
+        unavailable: 2,
+        duplicates: 1,
     };
     assert_eq!(
         db.save_public_spotify_listing(&public).unwrap(),
@@ -712,11 +741,15 @@ fn public_spotify_and_account_catalogs_survive_migration_and_disconnect_independ
             .collect::<Vec<_>>(),
         [true, false, true]
     );
+    let saved_links = db.playlist_history().unwrap();
     public.title = "Failed refresh".into();
+    public.unavailable = 3;
+    public.duplicates = 4;
     public.tracks.reverse();
     public.tracks[0].title = "Uncommitted".into();
     public.tracks[1].duration_ms = Some(u64::MAX);
     assert!(db.save_public_spotify_listing(&public).is_err());
+    assert_eq!(db.playlist_history().unwrap(), saved_links);
     assert_eq!(db.track(&shared).unwrap().unwrap().title, "Public song");
     assert_eq!(
         ordered(&db, &public_playlist),
@@ -757,7 +790,7 @@ fn public_spotify_and_account_catalogs_survive_migration_and_disconnect_independ
             .map(|row| (row.id, row.details))
             .collect::<Vec<_>>(),
         [
-            (public_playlist, Some(("Public".into(), 2))),
+            (public_playlist, Some(("Public".into(), 5))),
             (youtube, Some(("YouTube".into(), 1)))
         ]
     );

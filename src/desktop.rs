@@ -2,7 +2,7 @@
 //! Workers perform source I/O and return tagged results to that thread.
 use std::{
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     fs::File,
     io::{self, Write},
@@ -31,7 +31,7 @@ use crate::{
     spotify_auth::SpotifyAuth,
     spotify_public::SpotifyPublicReader,
     store::{SavedPlaylist, SessionSnapshot, Store, StoreError},
-    ui::{self, PlaylistState, Rows, TrackRow, Ui, UiAction, ViewState},
+    ui::{self, PlaylistState, RecordingRows, Rows, TrackRow, Ui, UiAction, ViewState},
     windows_host::{MediaCommand, SingleInstance, TrayCommand, WindowsHost},
 };
 
@@ -55,6 +55,10 @@ pub enum DesktopEvent {
     },
     Candidates {
         generation: u64,
+        result: Result<Vec<Candidate>, SourceError>,
+    },
+    PreparedRecording {
+        attempt: u64,
         result: Result<Vec<Candidate>, SourceError>,
     },
     Stream {
@@ -101,14 +105,24 @@ pub enum DesktopEffect {
     Search {
         generation: u64,
         track: Track,
+        public: bool,
+    },
+    PrepareRecording {
+        attempt: u64,
+        track: Track,
     },
     Resolve {
         generation: u64,
         video: VideoId,
+        public: bool,
     },
     Cancel(u64),
     /// Resolve these videos in one extractor run.
     Fetch {
+        attempt: u64,
+        videos: Vec<VideoId>,
+    },
+    FetchPublic {
         attempt: u64,
         videos: Vec<VideoId>,
     },
@@ -233,28 +247,48 @@ enum QueueOrder {
 #[derive(Default)]
 struct StreamCache {
     /// Playable links, or removals so a skip needs no new request. Most recently used at the back.
-    entries: VecDeque<(VideoId, Instant, Result<ResolvedStream, SourceError>)>,
+    entries: VecDeque<(StreamKey, Instant, Result<ResolvedStream, SourceError>)>,
     job: Option<FetchJob>,
-    recent: VecDeque<VideoId>,
+    recent: VecDeque<StreamKey>,
     /// Skip speculative failures until a new selection or playback start.
-    failed: HashSet<VideoId>,
+    failed: HashSet<StreamKey>,
+    failed_matches: HashSet<TrackId>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StreamKey {
+    video: VideoId,
+    offline: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum Preload {
+    Video(StreamKey),
+    Recording(Track),
 }
 
 struct FetchJob {
     attempt: u64,
     /// Videos the job has not answered yet.
     pending: Vec<VideoId>,
+    offline: bool,
     /// The first pending entries belong to the small starter batch.
     starter_count: usize,
     /// A load (generation, video) waiting for one of the pending videos.
-    waiting: Option<(u64, VideoId)>,
+    waiting: Option<(u64, StreamKey)>,
+}
+
+struct RecordingJob {
+    attempt: u64,
+    track: Track,
+    waiting: Option<u64>,
 }
 
 impl StreamCache {
     /// A link younger than the age limit; using it makes it the most recent entry.
     fn take_fresh(
         &mut self,
-        video: &VideoId,
+        video: &StreamKey,
         now: Instant,
     ) -> Option<Result<ResolvedStream, SourceError>> {
         let index = self.entries.iter().position(|(id, ..)| id == video)?;
@@ -267,7 +301,7 @@ impl StreamCache {
         Some(result)
     }
 
-    fn is_fresh(&self, video: &VideoId, now: Instant) -> bool {
+    fn is_fresh(&self, video: &StreamKey, now: Instant) -> bool {
         self.entries.iter().any(|(id, fetched, _)| {
             id == video && now.saturating_duration_since(*fetched) < PREFETCH_MAX_AGE
         })
@@ -275,25 +309,24 @@ impl StreamCache {
 
     fn insert(
         &mut self,
-        video: VideoId,
+        video: StreamKey,
         now: Instant,
         result: Result<ResolvedStream, SourceError>,
-        protected: &[VideoId],
+        protected: &[StreamKey],
     ) {
         self.forget(&video);
         self.entries.push_back((video, now, result));
         if self.entries.len() > CACHE_CAPACITY {
-            if let Some(index) = self
+            let index = self
                 .entries
                 .iter()
                 .position(|(id, ..)| !protected.contains(id))
-            {
-                self.entries.remove(index);
-            }
+                .unwrap_or(0);
+            self.entries.remove(index);
         }
     }
 
-    fn forget(&mut self, video: &VideoId) {
+    fn forget(&mut self, video: &StreamKey) {
         self.entries.retain(|(id, ..)| id != video);
     }
 }
@@ -360,7 +393,13 @@ fn fold(text: &str) -> String {
 }
 
 type Titles = Rc<RefCell<Store>>;
-type ReviewRows = Rc<Vec<(TrackId, Option<VideoId>)>>;
+/// Trusted local responses for the public playback fixture. A missing response
+/// fails the operation without starting the live source.
+#[derive(Default)]
+pub struct PublicRecordingFixture {
+    pub candidates: HashMap<TrackId, Result<Vec<Candidate>, SourceError>>,
+    pub streams: HashMap<VideoId, Result<ResolvedStream, SourceError>>,
+}
 
 struct LoadTiming {
     generation: u64,
@@ -379,6 +418,7 @@ pub struct Desktop {
     recordings: Recordings,
     spotify: Option<SpotifyAuth>,
     public_spotify: Option<(String, SpotifyPublicReader)>,
+    public_recording_fixture: Option<PublicRecordingFixture>,
     connecting: Option<u64>,
     playlists: Vec<PlaylistRow>,
     tracks: Rc<Vec<TrackId>>,
@@ -406,6 +446,7 @@ pub struct Desktop {
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
     streams: StreamCache,
+    recording_job: Option<RecordingJob>,
     track_filter: Filter,
     queue_filter: Filter,
 }
@@ -461,6 +502,7 @@ impl Desktop {
             recordings,
             spotify: None,
             public_spotify: None,
+            public_recording_fixture: None,
             connecting: None,
             // Row 0 is always the local Favourites list; it is ready at once and never imported.
             playlists: vec![PlaylistRow {
@@ -499,6 +541,7 @@ impl Desktop {
             timing: None,
             load_timing: None,
             streams: StreamCache::default(),
+            recording_job: None,
             track_filter: Filter::default(),
             queue_filter: Filter::default(),
         })
@@ -511,6 +554,12 @@ impl Desktop {
         reader: SpotifyPublicReader,
     ) -> Self {
         self.public_spotify = Some((playlist_id, reader));
+        self
+    }
+
+    pub fn with_public_recording_fixture(mut self, fixture: PublicRecordingFixture) -> Self {
+        self.recordings.enable_public_fixture();
+        self.public_recording_fixture = Some(fixture);
         self
     }
 
@@ -565,30 +614,29 @@ impl Desktop {
                 self.start_import(now, &mut effects);
             }
             DesktopEvent::Candidates { generation, result } => {
-                if let Some(started) = self
-                    .load_timing
-                    .as_ref()
-                    .filter(|timing| timing.generation == generation)
-                    .and_then(|timing| timing.search_started)
-                {
-                    self.record_time(
-                        "candidate_search",
-                        generation,
-                        now.saturating_duration_since(started),
-                    );
-                }
-                let result = self.recordings.complete_search(
-                    generation,
-                    result,
-                    &mut self.store.borrow_mut(),
-                );
-                match result {
-                    Some(Ok(video)) => self.resolve_stream(generation, video, now, &mut effects),
-                    Some(Err(cause)) => {
-                        self.update_session(Input::Failed { generation, cause }, now, &mut effects)
+                self.complete_candidates(generation, result, now, &mut effects);
+            }
+            DesktopEvent::PreparedRecording { attempt, result } => {
+                let Some(job) = self.recording_job.take_if(|job| job.attempt == attempt) else {
+                    return effects;
+                };
+                if let Some(generation) = job.waiting {
+                    if result.is_err() {
+                        self.streams.failed_matches.insert(job.track.id);
                     }
-                    None => {}
+                    self.complete_candidates(generation, result, now, &mut effects);
+                } else if self
+                    .preload_requests(now)
+                    .iter()
+                    .any(|(_, item)| matches!(item, Preload::Recording(track) if track.id == job.track.id))
+                    && self
+                        .recordings
+                        .save_search(&job.track, true, result, &mut self.store.borrow_mut())
+                        .is_err()
+                {
+                    self.streams.failed_matches.insert(job.track.id);
                 }
+                self.refill(now, &mut effects);
             }
             DesktopEvent::Stream { generation, result } => {
                 self.complete_stream(generation, result, now, &mut effects);
@@ -613,22 +661,26 @@ impl Desktop {
                 if index < job.starter_count {
                     job.starter_count -= 1;
                 }
+                let key = StreamKey {
+                    video: video.clone(),
+                    offline: job.offline,
+                };
                 let cached = matches!(result, Ok(_) | Err(SourceError::Removed(_)));
                 if !cached {
-                    self.streams.failed.insert(video.clone());
+                    self.streams.failed.insert(key.clone());
                 }
-                let waiting = job.waiting.take_if(|(_, id)| *id == video);
+                let waiting = job.waiting.take_if(|(_, id)| *id == key);
                 if cached {
                     let protected = self.protected_videos();
                     self.streams
-                        .insert(video.clone(), now, result.clone(), &protected);
+                        .insert(key.clone(), now, result.clone(), &protected);
                 }
                 match waiting {
                     Some((generation, _)) => {
                         self.complete_stream(generation, result, now, &mut effects);
                         self.prepare_requested |= self.can_shuffle();
                     }
-                    None if matches!(result, Err(SourceError::Removed(_))) => {
+                    None if !key.offline && matches!(result, Err(SourceError::Removed(_))) => {
                         self.note_unavailable(&TrackId::YouTube(video), true)
                     }
                     None => {}
@@ -680,7 +732,8 @@ impl Desktop {
                 self.update_session(input, now, &mut effects);
                 if started {
                     self.streams.failed.clear();
-                    if let Some(video) = self.current_video() {
+                    self.streams.failed_matches.clear();
+                    if let Some(video) = self.current_stream_key() {
                         self.streams.recent.retain(|id| id != &video);
                         self.streams.recent.push_back(video);
                         while self.streams.recent.len() > 5 {
@@ -996,10 +1049,13 @@ impl Desktop {
             UiAction::DisconnectSpotify if self.spotify.is_some() => {
                 self.disconnect_spotify(now, effects)
             }
-            UiAction::ConfirmRecording(track, video) if self.recordings.fixture_enabled() => {
-                let result = self
-                    .recordings
-                    .confirm(&track, video, &mut self.store.borrow_mut());
+            UiAction::ConfirmRecording(track, public, video) => {
+                let result = self.recordings.confirm_scoped(
+                    &track,
+                    public,
+                    video,
+                    &mut self.store.borrow_mut(),
+                );
                 self.status.set(
                     result
                         .map(|()| "Recording saved for the next time this track loads.".into())
@@ -1011,8 +1067,12 @@ impl Desktop {
     }
 
     fn current_track(&self) -> Option<&TrackId> {
+        self.current_entry().map(|entry| &entry.id)
+    }
+
+    fn current_entry(&self) -> Option<&crate::store::SessionEntry> {
         let session = self.snapshot()?;
-        session.entries.get(session.cursor).map(|entry| &entry.id)
+        session.entries.get(session.cursor)
     }
 
     fn refresh_active_playlist(&mut self) {
@@ -1037,8 +1097,12 @@ impl Desktop {
     }
 
     fn current_video(&self) -> Option<VideoId> {
-        let track = self.current_track()?;
-        self.recordings.video(track, &self.store.borrow())
+        if self.session.loaded_generation().is_some() {
+            return self.snapshot()?.video_id.clone();
+        }
+        let entry = self.current_entry()?;
+        self.recordings
+            .video(&entry.id, entry.spotify_public, &self.store.borrow())
     }
 
     fn toggle_favourite(&mut self, id: &TrackId, now: Instant, effects: &mut Vec<DesktopEffect>) {
@@ -1171,6 +1235,7 @@ impl Desktop {
 
     fn refresh_tracks(&mut self) {
         self.streams.failed.clear();
+        self.streams.failed_matches.clear();
         self.prepared_shuffle = None;
         self.prepare_requested = true;
         let finished: Vec<_> = self
@@ -1288,6 +1353,9 @@ impl Desktop {
                     if let Some(job) = &mut self.streams.job {
                         job.waiting.take_if(|(waiting, _)| *waiting == generation);
                     }
+                    if let Some(job) = &mut self.recording_job {
+                        job.waiting.take_if(|waiting| *waiting == generation);
+                    }
                     output.push(DesktopEffect::Cancel(generation));
                     None
                 }
@@ -1301,44 +1369,43 @@ impl Desktop {
                         restarted: false,
                         measured: false,
                     });
-                    let lookup = self
-                        .recordings
-                        .begin(generation, track, &self.store.borrow());
+                    let public = self
+                        .current_entry()
+                        .is_some_and(|entry| entry.spotify_public);
+                    let lookup = self.recordings.begin_scoped(
+                        generation,
+                        track,
+                        public,
+                        &self.store.borrow(),
+                    );
                     match lookup {
                         Ok(Lookup::Video(video)) => {
-                            if let Some(result) = self.streams.take_fresh(&video, now) {
-                                self.finish_stream(generation, result)
-                            } else {
-                                if let Some(timing) = &mut self.load_timing {
-                                    timing.resolve_started = Some(now);
-                                }
-                                let waiting = Some((generation, video.clone()));
-                                match &mut self.streams.job {
-                                    Some(job)
-                                        if job
-                                            .pending
-                                            .iter()
-                                            .take(job.starter_count.max(1))
-                                            .any(|id| id == &video) =>
-                                    {
-                                        job.waiting = waiting;
-                                    }
-                                    job => {
-                                        // One extractor at a time keeps the transition peak within budget.
-                                        if job.take().is_some() {
-                                            output.push(DesktopEffect::CancelFetch);
-                                        }
-                                        self.start_fetch(waiting, now, output);
-                                    }
-                                }
-                                None
-                            }
+                            let key = self.stream_key(video, public);
+                            self.request_stream(generation, key, now, output)
                         }
                         Ok(Lookup::Search(track)) => {
                             if let Some(timing) = &mut self.load_timing {
                                 timing.search_started = Some(now);
                             }
-                            output.push(DesktopEffect::Search { generation, track });
+                            if public {
+                                if let Some(job) = self
+                                    .recording_job
+                                    .as_mut()
+                                    .filter(|job| job.track.id == track.id)
+                                {
+                                    job.waiting = Some(generation);
+                                } else {
+                                    self.cancel_fetch(output);
+                                    self.start_recording(track, Some(generation), output);
+                                }
+                            } else {
+                                self.cancel_fetch(output);
+                                output.push(DesktopEffect::Search {
+                                    generation,
+                                    track,
+                                    public,
+                                });
+                            }
                             None
                         }
                         Err(cause) => Some(Input::Failed { generation, cause }),
@@ -1472,17 +1539,99 @@ impl Desktop {
         }
     }
 
-    fn resolve_stream(
+    fn stream_key(&self, video: VideoId, public: bool) -> StreamKey {
+        // A fixture response for the same recording can serve either catalog.
+        // Keep live links isolated if the fixture has no response for the video.
+        let offline = public
+            || self
+                .public_recording_fixture
+                .as_ref()
+                .is_some_and(|fixture| fixture.streams.contains_key(&video));
+        StreamKey { video, offline }
+    }
+
+    fn current_stream_key(&self) -> Option<StreamKey> {
+        Some(self.stream_key(self.current_video()?, self.current_entry()?.spotify_public))
+    }
+
+    fn request_stream(
         &mut self,
         generation: u64,
-        video: VideoId,
+        key: StreamKey,
         now: Instant,
         effects: &mut Vec<DesktopEffect>,
-    ) {
+    ) -> Option<Input> {
+        if let Some(result) = self.streams.take_fresh(&key, now) {
+            return self.finish_stream(generation, result);
+        }
         if let Some(timing) = &mut self.load_timing {
             timing.resolve_started = Some(now);
         }
-        effects.push(DesktopEffect::Resolve { generation, video });
+        let waiting = Some((generation, key.clone()));
+        if let Some(job) = self.streams.job.as_mut().filter(|job| {
+            job.offline == key.offline
+                && job
+                    .pending
+                    .iter()
+                    .take(job.starter_count.max(1))
+                    .any(|id| id == &key.video)
+        }) {
+            job.waiting = waiting;
+        } else {
+            self.cancel_fetch(effects);
+            self.start_fetch(waiting, now, effects);
+        }
+        None
+    }
+
+    fn complete_candidates(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<Candidate>, SourceError>,
+        now: Instant,
+        effects: &mut Vec<DesktopEffect>,
+    ) {
+        if let Some(started) = self
+            .load_timing
+            .as_ref()
+            .filter(|timing| timing.generation == generation)
+            .and_then(|timing| timing.search_started)
+        {
+            self.record_time(
+                "candidate_search",
+                generation,
+                now.saturating_duration_since(started),
+            );
+        }
+        let result =
+            self.recordings
+                .complete_search(generation, result, &mut self.store.borrow_mut());
+        match result {
+            Some(Ok(video))
+                if self
+                    .current_entry()
+                    .is_some_and(|entry| entry.spotify_public) =>
+            {
+                let key = self.stream_key(video, true);
+                if let Some(input) = self.request_stream(generation, key, now, effects) {
+                    self.update_session(input, now, effects);
+                }
+            }
+            Some(Ok(video)) => {
+                if let Some(timing) = &mut self.load_timing {
+                    timing.resolve_started = Some(now);
+                }
+                effects.push(DesktopEffect::Resolve {
+                    generation,
+                    video,
+                    public: false,
+                });
+            }
+            Some(Err(cause)) => {
+                self.update_session(Input::Failed { generation, cause }, now, effects)
+            }
+            None => {}
+        }
     }
 
     fn complete_stream(
@@ -1549,61 +1698,121 @@ impl Desktop {
         self.dirty = true;
     }
 
-    /// YouTube entries among the next `LOOKAHEAD` without a fresh cached link, nearest first.
-    fn uncached_ahead(&self, now: Instant) -> Vec<VideoId> {
-        // shortcut: only direct YouTube entries look ahead; Spotify entries resolve when they load, revisit if that path ships.
-        let mut videos = Vec::new();
-        if let Some(saved) = self.snapshot().filter(|saved| !saved.finished) {
-            for entry in saved.entries.iter().skip(saved.cursor + 1).take(LOOKAHEAD) {
-                if let TrackId::YouTube(video) = &entry.id {
-                    if !self.streams.is_fresh(video, now) && !videos.contains(video) {
-                        videos.push(video.clone());
+    fn preload_requests(&self, now: Instant) -> Vec<(bool, Preload)> {
+        let store = self.store.borrow();
+        let mut requests = Vec::new();
+        for (starter, id, public) in self
+            .starters()
+            .into_iter()
+            .map(|id| (true, id, self.is_public_starter(id, &store)))
+            .chain(
+                self.ahead()
+                    .map(|entry| (false, &entry.id, entry.spotify_public)),
+            )
+        {
+            if !public && !matches!(id, TrackId::YouTube(_)) {
+                continue;
+            }
+            let request = match self.recordings.lookup_scoped(id, public, &store) {
+                Ok(Lookup::Video(video)) => {
+                    let key = self.stream_key(video, public);
+                    if self.streams.is_fresh(&key, now) || self.streams.failed.contains(&key) {
+                        continue;
                     }
+                    Preload::Video(key)
                 }
+                Ok(Lookup::Search(track)) if !self.streams.failed_matches.contains(id) => {
+                    Preload::Recording(track)
+                }
+                _ => continue,
+            };
+            if !requests.iter().any(|(_, pending)| *pending == request) {
+                requests.push((starter, request));
             }
         }
-        videos
+        requests
+    }
+
+    fn start_recording(
+        &mut self,
+        track: Track,
+        waiting: Option<u64>,
+        effects: &mut Vec<DesktopEffect>,
+    ) {
+        self.last_attempt += 1;
+        let attempt = self.last_attempt;
+        self.recording_job = Some(RecordingJob {
+            attempt,
+            track: track.clone(),
+            waiting,
+        });
+        effects.push(DesktopEffect::PrepareRecording { attempt, track });
     }
 
     fn start_fetch(
         &mut self,
-        waiting: Option<(u64, VideoId)>,
+        waiting: Option<(u64, StreamKey)>,
         now: Instant,
         effects: &mut Vec<DesktopEffect>,
     ) {
-        let mut videos: Vec<_> = waiting.iter().map(|(_, video)| video.clone()).collect();
-        for video in self.starters() {
-            if !videos.contains(&video)
-                && !self.streams.failed.contains(&video)
-                && !self.streams.is_fresh(&video, now)
-            {
-                videos.push(video);
+        let mut requests = self.preload_requests(now).into_iter();
+        let (starter, first) = match &waiting {
+            Some((_, key)) => (true, Preload::Video(key.clone())),
+            None => match requests.next() {
+                Some(request) => request,
+                None => return,
+            },
+        };
+        let key = match first {
+            Preload::Recording(track) => {
+                self.start_recording(track, None, effects);
+                return;
             }
-        }
-        let starter_count = videos.len();
-        for video in self.uncached_ahead(now) {
-            if !videos.contains(&video) && !self.streams.failed.contains(&video) {
-                videos.push(video);
+            Preload::Video(key) => key,
+        };
+        let offline = key.offline;
+        let mut videos = vec![key.video];
+        let mut starter_count = usize::from(starter);
+        for (starter, request) in requests {
+            // Preserve request order when the next task needs different source work.
+            let Preload::Video(key) = request else {
+                break;
+            };
+            if key.offline != offline {
+                break;
             }
-        }
-        if videos.is_empty() {
-            return;
+            if !videos.contains(&key.video) {
+                videos.push(key.video);
+                starter_count += usize::from(starter);
+            }
         }
         self.last_attempt += 1;
         let attempt = self.last_attempt;
         self.streams.job = Some(FetchJob {
             attempt,
             pending: videos.clone(),
+            offline,
             starter_count,
             waiting,
         });
-        effects.push(DesktopEffect::Fetch { attempt, videos });
+        effects.push(if offline {
+            DesktopEffect::FetchPublic { attempt, videos }
+        } else {
+            DesktopEffect::Fetch { attempt, videos }
+        });
     }
 
     /// Fetch the uncached entries just ahead, unless a job is already running.
     fn refill(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
-        if self.streams.job.is_none() {
+        if self.streams.job.is_none() && self.recording_job.is_none() {
             self.start_fetch(None, now, effects);
+        }
+    }
+
+    fn cancel_fetch(&mut self, effects: &mut Vec<DesktopEffect>) {
+        self.recording_job = None;
+        if self.streams.job.take().is_some() {
+            effects.push(DesktopEffect::CancelFetch);
         }
     }
 
@@ -1612,13 +1821,13 @@ impl Desktop {
         if self.session.loaded_generation() != Some(generation) {
             return;
         }
-        if let Some(video) = self.current_video() {
+        if let Some(video) = self.current_stream_key() {
             self.streams.forget(&video);
         }
     }
 
-    fn starters(&self) -> Vec<VideoId> {
-        let mut videos = Vec::new();
+    fn starters(&self) -> Vec<&TrackId> {
+        let mut tracks = Vec::new();
         if self.can_shuffle() {
             let ordinary = self
                 .prepared_shuffle
@@ -1632,19 +1841,48 @@ impl Desktop {
             .into_iter()
             .flatten()
             {
-                if let TrackId::YouTube(video) = track {
-                    if !videos.contains(video) {
-                        videos.push(video.clone());
-                    }
+                if !tracks.contains(&track) {
+                    tracks.push(track);
                 }
             }
         }
-        videos
+        tracks
     }
 
-    fn protected_videos(&self) -> Vec<VideoId> {
-        let mut videos = self.starters();
-        let current = self.current_video();
+    fn ahead(&self) -> impl Iterator<Item = &crate::store::SessionEntry> {
+        self.snapshot()
+            .filter(|saved| !saved.finished)
+            .into_iter()
+            .flat_map(|saved| saved.entries.iter().skip(saved.cursor + 1).take(LOOKAHEAD))
+    }
+
+    fn is_public_starter(&self, track: &TrackId, store: &Store) -> bool {
+        self.public_recording_fixture.is_some()
+            && self
+                .playlists
+                .iter()
+                .filter(|row| row.selected)
+                .filter_map(|row| row.id.as_ref())
+                .any(|playlist| {
+                    store
+                        .playlist_has_public_track(playlist, track)
+                        .unwrap_or(false)
+                })
+    }
+
+    fn protected_videos(&self) -> Vec<StreamKey> {
+        let store = self.store.borrow();
+        let known = |track, public| {
+            self.recordings
+                .video(track, public, &store)
+                .map(|video| self.stream_key(video, public))
+        };
+        let mut videos: Vec<_> = self
+            .starters()
+            .into_iter()
+            .filter_map(|track| known(track, self.is_public_starter(track, &store)))
+            .collect();
+        let current = self.current_stream_key();
         videos.extend(
             self.streams
                 .recent
@@ -1655,19 +1893,10 @@ impl Desktop {
                 .cloned(),
         );
         videos.extend(current);
-        if let Some(saved) = self.snapshot() {
-            videos.extend(
-                saved
-                    .entries
-                    .iter()
-                    .skip(saved.cursor + 1)
-                    .take(LOOKAHEAD)
-                    .filter_map(|entry| match &entry.id {
-                        TrackId::YouTube(video) => Some(video.clone()),
-                        _ => None,
-                    }),
-            );
-        }
+        videos.extend(
+            self.ahead()
+                .filter_map(|entry| known(&entry.id, entry.spotify_public)),
+        );
         videos
     }
 
@@ -1686,25 +1915,30 @@ impl Desktop {
                 self.prepared_shuffle = random_order(&tracks, &[]).ok();
             }
         }
-        let starters = self.starters();
-        let missing = starters
+        let requests = self.preload_requests(now);
+        let starter = requests
             .iter()
-            .find(|id| !self.streams.is_fresh(id, now) && !self.streams.failed.contains(id));
-        let ahead = self.uncached_ahead(now);
+            .find_map(|(starter, item)| starter.then_some(item));
+        if self.recording_job.as_ref().is_some_and(|job| {
+            job.waiting.is_none()
+                && !matches!(requests.first(), Some((_, Preload::Recording(track))) if track.id == job.track.id)
+        }) {
+            self.recording_job = None;
+        }
         if self.streams.job.as_ref().is_some_and(|job| {
             job.waiting.is_none()
                 && !job.pending.is_empty()
-                && match missing {
-                    Some(video) => !job
-                        .pending
-                        .iter()
-                        .take(job.starter_count.max(1))
-                        .any(|id| id == video),
-                    None => !job.pending.iter().any(|video| ahead.contains(video)),
+                && match starter {
+                    Some(Preload::Recording(_)) => true,
+                    Some(Preload::Video(key)) => job.offline != key.offline
+                        || !job.pending.iter().take(job.starter_count.max(1)).any(|id| id == &key.video),
+                    None => !requests.iter().any(|(_, request)| matches!(
+                        request,
+                        Preload::Video(key) if job.offline == key.offline && job.pending.contains(&key.video)
+                    )),
                 }
         }) {
-            self.streams.job = None;
-            effects.push(DesktopEffect::CancelFetch);
+            self.cancel_fetch(effects);
         }
         self.refill(now, effects);
     }
@@ -1985,19 +2219,49 @@ impl Desktop {
         }
     }
 
-    fn review_rows(&self) -> (Rows, ReviewRows) {
+    fn review_rows(&self) -> (Rows, RecordingRows) {
         let mut labels = Vec::new();
         let mut keys = Vec::new();
         let store = self.store.borrow();
-        for track in self.recordings.review_keys(&store).unwrap_or_default() {
-            let title = store
-                .track(&track)
-                .ok()
-                .flatten()
-                .map_or_else(|| track_key(&track).into(), |track| track.title);
-            labels.push(title);
-            keys.push((track.clone(), None));
-            if let Ok(Some(candidates)) = self.recordings.review(&track, &store) {
+        let public_keys = self
+            .recordings
+            .review_keys_scoped(true, &store)
+            .unwrap_or_default();
+        let account_keys = self
+            .recordings
+            .review_keys_scoped(false, &store)
+            .unwrap_or_default();
+        let account_tracks: HashSet<_> = account_keys.iter().collect();
+        let shared_tracks: HashSet<_> = public_keys
+            .iter()
+            .filter(|track| account_tracks.contains(track))
+            .cloned()
+            .collect();
+        for (track, public) in public_keys
+            .into_iter()
+            .map(|track| (track, true))
+            .chain(account_keys.into_iter().map(|track| (track, false)))
+        {
+            let mut label = store.track(&track).ok().flatten().map_or_else(
+                || track_key(&track).into(),
+                |track| {
+                    if track.artists.is_empty() {
+                        track.title
+                    } else {
+                        format!("{} · {}", track.title, track.artists.join(", "))
+                    }
+                },
+            );
+            if shared_tracks.contains(&track) {
+                label.push_str(if public {
+                    " · Public playlist"
+                } else {
+                    " · Spotify account"
+                });
+            }
+            labels.push(label);
+            keys.push((track.clone(), public, None));
+            if let Ok(Some(candidates)) = self.recordings.review_scoped(&track, public, &store) {
                 for candidate in candidates {
                     let artist = if candidate.artists.is_empty() {
                         candidate.channel.clone().unwrap_or_default()
@@ -2008,7 +2272,7 @@ impl Desktop {
                         format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
                     });
                     labels.push(format!("{} · {artist} · {duration}", candidate.title));
-                    keys.push((track.clone(), Some(candidate.video_id.clone())));
+                    keys.push((track.clone(), public, Some(candidate.video_id.clone())));
                 }
             }
         }
@@ -2333,9 +2597,33 @@ impl NativeApp<'_> {
                 DesktopEffect::CancelConnect => {
                     self.retiring.retire(self.connect.take());
                 }
-                DesktopEffect::Search { generation, track } => self.search(generation, track),
-                DesktopEffect::Resolve { generation, video } => self.resolve(generation, video),
+                DesktopEffect::Search {
+                    generation,
+                    track,
+                    public,
+                } => self.search(generation, track, public),
+                DesktopEffect::PrepareRecording { attempt, track } => {
+                    let result = self.fixture_candidates(&track);
+                    self.sender
+                        .event(DesktopEvent::PreparedRecording { attempt, result });
+                }
+                DesktopEffect::Resolve {
+                    generation,
+                    video,
+                    public,
+                } => self.resolve(generation, video, public),
                 DesktopEffect::Fetch { attempt, videos } => self.fetch(attempt, videos),
+                DesktopEffect::FetchPublic { attempt, videos } => {
+                    for video in videos {
+                        let result = self.fixture_stream(&video);
+                        self.sender.event(DesktopEvent::Fetched {
+                            attempt,
+                            video,
+                            result,
+                        });
+                    }
+                    self.sender.event(DesktopEvent::FetchDone { attempt });
+                }
                 DesktopEffect::CancelFetch => {
                     self.retiring.retire(self.fetch.take());
                 }
@@ -2573,7 +2861,39 @@ impl NativeApp<'_> {
         }
     }
 
-    fn search(&mut self, generation: u64, track: Track) {
+    fn fixture_candidates(&self, track: &Track) -> Result<Vec<Candidate>, SourceError> {
+        self.desktop
+            .public_recording_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.candidates.get(&track.id))
+            .cloned()
+            .unwrap_or_else(|| {
+                Err(SourceError::Tool(
+                    "No offline candidate response for this Spotify track".into(),
+                ))
+            })
+    }
+
+    fn fixture_stream(&self, video: &VideoId) -> Result<ResolvedStream, SourceError> {
+        self.desktop
+            .public_recording_fixture
+            .as_ref()
+            .and_then(|fixture| fixture.streams.get(video))
+            .cloned()
+            .unwrap_or_else(|| {
+                Err(SourceError::Tool(
+                    "No offline stream response for this video".into(),
+                ))
+            })
+    }
+
+    fn search(&mut self, generation: u64, track: Track, public: bool) {
+        if public {
+            let result = self.fixture_candidates(&track);
+            self.sender
+                .event(DesktopEvent::Candidates { generation, result });
+            return;
+        }
         let source = self.source.clone();
         let sender = self.sender.clone();
         match Worker::start("recording search", move |cancel| {
@@ -2592,7 +2912,13 @@ impl NativeApp<'_> {
         }
     }
 
-    fn resolve(&mut self, generation: u64, video: VideoId) {
+    fn resolve(&mut self, generation: u64, video: VideoId, public: bool) {
+        if public {
+            let result = self.fixture_stream(&video);
+            self.sender
+                .event(DesktopEvent::Stream { generation, result });
+            return;
+        }
         let source = self.source.clone();
         let sender = self.sender.clone();
         match Worker::start("stream resolution", move |cancel| {
@@ -2802,6 +3128,57 @@ mod worker_tests {
     }
 
     #[test]
+    fn recording_review_identifies_artists_and_scopes_shared_track_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("review.sqlite3")).unwrap();
+        let first = Track {
+            id: TrackId::Spotify("first".into()),
+            title: "Same song title".into(),
+            artists: vec!["First artist".into(), "Guest artist".into()],
+            duration_ms: None,
+        };
+        let second = Track {
+            id: TrackId::Spotify("second".into()),
+            artists: vec!["Other artist".into()],
+            ..first.clone()
+        };
+        let mut listing = Listing {
+            id: PlaylistId::SpotifyPublic("fixture".into()),
+            title: "Public playlist".into(),
+            tracks: vec![first.clone(), second.clone()],
+            unavailable: 0,
+            duplicates: 0,
+        };
+        store.save_public_spotify_listing(&listing).unwrap();
+        listing.id = PlaylistId::Spotify("fixture".into());
+        store.save_spotify_listing("account", &listing).unwrap();
+        for track in [&first, &second] {
+            store
+                .save_recording_review(crate::store::RecordingScope::Public, &track.id, &[])
+                .unwrap();
+        }
+        store
+            .save_recording_review("account", &first.id, &[])
+            .unwrap();
+        let desktop = Desktop::new(store, Recordings::with_fixture_account("account".into()))
+            .unwrap()
+            .with_public_recording_fixture(PublicRecordingFixture::default());
+        let review = desktop.view().recordings;
+        assert_eq!(
+            review.get(0).as_deref(),
+            Some("Same song title · First artist, Guest artist · Public playlist")
+        );
+        assert_eq!(
+            review.get(1).as_deref(),
+            Some("Same song title · Other artist")
+        );
+        assert_eq!(
+            review.get(2).as_deref(),
+            Some("Same song title · First artist, Guest artist · Spotify account")
+        );
+    }
+
+    #[test]
     fn native_worker_reads_only_the_configured_public_spotify_fixture() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("public.sqlite3");
@@ -2868,6 +3245,10 @@ mod worker_tests {
         let history = Store::open(&database).unwrap().playlist_history().unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, PlaylistId::SpotifyPublic(key.into()));
+        assert_eq!(
+            history[0].details.as_ref().map(|(_, count)| *count),
+            Some(101)
+        );
         app.shutdown_workers();
     }
 

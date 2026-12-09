@@ -337,6 +337,7 @@ impl Source {
             title: end.ok_or_else(bad)?,
             tracks,
             unavailable,
+            duplicates: 0,
         })
     }
 }

@@ -24,12 +24,20 @@ enum Pending {
     },
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum PublicRecordings {
+    #[default]
+    Disabled,
+    Fixture,
+    Extractor,
+}
+
 /// The desktop's default does not send Spotify metadata to a playback source.
 /// The fixture account constructor is for local tests of that workflow.
 #[derive(Default)]
 pub struct Recordings {
     fixture_account: Option<String>,
-    public_fixture: bool,
+    public: PublicRecordings,
     pending: Option<(u64, Pending)>,
 }
 
@@ -47,13 +55,25 @@ impl Recordings {
 
     pub fn with_public_fixture() -> Self {
         Self {
-            public_fixture: true,
+            public: PublicRecordings::Fixture,
+            ..Self::default()
+        }
+    }
+
+    /// Allow an explicitly configured desktop to use its source for public recordings.
+    pub fn with_public_extractor() -> Self {
+        Self {
+            public: PublicRecordings::Extractor,
             ..Self::default()
         }
     }
 
     pub(crate) fn enable_public_fixture(&mut self) {
-        self.public_fixture = true;
+        self.public = PublicRecordings::Fixture;
+    }
+
+    pub(crate) fn uses_public_extractor(&self) -> bool {
+        self.public == PublicRecordings::Extractor
     }
 
     pub fn begin(
@@ -315,7 +335,9 @@ impl Recordings {
         store: &Store,
     ) -> Result<Option<RecordingScope<'_>>, Failure> {
         if public {
-            return Ok(self.public_fixture.then_some(RecordingScope::Public));
+            return Ok(
+                (self.public != PublicRecordings::Disabled).then_some(RecordingScope::Public)
+            );
         }
         let Some(account) = self.fixture_account.as_deref() else {
             return Ok(None);

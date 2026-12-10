@@ -777,7 +777,16 @@ impl Desktop {
                         self.prepare_requested |= self.can_shuffle();
                     }
                     None if !key.offline && matches!(result, Err(SourceError::Removed(_))) => {
-                        self.note_unavailable(&TrackId::YouTube(video), true)
+                        // A Spotify match can point to a video absent from the YouTube catalogue.
+                        let track = TrackId::YouTube(video);
+                        let known = self
+                            .store
+                            .borrow()
+                            .track(&track)
+                            .is_ok_and(|row| row.is_some());
+                        if known {
+                            self.note_unavailable(&track, true);
+                        }
                     }
                     None => {}
                 }
@@ -1676,7 +1685,7 @@ impl Desktop {
     fn stream_key(&self, video: VideoId, public: bool) -> StreamKey {
         // A fixture response for the same recording can serve either catalog.
         // Keep live links isolated if the fixture has no response for the video.
-        let offline = public
+        let offline = (public && !self.recordings.uses_public_extractor())
             || self
                 .public_recording_fixture
                 .as_ref()
@@ -1944,8 +1953,10 @@ impl Desktop {
     }
 
     fn cancel_fetch(&mut self, effects: &mut Vec<DesktopEffect>) {
-        self.recording_job = None;
-        if self.streams.job.take().is_some() {
+        let recording = self.recording_job.take();
+        if self.streams.job.take().is_some()
+            || (recording.is_some() && self.recordings.uses_public_extractor())
+        {
             effects.push(DesktopEffect::CancelFetch);
         }
     }
@@ -1991,7 +2002,7 @@ impl Desktop {
     }
 
     fn is_public_starter(&self, track: &TrackId, store: &Store) -> bool {
-        self.public_recording_fixture.is_some()
+        (self.public_recording_fixture.is_some() || self.recordings.uses_public_extractor())
             && self
                 .playlists
                 .iter()
@@ -2057,7 +2068,7 @@ impl Desktop {
             job.waiting.is_none()
                 && !matches!(requests.first(), Some((_, Preload::Recording(track))) if track.id == job.track.id)
         }) {
-            self.recording_job = None;
+            self.cancel_fetch(effects);
         }
         if self.streams.job.as_ref().is_some_and(|job| {
             job.waiting.is_none()
@@ -2719,7 +2730,10 @@ impl NativeApp<'_> {
             DesktopEvent::Connected { attempt, .. } => {
                 self.retiring.cancel(&mut self.connect, *attempt)
             }
-            DesktopEvent::FetchDone { attempt } => self.retiring.cancel(&mut self.fetch, *attempt),
+            DesktopEvent::FetchDone { attempt }
+            | DesktopEvent::PreparedRecording { attempt, .. } => {
+                self.retiring.cancel(&mut self.fetch, *attempt);
+            }
             _ => {}
         }
         let effects = self.desktop.dispatch(event, Instant::now());
@@ -2744,9 +2758,7 @@ impl NativeApp<'_> {
                     public,
                 } => self.search(generation, track, public),
                 DesktopEffect::PrepareRecording { attempt, track } => {
-                    let result = self.fixture_candidates(&track);
-                    self.sender
-                        .event(DesktopEvent::PreparedRecording { attempt, result });
+                    self.prepare_recording(attempt, track);
                 }
                 DesktopEffect::Resolve {
                     generation,
@@ -3074,6 +3086,30 @@ impl NativeApp<'_> {
                 .retire(self.playback.replace((generation, worker))),
             Err(error) => self.sender.event(DesktopEvent::Stream {
                 generation,
+                result: Err(error.into()),
+            }),
+        }
+    }
+
+    fn prepare_recording(&mut self, attempt: u64, track: Track) {
+        if !self.desktop.recordings.uses_public_extractor() {
+            let result = self.fixture_candidates(&track);
+            self.sender
+                .event(DesktopEvent::PreparedRecording { attempt, result });
+            return;
+        }
+        self.retiring.retire(self.fetch.take());
+        let source = self.source.clone();
+        let sender = self.sender.clone();
+        match Worker::start("recording search", move |cancel| {
+            sender.event(DesktopEvent::PreparedRecording {
+                attempt,
+                result: source.search_candidates(&track, cancel),
+            });
+        }) {
+            Ok(worker) => self.fetch = Some((attempt, worker)),
+            Err(error) => self.sender.event(DesktopEvent::PreparedRecording {
+                attempt,
                 result: Err(error.into()),
             }),
         }
@@ -3764,6 +3800,210 @@ emit(type='end', id=key, revision='1', rows=total, ended=True)
             history[0].details.as_ref().map(|(_, count)| *count),
             Some(101)
         );
+        app.shutdown_workers();
+    }
+
+    #[test]
+    fn native_public_recording_uses_extractor_for_play_and_preload() {
+        use std::io::{BufRead, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let media_url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let media = thread::spawn(move || {
+            for path in ["a", "b"] {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "no media probe for {path}");
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("media probe accept failed: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert_eq!(lines.next().unwrap(), format!("GET /{path} HTTP/1.1"));
+                assert!(lines
+                    .take_while(|line| !line.is_empty())
+                    .any(|line| line.eq_ignore_ascii_case("range: bytes=0-0")));
+                write!(socket, "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").unwrap();
+            }
+        });
+        let script = dir.path().join("extractor.ps1");
+        std::fs::write(
+            &script,
+            r#"
+switch ($args[-1]) {
+    'ytsearch5:First Song Fixture Artist' {
+        '{"id":"AAAAAAAAAAA","title":"First Song","artist":"Fixture Artist","duration":210}'
+    }
+    'ytsearch5:Next Song Fixture Artist' {
+        '{"id":"BBBBBBBBBBB","title":"Next Song","artist":"Fixture Artist","duration":210}'
+    }
+    'ytsearch5:Removed Song Fixture Artist' {
+        '{"id":"CCCCCCCCCCC","title":"Removed Song","artist":"Fixture Artist","duration":210}'
+    }
+    'https://www.youtube.com/watch?v=AAAAAAAAAAA' {
+        '{"id":"AAAAAAAAAAA","formats":[{"format_id":"251","url":"MEDIA_URL/a","acodec":"opus","vcodec":"none","abr":128}]}'
+    }
+    'https://www.youtube.com/watch?v=BBBBBBBBBBB' {
+        '{"id":"BBBBBBBBBBB","formats":[{"format_id":"251","url":"MEDIA_URL/b","acodec":"opus","vcodec":"none","abr":128}]}'
+    }
+    'https://www.youtube.com/watch?v=CCCCCCCCCCC' {
+        [Console]::Error.WriteLine('ERROR: [youtube] CCCCCCCCCCC: Video unavailable')
+        exit 1
+    }
+    default { exit 2 }
+}
+"#
+            .replace("MEDIA_URL", &media_url),
+        )
+        .unwrap();
+        let source = Source::with_prefix(
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            vec![
+                "-NoProfile".into(),
+                "-ExecutionPolicy".into(),
+                "Bypass".into(),
+                "-File".into(),
+                script.to_str().unwrap().to_owned(),
+            ],
+        );
+        let mut store = Store::open(&dir.path().join("recordings.sqlite3")).unwrap();
+        let tracks = ["First Song", "Next Song", "Removed Song"].map(|title| Track {
+            id: TrackId::Spotify(title.into()),
+            title: title.into(),
+            artists: vec!["Fixture Artist".into()],
+            duration_ms: Some(210_000),
+        });
+        let playlist = store
+            .save_public_spotify_listing(&Listing {
+                id: PlaylistId::SpotifyPublic("01AAAAAAAAAAAAAAAAAAAA".into()),
+                title: "Public playlist".into(),
+                tracks: tracks.to_vec(),
+                unavailable: 0,
+                duplicates: 0,
+            })
+            .unwrap();
+        let mut desktop = Desktop::new(store, Recordings::with_public_extractor()).unwrap();
+        desktop.playlists.push(PlaylistRow {
+            id: Some(playlist),
+            label: "Public playlist".into(),
+            selected: true,
+            has_listing: true,
+            state: ImportState::Ready {
+                available: tracks.len(),
+                unavailable: 0,
+            },
+        });
+        desktop.refresh_selection(Instant::now(), &mut Vec::new());
+        assert!(matches!(
+            Recordings::default().lookup_scoped(&tracks[0].id, true, &desktop.store.borrow()),
+            Err(Failure::Unavailable(message)) if message.contains("unavailable in this build")
+        ));
+        let host = WindowsHost::new().unwrap();
+        let (messages, receiver) = mpsc::channel();
+        let mut app = NativeApp {
+            host: &host,
+            desktop,
+            source,
+            sender: EventSender {
+                messages,
+                wakeup: Arc::new(|| {}),
+            },
+            ui: None,
+            player: None,
+            loaded: None,
+            import: None,
+            connect: None,
+            playback: None,
+            fetch: None,
+            retiring: RetiringWorkers::default(),
+            published: None,
+            deadline: None,
+        };
+        app.handle(DesktopEvent::Action(UiAction::PlayInOrder))
+            .unwrap();
+        let mut loads = 0;
+        loop {
+            let NativeMessage::Desktop(event) =
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("unexpected native window event");
+            };
+            if let DesktopEvent::PreparedRecording { result, .. } = &event {
+                assert!(
+                    result.as_ref().is_ok_and(|rows| rows.len() == 1),
+                    "{result:?}"
+                );
+            }
+            if let DesktopEvent::Fetched { video, result, .. } = &event {
+                let removed = video.0 == "CCCCCCCCCCC";
+                if removed {
+                    assert!(matches!(result, Err(SourceError::Removed(_))), "{result:?}");
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                }
+                // Check the player handoff without opening any fixture URL.
+                let effects = app.desktop.dispatch(event, Instant::now());
+                if effects.iter().any(|effect| {
+                    matches!(effect, DesktopEffect::Load { stream, .. }
+                        if stream.format_id == "251" && stream.url == format!("{media_url}/a"))
+                }) {
+                    loads += 1;
+                }
+                if removed {
+                    assert!(
+                        app.desktop.status.error().is_none(),
+                        "{:?}",
+                        app.desktop.status.error()
+                    );
+                    break;
+                }
+            } else {
+                app.handle(event).unwrap();
+            }
+        }
+        assert_eq!(loads, 1);
+        assert!(app.desktop.streams.is_fresh(
+            &StreamKey {
+                video: VideoId("BBBBBBBBBBB".into()),
+                offline: false,
+            },
+            Instant::now(),
+        ));
+        assert!(matches!(
+            app.desktop.streams.take_fresh(
+                &StreamKey {
+                    video: VideoId("CCCCCCCCCCC".into()),
+                    offline: false,
+                },
+                Instant::now(),
+            ),
+            Some(Err(SourceError::Removed(_)))
+        ));
+        media.join().unwrap();
+        for (track, id) in tracks
+            .iter()
+            .zip(["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"])
+        {
+            assert_eq!(
+                app.desktop
+                    .store
+                    .borrow()
+                    .recording_match(crate::store::RecordingScope::Public, &track.id,)
+                    .unwrap(),
+                Some(crate::store::StoredMatch::Automatic(VideoId(id.into())))
+            );
+        }
         app.shutdown_workers();
     }
 

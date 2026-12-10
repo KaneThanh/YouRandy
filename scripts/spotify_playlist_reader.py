@@ -215,17 +215,22 @@ def http_diagnostic(error):
 
 async def run_live(playlist_id):
     try:
-        from spotapi import Catalogue
+        from spotapi import AsyncClient, AuthSession, Catalogue
         from spotapi.types import HTTPError
     except Exception:
         emit({"type": "error", "kind": "unavailable", "retry_after": None})
         return 0
 
     try:
-        # The default catalogue owns an anonymous session. Never supply cookies,
-        # account clients, or a response cache for the final metadata reread.
-        async with Catalogue() as catalogue:
-            return await read_live(playlist_id, catalogue)
+        # Let the app apply Retry-After across imports before the worker times out.
+        client = await AsyncClient.new(max_attempts=1)
+        try:
+            session = AuthSession(client)
+            await session.authorize()
+            async with Catalogue(session) as catalogue:
+                return await read_live(playlist_id, catalogue)
+        finally:
+            await client.close()
     except HTTPError as error:
         diagnostic = http_diagnostic(error)
         if diagnostic is not None:

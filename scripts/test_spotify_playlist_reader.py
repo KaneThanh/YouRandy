@@ -162,11 +162,39 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[-1]["position"], 100)
         self.assertTrue(catalogue.closed_pages)
 
-    async def test_live_worker_emits_rate_limit_as_the_only_terminal_record(self):
+    async def test_live_worker_surfaces_rate_limit_before_retry_and_closes_client(self):
         first_page = [occurrence(i) for i in range(1, 101)]
-        error = FakeHTTPError(429, {"retry-after": "17"})
-        catalogue = FakeCatalogue(metadata(), metadata(), [first_page, error])
-        modules = {"spotapi": Model(Catalogue=lambda: catalogue),
+        error = FakeHTTPError(429, {"retry-after": "60"})
+        closed = []
+
+        class FakeClient:
+            @classmethod
+            async def new(cls, *, max_attempts=3):
+                return cls(max_attempts)
+
+            def __init__(self, max_attempts):
+                self.max_attempts = max_attempts
+
+            async def close(self):
+                closed.append(self)
+
+        class FakeSession:
+            def __init__(self, client):
+                self.client = client
+                self.authorized = False
+
+            async def authorize(self):
+                self.authorized = True
+
+        def catalogue(session=None):
+            # With default retries, the upstream wait can outlast the worker deadline.
+            if session is None or session.client.max_attempts != 1:
+                return FakeCatalogue(metadata(), metadata(), [first_page, TimeoutError()])
+            self.assertTrue(session.authorized)
+            return FakeCatalogue(metadata(), metadata(), [first_page, error])
+
+        modules = {"spotapi": Model(AsyncClient=FakeClient, AuthSession=FakeSession,
+                                    Catalogue=catalogue),
                    "spotapi.types": Model(HTTPError=FakeHTTPError)}
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.dict(sys.modules, modules), redirect_stdout(stdout), redirect_stderr(stderr):
@@ -175,8 +203,9 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, 0)
         self.assertEqual(len(records), 102)
         self.assertEqual(records[-2]["position"], 100)
-        self.assertEqual(records[-1], {"type": "error", "kind": "rate_limited", "retry_after": 17})
+        self.assertEqual(records[-1], {"type": "error", "kind": "rate_limited", "retry_after": 60})
         self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(len(closed), 1)
 
     async def test_live_worker_reports_missing_dependency_without_importing_a_catalogue(self):
         stdout, stderr = io.StringIO(), io.StringIO()

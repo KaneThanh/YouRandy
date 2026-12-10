@@ -1261,7 +1261,7 @@ impl Desktop {
         }
     }
 
-    fn spotify_retry_deadline(&self) -> Option<Instant> {
+    fn spotify_retry_deadline(&self, now: Instant) -> Option<Instant> {
         let (since, delay) = self.spotify_retry?;
         if self.exiting
             || self.importing.is_some()
@@ -1272,7 +1272,14 @@ impl Desktop {
         {
             return None;
         }
-        since.checked_add(delay)
+        since.checked_add(delay).or_else(|| {
+            // Wake at one-day intervals if the full deadline cannot fit in Instant.
+            // The importer still checks the full elapsed-time cooldown.
+            const RECHECK_SECONDS: u64 = 24 * 60 * 60;
+            let elapsed = now.saturating_duration_since(since).as_secs();
+            let next = elapsed.checked_add(RECHECK_SECONDS - elapsed % RECHECK_SECONDS)?;
+            since.checked_add(Duration::from_secs(next))
+        })
     }
 
     fn finish_import(
@@ -2827,7 +2834,7 @@ impl NativeApp<'_> {
                 ImportState::Failed(issue) => issue.dismiss_at,
                 _ => None,
             })
-            .chain(self.desktop.spotify_retry_deadline())
+            .chain(self.desktop.spotify_retry_deadline(Instant::now()))
             .chain(self.desktop.session.deadline())
             .min();
         if deadline != self.deadline {
@@ -3279,6 +3286,12 @@ mod worker_tests {
 
     #[test]
     fn public_spotify_retry_after_waits_across_ids_while_youtube_imports() {
+        for seconds in [7, u64::MAX] {
+            assert_public_spotify_cooldown(seconds);
+        }
+    }
+
+    fn assert_public_spotify_cooldown(seconds: u64) {
         let dir = tempfile::tempdir().unwrap();
         let mut desktop = Desktop::new(
             Store::open(&dir.path().join("rate-limit.sqlite3")).unwrap(),
@@ -3310,7 +3323,7 @@ mod worker_tests {
                 row: *row,
                 result: Err(ImportFailure::public_spotify(
                     SpotifyError::RateLimited {
-                        retry_after: Some(7),
+                        retry_after: Some(seconds),
                     },
                     now,
                 )),
@@ -3337,8 +3350,25 @@ mod worker_tests {
             )
             .is_empty());
         assert!(action(&mut desktop, UiAction::Import(first.into()), now).is_empty());
+        if seconds == u64::MAX {
+            let wake = desktop
+                .spotify_retry_deadline(now)
+                .expect("a fallback wake");
+            assert!(wake > now && wake <= now + Duration::from_secs(24 * 60 * 60));
+            assert_eq!(
+                desktop.spotify_retry_deadline(now + Duration::from_secs(1)),
+                Some(wake)
+            );
+            assert!(desktop.dispatch(DesktopEvent::Timer, wake).is_empty());
+            assert!(desktop
+                .spotify_retry_deadline(wake)
+                .is_some_and(|next| next > wake));
+            assert!(matches!(desktop.playlists[1].state, ImportState::Queued));
+            assert!(matches!(desktop.playlists[2].state, ImportState::Queued));
+            return;
+        }
         assert_eq!(
-            desktop.spotify_retry_deadline(),
+            desktop.spotify_retry_deadline(now),
             Some(now + Duration::from_secs(7))
         );
         assert!(desktop

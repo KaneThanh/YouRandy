@@ -2,11 +2,21 @@ param(
     [string]$RuntimeDir = (Join-Path (Split-Path -Parent $PSScriptRoot) 'target/runtime-input'),
     [string]$Target = 'D:\Apps\YouRandy',
     [string]$Programs = [Environment]::GetFolderPath('Programs'),
-    [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory')
+    [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory'),
+    [string]$SpotifyTrialPlaylistId,
+    [string]$SpotifyTrialInputDir
 )
 # Refresh the always-latest development build in one fixed folder.
 # Versioned releases are packaged separately with package.ps1.
 $ErrorActionPreference = 'Stop'
+$spotifyTrial = $PSBoundParameters.ContainsKey('SpotifyTrialPlaylistId')
+if ($spotifyTrial -ne $PSBoundParameters.ContainsKey('SpotifyTrialInputDir') -or
+    ($spotifyTrial -and [string]::IsNullOrWhiteSpace($SpotifyTrialInputDir))) {
+    throw 'Supply -SpotifyTrialPlaylistId and -SpotifyTrialInputDir together.'
+}
+if ($spotifyTrial -and $SpotifyTrialPlaylistId -cnotmatch '\A[A-Za-z0-9]{22}\z') {
+    throw 'Spotify trial playlist ID must contain exactly 22 ASCII letters or digits.'
+}
 $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd('\')
 
 function Assert-NotRunning {
@@ -27,8 +37,13 @@ $suffix = [guid]::NewGuid().ToString('N')
 $staged = "$targetPath.new-$suffix"
 $old = "$targetPath.old-$suffix"
 try {
-    & (Join-Path $PSScriptRoot 'package.ps1') -RuntimeDir $RuntimeDir -OutDir $staged
+    & (Join-Path $PSScriptRoot 'package.ps1') -RuntimeDir $RuntimeDir -OutDir $staged -SpotifyTrialBuild:$spotifyTrial
     if (!(Test-Path -LiteralPath (Join-Path $staged 'yourandy.exe'))) { throw 'Packaging did not produce yourandy.exe' }
+    if ($spotifyTrial) {
+        $trialRuntime = Join-Path $staged 'spotify-trial'
+        & (Join-Path $PSScriptRoot 'stage-spotify-runtime.ps1') -RuntimeDir $SpotifyTrialInputDir -OutDir $trialRuntime
+        Set-Content -LiteralPath (Join-Path $trialRuntime 'playlist-id.txt') -Encoding ASCII -Value $SpotifyTrialPlaylistId
+    }
     # The app may have been opened while packaging ran.
     Assert-NotRunning
     # Swap whole folders so a failed update leaves the previous build intact.

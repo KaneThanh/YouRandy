@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$RuntimeDir,
-    [Parameter(Mandatory)][string]$OutDir
+    [Parameter(Mandatory)][string]$OutDir,
+    [switch]$SpotifyTrialBuild
 )
 $ErrorActionPreference = 'Stop'
 $runtime = (Resolve-Path -LiteralPath $RuntimeDir).Path
@@ -23,7 +24,9 @@ foreach ($notice in $notices) {
     }
 }
 if (Test-Path -LiteralPath $outputPath) { throw "Choose a new package directory. $outputPath already exists." }
-$messages = & cargo build --manifest-path (Join-Path $project 'Cargo.toml') --target x86_64-pc-windows-msvc --locked --release --bin yourandy --message-format=json-render-diagnostics
+$featureArgs = @()
+if ($SpotifyTrialBuild) { $featureArgs = @('--features', 'spotify-public-trial') }
+$messages = & cargo build --manifest-path (Join-Path $project 'Cargo.toml') --target x86_64-pc-windows-msvc --locked --release --bin yourandy --message-format=json-render-diagnostics @featureArgs
 if ($LASTEXITCODE) { throw 'Release build failed' }
 $executable = $messages | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.target.name -eq 'yourandy' -and $_.executable } | Select-Object -ExpandProperty executable -Last 1
 if (!$executable) { throw 'Cargo did not return the executable path' }

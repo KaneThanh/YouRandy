@@ -186,7 +186,7 @@ impl ImportFailure {
                 ..error.to_string().into()
             },
             SpotifyError::PublicReaderUnavailable => {
-                "Check the Spotify reader runtime in YOURANDY_SPOTIFY_RUNTIME, then retry."
+                "Check the Spotify reader runtime in spotify-trial or YOURANDY_SPOTIFY_RUNTIME, then retry."
                     .to_owned()
                     .into()
             }
@@ -248,7 +248,7 @@ struct PlaylistRow {
 #[derive(Clone)]
 enum PublicSpotifyImport {
     Disabled,
-    Fixture {
+    OnlyPlaylist {
         id: String,
         reader: SpotifyPublicReader,
     },
@@ -257,9 +257,41 @@ enum PublicSpotifyImport {
 }
 
 impl PublicSpotifyImport {
+    #[cfg(feature = "spotify-public-trial")]
+    fn startup_trial(directory: &std::path::Path, environment: Option<std::ffi::OsString>) -> Self {
+        let runtime = directory.join("spotify-trial");
+        match std::fs::symlink_metadata(&runtime) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Self::trial_runtime(environment);
+            }
+            _ => return Self::Disabled,
+        }
+        let marker = runtime.join("playlist-id.txt");
+        if !std::fs::symlink_metadata(&marker)
+            .is_ok_and(|metadata| metadata.is_file() && (22..=24).contains(&metadata.len()))
+        {
+            return Self::Disabled;
+        }
+        let Ok(marker) = std::fs::read_to_string(marker) else {
+            return Self::Disabled;
+        };
+        let id = marker
+            .strip_suffix("\r\n")
+            .or_else(|| marker.strip_suffix('\n'))
+            .unwrap_or(&marker);
+        if !crate::catalog::is_spotify_id(id) {
+            return Self::Disabled;
+        }
+        Self::OnlyPlaylist {
+            id: id.to_owned(),
+            reader: Self::live_reader(&runtime),
+        }
+    }
+
     fn reader(&self, playlist_id: &str) -> Option<&SpotifyPublicReader> {
         match self {
-            Self::Fixture { id, reader } if id == playlist_id => Some(reader),
+            Self::OnlyPlaylist { id, reader } if id == playlist_id => Some(reader),
             #[cfg(any(test, feature = "spotify-public-trial"))]
             Self::Live(reader) => Some(reader),
             _ => None,
@@ -269,16 +301,18 @@ impl PublicSpotifyImport {
     #[cfg(feature = "spotify-public-trial")]
     fn trial_runtime(directory: Option<std::ffi::OsString>) -> Self {
         match directory.filter(|directory| !directory.is_empty()) {
-            Some(directory) => {
-                let directory = std::path::PathBuf::from(directory);
-                Self::Live(SpotifyPublicReader::live(
-                    directory.join("python.exe"),
-                    directory.join("spotify_playlist_reader.py"),
-                    Duration::from_secs(60),
-                ))
-            }
+            Some(directory) => Self::Live(Self::live_reader(std::path::Path::new(&directory))),
             None => Self::Disabled,
         }
+    }
+
+    #[cfg(feature = "spotify-public-trial")]
+    fn live_reader(directory: &std::path::Path) -> SpotifyPublicReader {
+        SpotifyPublicReader::live(
+            directory.join("python.exe"),
+            directory.join("spotify_playlist_reader.py"),
+            Duration::from_secs(60),
+        )
     }
 }
 
@@ -605,7 +639,7 @@ impl Desktop {
         playlist_id: String,
         reader: SpotifyPublicReader,
     ) -> Self {
-        self.public_spotify = PublicSpotifyImport::Fixture {
+        self.public_spotify = PublicSpotifyImport::OnlyPlaylist {
             id: playlist_id,
             reader,
         };
@@ -2522,8 +2556,10 @@ pub fn run_app() -> Result<(), AppError> {
     let mut desktop = Desktop::new(Store::open_default()?, Recordings::default())?;
     #[cfg(feature = "spotify-public-trial")]
     {
-        desktop.public_spotify =
-            PublicSpotifyImport::trial_runtime(std::env::var_os("YOURANDY_SPOTIFY_RUNTIME"));
+        desktop.public_spotify = PublicSpotifyImport::startup_trial(
+            directory,
+            std::env::var_os("YOURANDY_SPOTIFY_RUNTIME"),
+        );
     }
     if let Some(path) = std::env::var_os("YOURANDY_TIMING_CSV") {
         let mut trace = File::create(path)?;
@@ -3381,6 +3417,78 @@ mod worker_tests {
             [DesktopEffect::Import { row: 1, .. }]
         ));
         assert!(matches!(desktop.playlists[2].state, ImportState::Queued));
+    }
+
+    #[test]
+    #[cfg(feature = "spotify-public-trial")]
+    fn installed_spotify_trial_only_dispatches_the_configured_playlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("spotify-trial");
+        std::fs::create_dir(&runtime).unwrap();
+        let allowed = "01AAAAAAAAAAAAAAAAAAAA";
+        let other = "02BBBBBBBBBBBBBBBBBBBB";
+        std::fs::write(runtime.join("playlist-id.txt"), format!("{allowed}\r\n")).unwrap();
+
+        let mut desktop = Desktop::new(
+            Store::open(&dir.path().join("runtime.sqlite3")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap();
+        desktop.public_spotify =
+            PublicSpotifyImport::startup_trial(dir.path(), Some("environment-runtime".into()));
+        let now = Instant::now();
+        let effects = desktop.dispatch(
+            DesktopEvent::Action(UiAction::Import(format!(
+                "https://open.spotify.com/playlist/{other}\nhttps://open.spotify.com/playlist/{allowed}\nPLnext"
+            ))),
+            now,
+        );
+        let [DesktopEffect::Import { attempt, row, id }] = effects.as_slice() else {
+            panic!("expected one import attempt");
+        };
+        assert_eq!(id, &PlaylistId::SpotifyPublic(allowed.into()));
+        assert!(matches!(
+            desktop.view().playlist_rows[1].state,
+            PlaylistState::Failed(_)
+        ));
+        let effects = desktop.dispatch(
+            DesktopEvent::Imported {
+                attempt: *attempt,
+                row: *row,
+                result: Err("Offline Spotify".to_owned().into()),
+            },
+            now,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [DesktopEffect::Import { id: PlaylistId::YouTube(id), .. }] if id == "PLnext"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "spotify-public-trial")]
+    fn malformed_installed_spotify_trial_suppresses_the_environment_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join("spotify-trial");
+        let key = "01AAAAAAAAAAAAAAAAAAAA";
+        let startup =
+            || PublicSpotifyImport::startup_trial(dir.path(), Some("environment-runtime".into()));
+        assert!(startup().reader(key).is_some());
+
+        std::fs::write(&runtime, "").unwrap();
+        assert!(startup().reader(key).is_none());
+        std::fs::remove_file(&runtime).unwrap();
+
+        std::fs::create_dir(&runtime).unwrap();
+        assert!(startup().reader(key).is_none());
+        let marker = runtime.join("playlist-id.txt");
+        for invalid in ["invalid".into(), format!("{key}\n\n"), format!(" {key}")] {
+            std::fs::write(&marker, invalid).unwrap();
+            assert!(startup().reader(key).is_none());
+        }
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        assert!(startup().reader(key).is_none());
     }
 
     #[test]

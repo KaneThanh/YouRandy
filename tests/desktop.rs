@@ -969,6 +969,149 @@ fn mixed_import_waits_for_every_selected_source_and_leaves_playback_running() {
 }
 
 #[test]
+fn public_playlist_refresh_preserves_opening_selection_and_the_playing_session_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("refresh.sqlite3");
+    let mut store = Store::open(&db).unwrap();
+    let playing = PlaylistId::YouTube("PLplaying".into());
+    let playing_track = youtube('X');
+    store
+        .save_listing(&listing(
+            playing.clone(),
+            vec![track(playing_track.clone(), "Playing")],
+        ))
+        .unwrap();
+    store
+        .replace_session(&[playing], &[playing_track], 0)
+        .unwrap();
+    let mut desktop =
+        with_public_spotify_fixture(Desktop::new(store, Recordings::default()).unwrap());
+    let now = Instant::now();
+    let attempt = fetching(&action(&mut desktop, UiAction::Resume, now), video('X'));
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        video('X'),
+        Ok(stream()),
+        now,
+    ))
+    .unwrap();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    desktop.dispatch(
+        DesktopEvent::SeekAccepted {
+            generation,
+            position_ms: 42_000,
+        },
+        now,
+    );
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    assert!(desktop.view().playing);
+    let playing = desktop.snapshot().unwrap().clone();
+
+    let paste = |desktop: &mut Desktop| {
+        import(action(
+            desktop,
+            UiAction::Import(PUBLIC_SPOTIFY_LINK.into()),
+            now,
+        ))
+    };
+    let original = paste(&mut desktop);
+    let row = original.1;
+    let id = original.2.clone();
+    let ids: Vec<_> = (1..=148)
+        .map(|position| TrackId::Spotify(format!("{position:022}")))
+        .collect();
+    let mut original_listing = listing(
+        id.clone(),
+        ids.iter()
+            .enumerate()
+            .map(|(index, id)| track(id.clone(), &format!("Original {}", index + 1)))
+            .collect(),
+    );
+    original_listing.duplicates = 1;
+    original_listing.unavailable = 2;
+    finish(&mut desktop, original, Ok(original_listing), now);
+    action(&mut desktop, UiAction::AddOpening(0), now);
+
+    let refresh = paste(&mut desktop);
+    desktop.dispatch(
+        DesktopEvent::Progress {
+            attempt: refresh.0,
+            row,
+            read: 100,
+        },
+        now,
+    );
+    finish(
+        &mut desktop,
+        refresh,
+        Err("Could not read page two. Retry import.".into()),
+        now,
+    );
+    assert!(desktop.view().playlist_rows[row].selected);
+    assert_eq!(desktop.view().opening.len(), 1);
+    assert!(!desktop.view().can_shuffle);
+    let expect_original = || {
+        let store = Store::open(&db).unwrap();
+        let saved = store.playlist_history().unwrap();
+        assert_eq!(saved[0].details, Some(("Test playlist".into(), 151)));
+        assert_eq!(
+            store
+                .weighted_tracks(&[id.clone()])
+                .unwrap()
+                .into_iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            ids
+        );
+    };
+    expect_original();
+
+    let cancelled = import(action(&mut desktop, UiAction::RetryImport(row), now));
+    assert!(
+        matches!(action(&mut desktop, UiAction::CancelImport(row), now).as_slice(),
+        [DesktopEffect::CancelImport(attempt)] if *attempt == cancelled.0)
+    );
+    let retried = import(action(&mut desktop, UiAction::RetryImport(row), now));
+    finish(
+        &mut desktop,
+        cancelled,
+        Ok(listing(id.clone(), Vec::new())),
+        now,
+    );
+    assert!(matches!(
+        desktop.view().playlist_rows[row].state,
+        PlaylistState::Reading(_)
+    ));
+    expect_original();
+    let mut replacement = listing(id.clone(), vec![track(ids[0].clone(), "Refreshed head")]);
+    replacement.title = "Refreshed playlist".into();
+    finish(&mut desktop, retried, Ok(replacement), now);
+    assert!(desktop.view().playlist_rows[row].selected);
+    assert_eq!(desktop.view().opening.len(), 1);
+    assert!(desktop.view().can_shuffle);
+    assert!(desktop.view().playing);
+    assert_eq!(desktop.view().position_ms, 42_000);
+    let current = desktop.snapshot().unwrap();
+    assert_eq!(current.session_id, playing.session_id);
+    assert_eq!(current.entries, playing.entries);
+    assert_eq!(current.cursor, playing.cursor);
+    assert_eq!(current.offset_ms, 42_000);
+    let mut reopened = Desktop::new(Store::open(&db).unwrap(), Recordings::default()).unwrap();
+    assert!(
+        matches!(action(&mut reopened, UiAction::RecallLinks, now).as_slice(),
+        [DesktopEffect::ShowSavedLinks(links)] if links.len() == 1 && links[0].id == id
+            && links[0].details == Some(("Refreshed playlist".into(), 1)))
+    );
+}
+
+#[test]
 fn completed_public_playlist_is_saved_and_forgetting_the_link_keeps_the_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("spotify.sqlite3");

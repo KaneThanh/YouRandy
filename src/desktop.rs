@@ -150,6 +150,7 @@ pub struct ImportFailure {
     message: String,
     retryable: bool,
     dismiss_at: Option<Instant>,
+    spotify_retry_after: Option<Duration>,
 }
 
 impl ImportFailure {
@@ -162,6 +163,7 @@ impl ImportFailure {
             message: message.into(),
             retryable: false,
             dismiss_at: None,
+            spotify_retry_after: None,
         }
     }
 
@@ -178,8 +180,15 @@ impl ImportFailure {
                 Self::brief("Private playlist. Use a public Spotify playlist.", now)
             }
             SpotifyError::InvalidPlaylist => Self::invalid(error.to_string()),
-            SpotifyError::ChangedSnapshot | SpotifyError::RateLimited { .. } => {
-                error.to_string().into()
+            SpotifyError::ChangedSnapshot => error.to_string().into(),
+            SpotifyError::RateLimited { retry_after } => Self {
+                spotify_retry_after: retry_after.map(Duration::from_secs),
+                ..error.to_string().into()
+            },
+            SpotifyError::PublicReaderUnavailable => {
+                "Check the Spotify reader runtime in YOURANDY_SPOTIFY_RUNTIME, then retry."
+                    .to_owned()
+                    .into()
             }
             SpotifyError::Network => "Check your connection and retry shortly.".to_owned().into(),
             SpotifyError::Cancelled => "Import cancelled. Retry to start again.".to_owned().into(),
@@ -211,6 +220,7 @@ impl From<String> for ImportFailure {
             message,
             retryable: true,
             dismiss_at: None,
+            spotify_retry_after: None,
         }
     }
 }
@@ -231,6 +241,45 @@ struct PlaylistRow {
     label: String,
     selected: bool,
     state: ImportState,
+    /// Last successfully saved listing remains visible while a refresh is pending or fails.
+    has_listing: bool,
+}
+
+#[derive(Clone)]
+enum PublicSpotifyImport {
+    Disabled,
+    Fixture {
+        id: String,
+        reader: SpotifyPublicReader,
+    },
+    #[cfg(any(test, feature = "spotify-public-trial"))]
+    Live(SpotifyPublicReader),
+}
+
+impl PublicSpotifyImport {
+    fn reader(&self, playlist_id: &str) -> Option<&SpotifyPublicReader> {
+        match self {
+            Self::Fixture { id, reader } if id == playlist_id => Some(reader),
+            #[cfg(any(test, feature = "spotify-public-trial"))]
+            Self::Live(reader) => Some(reader),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "spotify-public-trial")]
+    fn trial_runtime(directory: Option<std::ffi::OsString>) -> Self {
+        match directory.filter(|directory| !directory.is_empty()) {
+            Some(directory) => {
+                let directory = std::path::PathBuf::from(directory);
+                Self::Live(SpotifyPublicReader::live(
+                    directory.join("python.exe"),
+                    directory.join("spotify_playlist_reader.py"),
+                    Duration::from_secs(60),
+                ))
+            }
+            None => Self::Disabled,
+        }
+    }
 }
 
 struct Replacement {
@@ -417,7 +466,8 @@ pub struct Desktop {
     session: Session,
     recordings: Recordings,
     spotify: Option<SpotifyAuth>,
-    public_spotify: Option<(String, SpotifyPublicReader)>,
+    public_spotify: PublicSpotifyImport,
+    spotify_retry: Option<(Instant, Duration)>,
     public_recording_fixture: Option<PublicRecordingFixture>,
     connecting: Option<u64>,
     playlists: Vec<PlaylistRow>,
@@ -501,7 +551,8 @@ impl Desktop {
             session: Session::default(),
             recordings,
             spotify: None,
-            public_spotify: None,
+            public_spotify: PublicSpotifyImport::Disabled,
+            spotify_retry: None,
             public_recording_fixture: None,
             connecting: None,
             // Row 0 is always the local Favourites list; it is ready at once and never imported.
@@ -509,6 +560,7 @@ impl Desktop {
                 id: Some(PlaylistId::Favourites),
                 label: String::new(),
                 selected: false,
+                has_listing: true,
                 state: ImportState::Ready {
                     available: 0,
                     unavailable: 0,
@@ -553,7 +605,10 @@ impl Desktop {
         playlist_id: String,
         reader: SpotifyPublicReader,
     ) -> Self {
-        self.public_spotify = Some((playlist_id, reader));
+        self.public_spotify = PublicSpotifyImport::Fixture {
+            id: playlist_id,
+            reader,
+        };
         self
     }
 
@@ -610,6 +665,13 @@ impl Desktop {
             } if self.is_import(attempt, row) => {
                 let (_, _, started) = self.importing.take().unwrap();
                 self.record_time("import", attempt, now.saturating_duration_since(started));
+                if let Some(delay) = result
+                    .as_ref()
+                    .err()
+                    .and_then(|issue| issue.spotify_retry_after)
+                {
+                    self.spotify_retry = Some((now, delay));
+                }
                 self.finish_import(row, result);
                 self.start_import(now, &mut effects);
             }
@@ -774,6 +836,13 @@ impl Desktop {
                         }
                     }
                 }
+                if self
+                    .spotify_retry
+                    .take_if(|(since, delay)| now.saturating_duration_since(*since) >= *delay)
+                    .is_some()
+                {
+                    self.start_import(now, &mut effects);
+                }
                 self.update_session(Input::Timer, now, &mut effects);
                 // A regular checkpoint has no effects and changes nothing on screen.
                 self.dirty |= !effects.is_empty();
@@ -873,6 +942,7 @@ impl Desktop {
                                     label: label.into(),
                                     selected: false,
                                     state: ImportState::Failed(issue),
+                                    has_listing: false,
                                 });
                             }
                         }
@@ -897,7 +967,7 @@ impl Desktop {
                         .favourites()
                         .map_or(true, |f| f.is_empty());
                 if let Some(row) = self.playlists.get_mut(index).filter(|row| {
-                    !empty && !matches!(&row.state, ImportState::Failed(issue) if !issue.retryable)
+                    !empty && (row.selected || !matches!(&row.state, ImportState::Failed(issue) if !issue.retryable))
                 }) {
                     row.selected = !row.selected;
                     self.refresh_selection(now, effects);
@@ -1133,11 +1203,9 @@ impl Desktop {
     }
 
     fn submit_playlist(&mut self, label: &str, id: PlaylistId) {
+        let public = matches!(id, PlaylistId::SpotifyPublic(_));
         let selected = match &id {
-            PlaylistId::SpotifyPublic(key) => self
-                .public_spotify
-                .as_ref()
-                .is_some_and(|(fixture_id, _)| fixture_id == key),
+            PlaylistId::SpotifyPublic(key) => self.public_spotify.reader(key).is_some(),
             _ => true,
         };
         let initial_state = if selected {
@@ -1150,8 +1218,12 @@ impl Desktop {
             .iter_mut()
             .find(|row| row.id.as_ref() == Some(&id))
         {
-            row.selected = selected;
-            if matches!(row.state, ImportState::Failed(_) | ImportState::Cancelled) {
+            if !public || !row.has_listing {
+                row.selected = selected;
+            }
+            if matches!(row.state, ImportState::Failed(_) | ImportState::Cancelled)
+                || public && matches!(row.state, ImportState::Ready { .. })
+            {
                 row.state = initial_state;
             }
         } else {
@@ -1160,17 +1232,22 @@ impl Desktop {
                 id: Some(id),
                 selected,
                 state: initial_state,
+                has_listing: false,
             });
         }
     }
 
     fn start_import(&mut self, now: Instant, effects: &mut Vec<DesktopEffect>) {
-        if self.importing.is_none() {
-            if let Some((row, playlist)) = self
-                .playlists
-                .iter_mut()
-                .enumerate()
-                .find(|(_, playlist)| matches!(playlist.state, ImportState::Queued))
+        if !self.exiting && self.importing.is_none() {
+            let can_read_spotify = !self
+                .spotify_retry
+                .is_some_and(|(since, delay)| now.saturating_duration_since(since) < delay);
+            if let Some((row, playlist)) =
+                self.playlists.iter_mut().enumerate().find(|(_, playlist)| {
+                    matches!(playlist.state, ImportState::Queued)
+                        && (can_read_spotify
+                            || !matches!(playlist.id, Some(PlaylistId::SpotifyPublic(_))))
+                })
             {
                 self.last_attempt += 1;
                 playlist.state = ImportState::Reading(0);
@@ -1182,6 +1259,20 @@ impl Desktop {
                 });
             }
         }
+    }
+
+    fn spotify_retry_deadline(&self) -> Option<Instant> {
+        let (since, delay) = self.spotify_retry?;
+        if self.exiting
+            || self.importing.is_some()
+            || !self.playlists.iter().any(|playlist| {
+                matches!(playlist.state, ImportState::Queued)
+                    && matches!(playlist.id, Some(PlaylistId::SpotifyPublic(_)))
+            })
+        {
+            return None;
+        }
+        since.checked_add(delay)
     }
 
     fn finish_import(
@@ -1211,13 +1302,14 @@ impl Desktop {
             };
             saved.map_err(|error| error.to_string())?;
             playlist.label = listing.title;
+            playlist.has_listing = true;
             Ok(ImportState::Ready {
                 available: listing.tracks.len(),
                 unavailable: listing.unavailable,
             })
         });
         playlist.state = result.unwrap_or_else(|issue| {
-            if !issue.retryable {
+            if !issue.retryable && !playlist.has_listing {
                 playlist.selected = false;
             }
             ImportState::Failed(issue)
@@ -1241,7 +1333,7 @@ impl Desktop {
         let finished: Vec<_> = self
             .playlists
             .iter()
-            .filter(|row| row.selected && matches!(row.state, ImportState::Ready { .. }))
+            .filter(|row| row.selected && row.has_listing)
             .filter_map(|row| row.id.clone())
             .collect();
         match self.store.borrow().weighted_tracks(&finished) {
@@ -1308,6 +1400,7 @@ impl Desktop {
                 if matches!(row.id, Some(PlaylistId::Spotify(_))) {
                     row.selected = false;
                     row.state = ImportState::Cancelled;
+                    row.has_listing = false;
                 }
             }
             let saved = self.store.borrow().resume();
@@ -2420,6 +2513,11 @@ pub fn run_app() -> Result<(), AppError> {
         vec!["--js-runtimes".into(), format!("deno:{deno}")],
     );
     let mut desktop = Desktop::new(Store::open_default()?, Recordings::default())?;
+    #[cfg(feature = "spotify-public-trial")]
+    {
+        desktop.public_spotify =
+            PublicSpotifyImport::trial_runtime(std::env::var_os("YOURANDY_SPOTIFY_RUNTIME"));
+    }
     if let Some(path) = std::env::var_os("YOURANDY_TIMING_CSV") {
         let mut trace = File::create(path)?;
         writeln!(trace, "phase,generation_or_attempt,elapsed_ms")?;
@@ -2729,6 +2827,7 @@ impl NativeApp<'_> {
                 ImportState::Failed(issue) => issue.dismiss_at,
                 _ => None,
             })
+            .chain(self.desktop.spotify_retry_deadline())
             .chain(self.desktop.session.deadline())
             .min();
         if deadline != self.deadline {
@@ -2805,9 +2904,9 @@ impl NativeApp<'_> {
                     Err(ImportFailure::invalid("Favourites is a local list."))
                 }
                 PlaylistId::SpotifyPublic(key) => public_spotify
-                    .filter(|(fixture_id, _)| fixture_id == key)
+                    .reader(key)
                     .ok_or_else(|| ImportFailure::invalid(ImportFailure::SPOTIFY_UNAVAILABLE))
-                    .and_then(|(_, reader)| {
+                    .and_then(|reader| {
                         reader
                             .list(&id, cancel, progress)
                             .map(|listing| (None, listing))
@@ -3176,6 +3275,284 @@ mod worker_tests {
             review.get(2).as_deref(),
             Some("Same song title · First artist, Guest artist · Spotify account")
         );
+    }
+
+    #[test]
+    fn public_spotify_retry_after_waits_across_ids_while_youtube_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut desktop = Desktop::new(
+            Store::open(&dir.path().join("rate-limit.sqlite3")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap();
+        desktop.public_spotify = PublicSpotifyImport::Live(SpotifyPublicReader::live(
+            "unused".into(),
+            "unused".into(),
+            Duration::from_secs(5),
+        ));
+        let now = Instant::now();
+        let first = "https://open.spotify.com/playlist/01AAAAAAAAAAAAAAAAAAAA";
+        let second = "https://open.spotify.com/intl-th/playlist/02BBBBBBBBBBBBBBBBBBBB?si=shared";
+        let action = |desktop: &mut Desktop, action, time| {
+            desktop.dispatch(DesktopEvent::Action(action), time)
+        };
+        let effects = action(
+            &mut desktop,
+            UiAction::Import(format!("{first}\n{second}\nPLnext")),
+            now,
+        );
+        let [DesktopEffect::Import { attempt, row, .. }] = effects.as_slice() else {
+            panic!("expected first public import");
+        };
+        let effects = desktop.dispatch(
+            DesktopEvent::Imported {
+                attempt: *attempt,
+                row: *row,
+                result: Err(ImportFailure::public_spotify(
+                    SpotifyError::RateLimited {
+                        retry_after: Some(7),
+                    },
+                    now,
+                )),
+            },
+            now,
+        );
+        let [DesktopEffect::Import {
+            attempt,
+            row,
+            id: PlaylistId::YouTube(key),
+        }] = effects.as_slice()
+        else {
+            panic!("expected YouTube to bypass the cooldown");
+        };
+        assert_eq!(key, "PLnext");
+        assert!(desktop
+            .dispatch(
+                DesktopEvent::Imported {
+                    attempt: *attempt,
+                    row: *row,
+                    result: Err("Offline YouTube".to_owned().into()),
+                },
+                now
+            )
+            .is_empty());
+        assert!(action(&mut desktop, UiAction::Import(first.into()), now).is_empty());
+        assert_eq!(
+            desktop.spotify_retry_deadline(),
+            Some(now + Duration::from_secs(7))
+        );
+        assert!(desktop
+            .dispatch(DesktopEvent::Timer, now + Duration::from_secs(6))
+            .is_empty());
+        assert!(matches!(
+            desktop
+                .dispatch(DesktopEvent::Timer, now + Duration::from_secs(7))
+                .as_slice(),
+            [DesktopEffect::Import { row: 1, .. }]
+        ));
+        assert!(matches!(desktop.playlists[2].state, ImportState::Queued));
+    }
+
+    #[test]
+    #[cfg(feature = "spotify-public-trial")]
+    fn configured_spotify_runtime_reports_missing_and_damaged_files_on_the_import_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "01AAAAAAAAAAAAAAAAAAAA";
+        assert!(PublicSpotifyImport::trial_runtime(None)
+            .reader(key)
+            .is_none());
+        assert!(PublicSpotifyImport::trial_runtime(Some("".into()))
+            .reader(key)
+            .is_none());
+        let mut desktop = Desktop::new(
+            Store::open(&dir.path().join("runtime.sqlite3")).unwrap(),
+            Recordings::default(),
+        )
+        .unwrap();
+        desktop.public_spotify =
+            PublicSpotifyImport::trial_runtime(Some(dir.path().as_os_str().into()));
+        let now = Instant::now();
+        let input = format!("https://open.spotify.com/playlist/{key}\nPLnext");
+        for damaged in [false, true] {
+            if damaged {
+                std::fs::write(dir.path().join("python.exe"), "damaged runtime").unwrap();
+                std::fs::write(dir.path().join("spotify_playlist_reader.py"), "").unwrap();
+            }
+            let effects =
+                desktop.dispatch(DesktopEvent::Action(UiAction::Import(input.clone())), now);
+            let [DesktopEffect::Import { attempt, row, id }] = effects.as_slice() else {
+                panic!("expected public import attempt");
+            };
+            let result = desktop
+                .public_spotify
+                .reader(key)
+                .unwrap()
+                .list(id, &std::sync::atomic::AtomicBool::new(false), |_| {})
+                .map(|listing| (None, listing))
+                .map_err(|error| ImportFailure::public_spotify(error, now));
+            let effects = desktop.dispatch(
+                DesktopEvent::Imported {
+                    attempt: *attempt,
+                    row: *row,
+                    result,
+                },
+                now,
+            );
+            assert!(
+                matches!(&desktop.view().playlist_rows[*row].state, PlaylistState::Failed(message)
+                if message.contains("YOURANDY_SPOTIFY_RUNTIME"))
+            );
+            let [DesktopEffect::Import {
+                attempt,
+                row,
+                id: PlaylistId::YouTube(id),
+            }] = effects.as_slice()
+            else {
+                panic!("expected YouTube import to follow the Spotify failure");
+            };
+            assert_eq!(id, "PLnext");
+            desktop.dispatch(
+                DesktopEvent::Imported {
+                    attempt: *attempt,
+                    row: *row,
+                    result: Err("Offline YouTube".to_owned().into()),
+                },
+                now,
+            );
+        }
+    }
+
+    #[test]
+    fn native_worker_reads_two_public_spotify_ids_in_the_same_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("public.sqlite3");
+        let script = dir.path().join("spotify_playlist_reader.py");
+        std::fs::write(
+            &script,
+            r#"import json, os, sys
+key, mode = sys.argv[1:]
+assert mode == '--live'
+total = 151 if key == '01AAAAAAAAAAAAAAAAAAAA' else 1
+def emit(**record):
+    print(json.dumps(record))
+emit(type='header', id=key, title=key, revision='1', total=total)
+for position in range(1, total + 1):
+    if position == 101 and os.path.isfile(__file__ + '.fault'):
+        emit(type='error', kind='network', retry_after=None)
+        sys.exit(0)
+    emit(type='item', position=position, kind='track', uri=f'spotify:track:{position:022}',
+         title=f'Track {position}', artists=['Artist'], duration_ms=1000)
+emit(type='end', id=key, revision='1', rows=total, ended=True)
+"#,
+        )
+        .unwrap();
+        let python = std::env::var_os("YOURANDY_TEST_PYTHON").map_or_else(
+            || std::path::PathBuf::from("python.exe"),
+            std::path::PathBuf::from,
+        );
+        let first = "01AAAAAAAAAAAAAAAAAAAA";
+        let second = "02BBBBBBBBBBBBBBBBBBBB";
+        let mut desktop =
+            Desktop::new(Store::open(&database).unwrap(), Recordings::default()).unwrap();
+        #[cfg(feature = "spotify-public-trial")]
+        if let Some(runtime) = python
+            .parent()
+            .filter(|p| p.join("python312._pth").is_file())
+        {
+            // Stage the pinned embedded interpreter beside the offline worker as a trial would.
+            for entry in std::fs::read_dir(runtime).unwrap() {
+                let entry = entry.unwrap();
+                let target = dir.path().join(entry.file_name());
+                if entry.file_type().unwrap().is_file() && !target.exists() {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+            desktop.public_spotify =
+                PublicSpotifyImport::trial_runtime(Some(dir.path().as_os_str().into()));
+        }
+        if matches!(desktop.public_spotify, PublicSpotifyImport::Disabled) {
+            desktop.public_spotify = PublicSpotifyImport::Live(SpotifyPublicReader::live(
+                python,
+                script,
+                Duration::from_secs(5),
+            ));
+        }
+        let host = WindowsHost::new().unwrap();
+        let (messages, receiver) = mpsc::channel();
+        let mut app = NativeApp {
+            host: &host,
+            desktop,
+            source: Source::new("unused".into()),
+            sender: EventSender {
+                messages,
+                wakeup: Arc::new(|| {}),
+            },
+            ui: None,
+            player: None,
+            loaded: None,
+            import: None,
+            connect: None,
+            playback: None,
+            fetch: None,
+            retiring: RetiringWorkers::default(),
+            published: None,
+            deadline: None,
+        };
+        app.handle(DesktopEvent::Action(UiAction::Import(format!(
+            "https://open.spotify.com/playlist/{first}?si=shared\nhttps://open.spotify.com/intl-th/playlist/{second}"
+        ))))
+        .unwrap();
+        while app.desktop.importing.is_some() {
+            let NativeMessage::Desktop(event) =
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                continue;
+            };
+            app.handle(event).unwrap();
+        }
+        let view = app.desktop.view();
+        assert_eq!(view.playlist_rows[1].count, Some(151));
+        assert_eq!(view.playlist_rows[2].count, Some(1));
+
+        std::fs::write(dir.path().join("spotify_playlist_reader.py.fault"), "").unwrap();
+        app.handle(DesktopEvent::Action(UiAction::Import(format!(
+            "https://open.spotify.com/playlist/{first}"
+        ))))
+        .unwrap();
+        while app.desktop.importing.is_some() {
+            let NativeMessage::Desktop(event) =
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                continue;
+            };
+            app.handle(event).unwrap();
+        }
+        let view = app.desktop.view();
+        assert!(
+            matches!(&view.playlist_rows[1].state, PlaylistState::Failed(message)
+            if message.contains("connection"))
+        );
+        assert!(view.playlist_rows[1].selected);
+        app.shutdown_workers();
+        drop(app);
+
+        let store = Store::open(&database).unwrap();
+        let first_id = PlaylistId::SpotifyPublic(first.into());
+        let tracks = store.weighted_tracks(&[first_id.clone()]).unwrap();
+        assert_eq!(
+            tracks.into_iter().map(|track| track.id).collect::<Vec<_>>(),
+            (1..=151)
+                .map(|position| TrackId::Spotify(format!("{position:022}")))
+                .collect::<Vec<_>>()
+        );
+        let mut reopened = Desktop::new(store, Recordings::default()).unwrap();
+        assert!(matches!(
+            reopened.dispatch(DesktopEvent::Action(UiAction::RecallLinks), Instant::now()).as_slice(),
+            [DesktopEffect::ShowSavedLinks(links)] if links.iter().any(|link|
+                link.id == first_id && link.details == Some((first.into(), 151)))
+                && links.iter().any(|link| link.id == PlaylistId::SpotifyPublic(second.into())
+                    && link.details == Some((second.into(), 1)))
+        ));
     }
 
     #[test]

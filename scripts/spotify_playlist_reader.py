@@ -1,11 +1,19 @@
-"""Emit an offline Spotify playlist fixture as UTF-8 JSON Lines."""
+"""Emit a Spotify playlist as UTF-8 JSON Lines."""
 
 import argparse
+import asyncio
 import json
+import math
 import re
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+SPOTIFY_ID = re.compile(r"[A-Za-z0-9]{22}")
+PAGE_SIZE = 100
+MAX_U64 = (1 << 64) - 1
 
 
 def emit(record, *, newline=True):
@@ -82,16 +90,166 @@ def replay(playlist_id, size, fault):
     return int(fault == "exit_error")
 
 
+class IncompletePlaylist(ValueError):
+    pass
+
+
+def snapshot(details, playlist_id):
+    if details.uri != f"spotify:playlist:{playlist_id}" or not isinstance(details.name, str):
+        raise IncompletePlaylist("Spotify returned different or invalid playlist metadata.")
+    total = details.total_count
+    revision = details.revision_id
+    if type(total) is not int or not 0 <= total <= MAX_U64:
+        raise IncompletePlaylist("Spotify did not provide a valid playlist count.")
+    if not isinstance(revision, str) or not revision.strip():
+        raise IncompletePlaylist("Spotify did not provide a playlist revision.")
+    return revision, total
+
+
+def live_item(position, item):
+    row = {"type": "item", "position": position, "kind": "removed",
+           "uri": None, "title": None, "artists": [], "duration_ms": None}
+    if item is None:
+        return row
+
+    uri = item.uri
+    title = item.name
+    kind = "unavailable"
+    if isinstance(uri, str):
+        if uri.startswith("spotify:episode:"):
+            kind = "episode"
+        elif uri.startswith("spotify:local:"):
+            kind = "local"
+        elif (uri.startswith("spotify:track:") and SPOTIFY_ID.fullmatch(uri.removeprefix("spotify:track:"))
+              and isinstance(title, str) and title.strip()
+              and (item.playability is None or item.playability.playable is not False)):
+            kind = "track"
+            if item.artists is not None:
+                row["artists"] = [artist.profile.name for artist in item.artists.items
+                                  if artist.profile is not None
+                                  and isinstance(artist.profile.name, str)
+                                  and artist.profile.name.strip()]
+
+    duration_ms = item.duration.total_milliseconds if item.duration is not None else None
+    row.update(kind=kind, uri=uri if isinstance(uri, str) else None,
+               title=title if isinstance(title, str) else None,
+               duration_ms=(duration_ms if type(duration_ms) is int and 0 <= duration_ms <= MAX_U64
+                            else None))
+    return row
+
+
+async def read_live(playlist_id: str, catalogue) -> int:
+    """Translate one signed-out catalogue read into the worker protocol."""
+    try:
+        first = await catalogue.get_playlist(playlist_id)
+        revision, total = snapshot(first, playlist_id)
+        emit({"type": "header", "id": playlist_id, "title": first.name,
+              "revision": revision, "total": total})
+
+        rows = 0
+        seen = set()
+        pages = catalogue.get_playlist_items(playlist_id, limit=PAGE_SIZE)
+        try:
+            async for page in pages:
+                if (not page and rows < total) or rows + len(page) > total:
+                    raise IncompletePlaylist("Spotify returned an inconsistent page size.")
+                for entry in page:
+                    # SpotAPI yields only occurrences. Detect replayed pages by their
+                    # occurrence UIDs, since the same track URI can legitimately repeat.
+                    uid = entry.uid
+                    if not isinstance(uid, str) or not uid.strip() or uid in seen:
+                        raise IncompletePlaylist("Spotify returned an invalid or repeated occurrence.")
+                    seen.add(uid)
+                    rows += 1
+                    emit(live_item(rows, entry.item))
+        finally:
+            await pages.aclose()
+
+        final = await catalogue.get_playlist(playlist_id)
+        final_revision, final_total = snapshot(final, playlist_id)
+        if rows != total or rows != final_total:
+            raise IncompletePlaylist("Spotify returned an incomplete or changed playlist count.")
+        if final_revision != revision:
+            emit({"type": "error", "kind": "changed_snapshot", "retry_after": None})
+            return 0
+        emit({"type": "end", "id": playlist_id, "revision": final_revision,
+              "rows": rows, "ended": True})
+        return 0
+    except IncompletePlaylist as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+def retry_after_seconds(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        digits = value.lstrip("0")
+        if len(digits) > 20:
+            return None
+        seconds = int(digits or "0")
+        return seconds if seconds <= MAX_U64 else None
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            date = date.replace(tzinfo=timezone.utc)
+        return max(0, math.ceil((date - datetime.now(timezone.utc)).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def http_diagnostic(error):
+    status = error.status_code
+    if status == 429:
+        value = error.response.headers.get("retry-after") if error.response is not None else None
+        return {"type": "error", "kind": "rate_limited", "retry_after": retry_after_seconds(value)}
+    if status is None or status == 408 or 500 <= status <= 599:
+        return {"type": "error", "kind": "network", "retry_after": None}
+    return None
+
+
+async def run_live(playlist_id):
+    try:
+        from spotapi import Catalogue
+        from spotapi.types import HTTPError
+    except Exception:
+        emit({"type": "error", "kind": "unavailable", "retry_after": None})
+        return 0
+
+    try:
+        # The default catalogue owns an anonymous session. Never supply cookies,
+        # account clients, or a response cache for the final metadata reread.
+        async with Catalogue() as catalogue:
+            return await read_live(playlist_id, catalogue)
+    except HTTPError as error:
+        diagnostic = http_diagnostic(error)
+        if diagnostic is not None:
+            emit(diagnostic)
+            return 0
+    except Exception:
+        pass
+    print("The complete public Spotify playlist could not be read.", file=sys.stderr)
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("playlist_id")
-    parser.add_argument("fixture", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("fixture", nargs="?", type=Path)
+    mode.add_argument("--live", action="store_true")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    if args.live:
+        if not SPOTIFY_ID.fullmatch(args.playlist_id):
+            print("Invalid Spotify playlist ID.", file=sys.stderr)
+            return 2
+        return asyncio.run(run_live(args.playlist_id))
     try:
         fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
         size, fault = fixture["size"], fixture["fault"]
-        if (not re.fullmatch(r"[A-Za-z0-9]{22}", args.playlist_id)
+        if (not SPOTIFY_ID.fullmatch(args.playlist_id)
                 or type(size) is not int or size < 0 or not isinstance(fault, str)):
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError):

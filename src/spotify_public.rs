@@ -1,4 +1,4 @@
-//! Validates a public-playlist transcript from an offline fixture.
+//! Validates a public-playlist transcript from a separate Python worker.
 
 use std::{
     collections::HashSet,
@@ -27,7 +27,7 @@ const RECORD_LIMIT: usize = 64 * 1024;
 pub struct SpotifyPublicReader {
     python: PathBuf,
     script: PathBuf,
-    fixture: PathBuf,
+    fixture: Option<PathBuf>,
     timeout: Duration,
 }
 
@@ -36,7 +36,16 @@ impl SpotifyPublicReader {
         Self {
             python,
             script,
-            fixture,
+            fixture: Some(fixture),
+            timeout,
+        }
+    }
+
+    pub fn live(python: PathBuf, script: PathBuf, timeout: Duration) -> Self {
+        Self {
+            python,
+            script,
+            fixture: None,
             timeout,
         }
     }
@@ -48,8 +57,10 @@ impl SpotifyPublicReader {
         cancel: &AtomicBool,
         progress: impl FnMut(usize),
     ) -> Result<Listing, SpotifyError> {
-        let (PlaylistId::Spotify(playlist_id) | PlaylistId::SpotifyPublic(playlist_id)) = id else {
-            return Err(SpotifyError::InvalidPlaylist);
+        let playlist_id = match id {
+            PlaylistId::SpotifyPublic(id) => id,
+            PlaylistId::Spotify(id) if self.fixture.is_some() => id,
+            _ => return Err(SpotifyError::InvalidPlaylist),
         };
         if !is_spotify_id(playlist_id) {
             return Err(SpotifyError::InvalidPlaylist);
@@ -57,15 +68,21 @@ impl SpotifyPublicReader {
         let started = Instant::now();
         self.check_active(cancel, started)?;
         let mut cmd = Command::new(&self.python);
-        cmd.arg("-I")
-            .arg(&self.script)
-            .arg(playlist_id)
-            .arg(&self.fixture)
-            .stdin(Stdio::null())
+        cmd.arg("-I").arg(&self.script).arg(playlist_id);
+        let start_error = if let Some(fixture) = &self.fixture {
+            cmd.arg(fixture);
+            SpotifyError::IncompleteImport
+        } else {
+            cmd.arg("--live");
+            if !self.script.is_file() {
+                return Err(SpotifyError::PublicReaderUnavailable);
+            }
+            SpotifyError::PublicReaderUnavailable
+        };
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let (mut child, job) =
-            spawn_worker(&mut cmd).map_err(|_| SpotifyError::IncompleteImport)?;
+        let (mut child, job) = spawn_worker(&mut cmd).map_err(|_| start_error)?;
         let stdout = child.stdout.take().unwrap();
         thread::scope(|scope| {
             let (tx, rx) = mpsc::sync_channel(8);
@@ -165,6 +182,8 @@ enum ReadError {
     Private,
     Network,
     RateLimited,
+    Unavailable,
+    ChangedSnapshot,
 }
 
 #[derive(Deserialize)]
@@ -177,30 +196,49 @@ enum ItemKind {
     Unavailable,
 }
 
+enum ExpectedRecord {
+    Header,
+    Item,
+    End,
+}
+
+fn read_record(
+    next: &mut impl FnMut() -> Result<Option<Record>, SpotifyError>,
+    expected: ExpectedRecord,
+) -> Result<Option<Record>, SpotifyError> {
+    let record = next()?;
+    if let Some(Record::Error { kind, retry_after }) = record {
+        if next()?.is_some() {
+            return Err(SpotifyError::IncompleteImport);
+        }
+        return Err(match (kind, retry_after, expected) {
+            (ReadError::Private, None, ExpectedRecord::Header) => SpotifyError::PrivatePlaylist,
+            (ReadError::Unavailable, None, ExpectedRecord::Header) => {
+                SpotifyError::PublicReaderUnavailable
+            }
+            (ReadError::ChangedSnapshot, None, ExpectedRecord::End) => {
+                SpotifyError::ChangedSnapshot
+            }
+            (ReadError::Network, None, _) => SpotifyError::Network,
+            (ReadError::RateLimited, retry_after, _) => SpotifyError::RateLimited { retry_after },
+            _ => SpotifyError::IncompleteImport,
+        });
+    }
+    Ok(record)
+}
+
 fn read_listing(
     requested_id: &PlaylistId,
     playlist_id: &str,
     mut next: impl FnMut() -> Result<Option<Record>, SpotifyError>,
     mut progress: impl FnMut(usize),
 ) -> Result<Listing, SpotifyError> {
-    let first = next()?;
-    if let Some(Record::Error { kind, retry_after }) = first {
-        if next()?.is_some() {
-            return Err(SpotifyError::IncompleteImport);
-        }
-        return Err(match (kind, retry_after) {
-            (ReadError::Private, None) => SpotifyError::PrivatePlaylist,
-            (ReadError::Network, None) => SpotifyError::Network,
-            (ReadError::RateLimited, retry_after) => SpotifyError::RateLimited { retry_after },
-            _ => SpotifyError::IncompleteImport,
-        });
-    }
     let Some(Record::Header {
         id,
         title,
         revision,
         total,
-    }) = first
+    }) = read_record(&mut next, ExpectedRecord::Header)?
     else {
         return Err(SpotifyError::IncompleteImport);
     };
@@ -220,7 +258,7 @@ fn read_listing(
             title,
             artists,
             duration_ms,
-        }) = next()?
+        }) = read_record(&mut next, ExpectedRecord::Item)?
         else {
             return Err(SpotifyError::IncompleteImport);
         };
@@ -259,7 +297,7 @@ fn read_listing(
         revision: final_revision,
         rows,
         ended: true,
-    }) = next()?
+    }) = read_record(&mut next, ExpectedRecord::End)?
     else {
         return Err(SpotifyError::IncompleteImport);
     };

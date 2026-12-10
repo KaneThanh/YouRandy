@@ -199,6 +199,132 @@ fn public_reader_rejects_invalid_playlist_ids_before_startup() {
     }
 }
 
+fn public_live_worker(source: &str) -> (tempfile::TempDir, SpotifyPublicReader) {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("public worker.py");
+    std::fs::write(&script, source).unwrap();
+    let python = std::env::var_os("YOURANDY_TEST_PYTHON")
+        .map_or_else(|| PathBuf::from("python.exe"), PathBuf::from);
+    (
+        dir,
+        SpotifyPublicReader::live(python, script, Duration::from_secs(5)),
+    )
+}
+
+#[test]
+fn public_reader_passes_explicit_live_mode_and_rejects_account_scope() {
+    let (_dir, reader) = public_live_worker(
+        r#"
+import json, sys
+assert sys.argv[1:] == ["37i9dQZF1DXcBWIGoYBM5M", "--live"]
+print(json.dumps(dict(type="header", id=sys.argv[1], title="Live", revision="first", total=0)))
+print(json.dumps(dict(type="end", id=sys.argv[1], revision="second", rows=0, ended=True)))
+"#,
+    );
+    assert_eq!(
+        reader.list(
+            &PlaylistId::SpotifyPublic(PLAYLIST.into()),
+            &AtomicBool::new(false),
+            |_| {}
+        ),
+        Err(SpotifyError::ChangedSnapshot)
+    );
+    assert_eq!(
+        reader.list(
+            &PlaylistId::Spotify(PLAYLIST.into()),
+            &AtomicBool::new(false),
+            |_| {}
+        ),
+        Err(SpotifyError::InvalidPlaylist)
+    );
+}
+
+#[test]
+fn public_reader_only_reports_valid_terminal_errors_after_progress() {
+    let (_dir, reader) = public_live_worker(
+        r#"
+import json, sys
+playlist = sys.argv[1]
+mode = playlist[0]
+total = 100 if mode in "CF" else 151
+print(json.dumps(dict(type="header", id=playlist, title="Live", revision="first", total=total)))
+for position in range(1, 101):
+    print(json.dumps(dict(type="item", position=position, kind="removed", artists=[])))
+kind, retry_after = (
+    ("network", None) if mode in "NT" else ("private", None) if mode == "P"
+    else ("network", 17) if mode == "M" else ("changed_snapshot", None) if mode in "CE"
+    else ("rate_limited", 17)
+)
+print(json.dumps(dict(type="error", kind=kind, retry_after=retry_after)))
+if mode == "T":
+    print("trailing junk")
+if mode == "X":
+    sys.exit(1)
+"#,
+    );
+    for (mode, expected) in [
+        (
+            "R",
+            SpotifyError::RateLimited {
+                retry_after: Some(17),
+            },
+        ),
+        (
+            "F",
+            SpotifyError::RateLimited {
+                retry_after: Some(17),
+            },
+        ),
+        ("N", SpotifyError::Network),
+        ("C", SpotifyError::ChangedSnapshot),
+        ("E", SpotifyError::IncompleteImport),
+        ("M", SpotifyError::IncompleteImport),
+        ("T", SpotifyError::IncompleteImport),
+        ("X", SpotifyError::IncompleteImport),
+        ("P", SpotifyError::IncompleteImport),
+    ] {
+        let mut progress = 0;
+        let id = PlaylistId::SpotifyPublic(mode.repeat(22));
+        assert_eq!(
+            reader.list(&id, &AtomicBool::new(false), |position| progress = position),
+            Err(expected),
+            "{mode}"
+        );
+        if matches!(mode, "R" | "F") {
+            assert_eq!(progress, 100);
+        }
+    }
+}
+
+#[test]
+fn public_reader_reports_local_runtime_setup_failure() {
+    let (dir, reader) =
+        public_live_worker(r#"print('{"type":"error","kind":"unavailable","retry_after":null}')"#);
+    let id = PlaylistId::SpotifyPublic(PLAYLIST.into());
+    assert_eq!(
+        reader.list(&id, &AtomicBool::new(false), |_| {}),
+        Err(SpotifyError::PublicReaderUnavailable)
+    );
+    let reader = SpotifyPublicReader::live(
+        dir.path().join("missing interpreter.exe"),
+        dir.path().join("public worker.py"),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        reader.list(&id, &AtomicBool::new(false), |_| {}),
+        Err(SpotifyError::PublicReaderUnavailable)
+    );
+    let reader = SpotifyPublicReader::live(
+        PathBuf::from("python.exe"),
+        dir.path().join("missing worker.py"),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        reader.list(&id, &AtomicBool::new(false), |_| {}),
+        Err(SpotifyError::PublicReaderUnavailable)
+    );
+}
+
 #[derive(Default)]
 struct Credentials(Mutex<Option<String>>);
 

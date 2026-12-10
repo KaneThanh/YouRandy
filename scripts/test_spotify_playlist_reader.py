@@ -83,7 +83,8 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
         rows[48].item = Model(uri="spotify:episode:sample", name="Tập thử", duration=None)
         rows[49].item = None
         rows[50].item.playability.playable = False
-        rows[51].item.uri = "spotify:local:artist:album:song:123"
+        # The pinned SpotAPI decoder keeps the UID but drops local item payloads.
+        rows[51].item = None
         rows[52].item.duration = None
         result, records = await self.capture(metadata(), metadata(), [rows[:100], rows[100:]])
         self.assertEqual(result, 0)
@@ -95,7 +96,7 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
                                      "title": "Bài thử 1", "artists": ["Nghệ sĩ, A", "B"],
                                      "duration_ms": 12345})
         self.assertEqual([record["kind"] for record in records[49:54]],
-                         ["episode", "removed", "unavailable", "local", "track"])
+                         ["episode", "removed", "unavailable", "removed", "track"])
         self.assertEqual(records[49]["title"], "Tập thử")
         self.assertIsNone(records[49]["duration_ms"])
         self.assertIsNone(records[50]["uri"])
@@ -111,6 +112,13 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(records[0]["revision"], "revision-1")
         self.assertEqual(records[-1],
                          {"type": "error", "kind": "changed_snapshot", "retry_after": None})
+
+    async def test_reports_revision_change_when_the_final_count_also_changes(self):
+        result, records = await self.capture(metadata(1), metadata(2, "revision-2"),
+                                             [[occurrence(1)]])
+        self.assertEqual(result, 0)
+        self.assertEqual([record["type"] for record in records], ["header", "item", "error"])
+        self.assertEqual(records[-1]["kind"], "changed_snapshot")
 
     async def test_accepts_an_empty_playlist_with_matching_metadata(self):
         result, records = await self.capture(metadata(0), metadata(0), [])
@@ -197,11 +205,12 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
             (429, {"retry-after": "Wed, 01 Jan 2020 00:00:00 GMT"},
              {"type": "error", "kind": "rate_limited", "retry_after": 0}),
             (503, {}, {"type": "error", "kind": "network", "retry_after": None}),
-            (None, {}, {"type": "error", "kind": "network", "retry_after": None}),
+            (None, None, {"type": "error", "kind": "network", "retry_after": None}),
+            (None, {}, None),
             (403, {}, None),
             (404, {}, None),
         ):
             with self.subTest(status=status, headers=headers):
-                self.assertEqual(reader.http_diagnostic(Model(status_code=status,
-                                                              response=Model(headers=headers))),
+                response = None if headers is None else Model(headers=headers)
+                self.assertEqual(reader.http_diagnostic(Model(status_code=status, response=response)),
                                  expected)

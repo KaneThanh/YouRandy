@@ -110,6 +110,7 @@ def live_item(position, item):
     row = {"type": "item", "position": position, "kind": "removed",
            "uri": None, "title": None, "artists": [], "duration_ms": None}
     if item is None:
+        # SpotAPI also exposes local tracks this way, keeping the occurrence UID.
         return row
 
     uri = item.uri
@@ -118,8 +119,6 @@ def live_item(position, item):
     if isinstance(uri, str):
         if uri.startswith("spotify:episode:"):
             kind = "episode"
-        elif uri.startswith("spotify:local:"):
-            kind = "local"
         elif (uri.startswith("spotify:track:") and SPOTIFY_ID.fullmatch(uri.removeprefix("spotify:track:"))
               and isinstance(title, str) and title.strip()
               and (item.playability is None or item.playability.playable is not False)):
@@ -167,11 +166,13 @@ async def read_live(playlist_id: str, catalogue) -> int:
 
         final = await catalogue.get_playlist(playlist_id)
         final_revision, final_total = snapshot(final, playlist_id)
-        if rows != total or rows != final_total:
-            raise IncompletePlaylist("Spotify returned an incomplete or changed playlist count.")
+        if rows != total:
+            raise IncompletePlaylist("Spotify returned fewer playlist occurrences than expected.")
         if final_revision != revision:
             emit({"type": "error", "kind": "changed_snapshot", "retry_after": None})
             return 0
+        if rows != final_total:
+            raise IncompletePlaylist("Spotify returned an inconsistent final playlist count.")
         emit({"type": "end", "id": playlist_id, "revision": final_revision,
               "rows": rows, "ended": True})
         return 0
@@ -204,6 +205,9 @@ def http_diagnostic(error):
     if status == 429:
         value = error.response.headers.get("retry-after") if error.response is not None else None
         return {"type": "error", "kind": "rate_limited", "retry_after": retry_after_seconds(value)}
+    if status is None and error.response is not None:
+        # A successful response may still lack a usable JSON payload.
+        return None
     if status is None or status == 408 or 500 <= status <= 599:
         return {"type": "error", "kind": "network", "retry_after": None}
     return None

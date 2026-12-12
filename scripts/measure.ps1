@@ -9,7 +9,13 @@ $ErrorActionPreference = 'Stop'
 function Get-MachineCpuPercent([long]$Ticks, [double]$ElapsedMs, [int]$Processors) {
     100 * $Ticks / (10000 * $ElapsedMs * $Processors)
 }
-if (-not ('TreeSample' -as [type])) { Add-Type -Path (Join-Path $PSScriptRoot 'TreeSample.cs') }
+if ('TreeSample' -as [type]) {
+    if (-not [ProcessReading].GetField('PrivateWorkingSetBytes')) {
+        throw 'This session has an older process-tree sampler loaded. Restart PowerShell and run measure.ps1 again.'
+    }
+} else {
+    Add-Type -Path (Join-Path $PSScriptRoot 'TreeSample.cs')
+}
 if ($SelfTest) {
     $tree = [TreeSample]::new(1,10,4)
     $a = [ProcessReading]::new(1,0,10,100,60,50)

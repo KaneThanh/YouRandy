@@ -3,15 +3,19 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
-// Windows 11 x64 SYSTEM_PROCESS_INFORMATION prefix. The kernel fills the
-// process list in one call, including private working set and CPU times.
+// Windows 11 x64 SYSTEM_PROCESS_INFORMATION. The kernel fills the process
+// list in one call, including private commit, private working set and CPU.
 public class ProcessReading {
-    public long Pid, Parent, Born, PrivateBytes, CpuTicks;
-    public ProcessReading(long pid, long parent, long born, long bytes, long cpu) {
-        Pid=pid; Parent=parent; Born=born; PrivateBytes=bytes; CpuTicks=cpu;
+    public long Pid, Parent, Born, PrivateBytes, PrivateWorkingSetBytes, CpuTicks;
+    public ProcessReading(long pid, long parent, long born, long bytes, long workingSet, long cpu) {
+        Pid=pid; Parent=parent; Born=born; PrivateBytes=bytes;
+        PrivateWorkingSetBytes=workingSet; CpuTicks=cpu;
     }
 }
 public class TreeSample {
+    // PrivatePageCount is a byte count despite its name. See the x64 layout at
+    // https://www.geoffchappell.com/studies/windows/km/ntoskrnl/api/ex/sysinfo/process.htm
+    const int PrivatePageCountOffset=0xc8, WorkingSetPrivateSizeOffset=0x08;
     [DllImport("kernel32.dll")]
     static extern SafeProcessHandle OpenProcess(uint access, bool inherit, int pid);
     [DllImport("kernel32.dll")]
@@ -31,10 +35,11 @@ public class TreeSample {
                 if (status!=0) throw new InvalidOperationException("Process query failed: "+status);
                 var rows=new List<ProcessReading>();
                 int offset=0;
-                while (offset+96<=length) {
+                while (offset+PrivatePageCountOffset+sizeof(long)<=length) {
                     IntPtr p=IntPtr.Add(buffer,offset);
                     rows.Add(new ProcessReading(Marshal.ReadInt64(p,80),Marshal.ReadInt64(p,88),
-                        Marshal.ReadInt64(p,32),Marshal.ReadInt64(p,8),
+                        Marshal.ReadInt64(p,32),Marshal.ReadInt64(p,PrivatePageCountOffset),
+                        Marshal.ReadInt64(p,WorkingSetPrivateSizeOffset),
                         Marshal.ReadInt64(p,40)+Marshal.ReadInt64(p,48)));
                     int next=Marshal.ReadInt32(p);
                     if(next==0) break;
@@ -69,11 +74,12 @@ public class TreeSample {
                     row.Born>=parentBorn) members[row.Pid]=row.Born;
             }
         } while(previous!=members.Count);
-        long bytes=0,delta=0;
+        long bytes=0,workingSet=0,delta=0;
         var cpu=new Dictionary<long,long>();
         foreach(var member in members) {
             var row=byPid[member.Key];
             bytes+=row.PrivateBytes;
+            workingSet+=row.PrivateWorkingSetBytes;
             long born, ticks;
             if(known.TryGetValue(row.Pid,out born) && born==row.Born &&
                 lastCpu.TryGetValue(row.Pid,out ticks)) delta+=row.CpuTicks-ticks;
@@ -81,7 +87,7 @@ public class TreeSample {
             cpu[row.Pid]=row.CpuTicks;
         }
         known=members; lastCpu=cpu;
-        return new long[]{bytes,delta,members.Count};
+        return new long[]{workingSet,delta,members.Count,bytes};
     }
     public long[] Capture() {
         var oldCpu=lastCpu;

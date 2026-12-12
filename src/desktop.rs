@@ -263,7 +263,7 @@ impl PublicSpotifyImport {
         match std::fs::symlink_metadata(&runtime) {
             Ok(metadata) if metadata.is_dir() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Self::trial_runtime(environment);
+                return Self::trial_runtime(directory, environment);
             }
             _ => return Self::Disabled,
         }
@@ -299,9 +299,12 @@ impl PublicSpotifyImport {
     }
 
     #[cfg(feature = "spotify-public-trial")]
-    fn trial_runtime(directory: Option<std::ffi::OsString>) -> Self {
-        match directory.filter(|directory| !directory.is_empty()) {
-            Some(directory) => Self::Live(Self::live_reader(std::path::Path::new(&directory))),
+    fn trial_runtime(
+        executable_dir: &std::path::Path,
+        runtime: Option<std::ffi::OsString>,
+    ) -> Self {
+        match runtime.filter(|runtime| !runtime.is_empty()) {
+            Some(runtime) => Self::Live(Self::live_reader(&executable_dir.join(runtime))),
             None => Self::Disabled,
         }
     }
@@ -577,6 +580,12 @@ impl Status {
 }
 
 impl Desktop {
+    fn startup(store: Store, public_spotify: PublicSpotifyImport) -> Result<Self, StoreError> {
+        let mut desktop = Self::new(store, Recordings::default())?;
+        desktop.public_spotify = public_spotify;
+        Ok(desktop)
+    }
+
     pub fn new(store: Store, recordings: Recordings) -> Result<Self, StoreError> {
         let saved = store.resume()?;
         Ok(Self {
@@ -2564,14 +2573,12 @@ pub fn run_app() -> Result<(), AppError> {
         directory.join("yt-dlp.exe"),
         vec!["--js-runtimes".into(), format!("deno:{deno}")],
     );
-    let mut desktop = Desktop::new(Store::open_default()?, Recordings::default())?;
     #[cfg(feature = "spotify-public-trial")]
-    {
-        desktop.public_spotify = PublicSpotifyImport::startup_trial(
-            directory,
-            std::env::var_os("YOURANDY_SPOTIFY_RUNTIME"),
-        );
-    }
+    let public_spotify =
+        PublicSpotifyImport::startup_trial(directory, std::env::var_os("YOURANDY_SPOTIFY_RUNTIME"));
+    #[cfg(not(feature = "spotify-public-trial"))]
+    let public_spotify = PublicSpotifyImport::Disabled;
+    let mut desktop = Desktop::startup(Store::open_default()?, public_spotify)?;
     if let Some(path) = std::env::var_os("YOURANDY_TIMING_CSV") {
         let mut trace = File::create(path)?;
         writeln!(trace, "phase,generation_or_attempt,elapsed_ms")?;
@@ -3465,17 +3472,15 @@ mod worker_tests {
         let other = "02BBBBBBBBBBBBBBBBBBBB";
         std::fs::write(runtime.join("playlist-id.txt"), format!("{allowed}\r\n")).unwrap();
 
-        let mut desktop = Desktop::new(
+        let mut desktop = Desktop::startup(
             Store::open(&dir.path().join("runtime.sqlite3")).unwrap(),
-            Recordings::default(),
+            PublicSpotifyImport::startup_trial(dir.path(), Some("environment-runtime".into())),
         )
         .unwrap();
-        desktop.public_spotify =
-            PublicSpotifyImport::startup_trial(dir.path(), Some("environment-runtime".into()));
         let now = Instant::now();
         let effects = desktop.dispatch(
             DesktopEvent::Action(UiAction::Import(format!(
-                "https://open.spotify.com/playlist/{other}\nhttps://open.spotify.com/playlist/{allowed}\nPLnext"
+                "https://open.spotify.com/playlist/{other}\nhttps://open.spotify.com/playlist/{allowed}\n{other}"
             ))),
             now,
         );
@@ -3497,7 +3502,7 @@ mod worker_tests {
         );
         assert!(matches!(
             effects.as_slice(),
-            [DesktopEffect::Import { id: PlaylistId::YouTube(id), .. }] if id == "PLnext"
+            [DesktopEffect::Import { id: PlaylistId::YouTube(id), .. }] if id == other
         ));
     }
 
@@ -3532,19 +3537,19 @@ mod worker_tests {
     fn configured_spotify_runtime_reports_missing_and_damaged_files_on_the_import_row() {
         let dir = tempfile::tempdir().unwrap();
         let key = "01AAAAAAAAAAAAAAAAAAAA";
-        assert!(PublicSpotifyImport::trial_runtime(None)
+        assert!(PublicSpotifyImport::startup_trial(dir.path(), None)
             .reader(key)
             .is_none());
-        assert!(PublicSpotifyImport::trial_runtime(Some("".into()))
-            .reader(key)
-            .is_none());
-        let mut desktop = Desktop::new(
+        assert!(
+            PublicSpotifyImport::startup_trial(dir.path(), Some("".into()))
+                .reader(key)
+                .is_none()
+        );
+        let mut desktop = Desktop::startup(
             Store::open(&dir.path().join("runtime.sqlite3")).unwrap(),
-            Recordings::default(),
+            PublicSpotifyImport::startup_trial(dir.path(), Some(dir.path().as_os_str().into())),
         )
         .unwrap();
-        desktop.public_spotify =
-            PublicSpotifyImport::trial_runtime(Some(dir.path().as_os_str().into()));
         let now = Instant::now();
         let input = format!("https://open.spotify.com/playlist/{key}\nPLnext");
         for damaged in [false, true] {
@@ -3600,23 +3605,37 @@ mod worker_tests {
     fn native_worker_reads_two_public_spotify_ids_in_the_same_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("public.sqlite3");
-        let script = dir.path().join("spotify_playlist_reader.py");
+        let runtime = dir.path().join("offline-runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let script = runtime.join("spotify_playlist_reader.py");
+        let fault = script.with_extension("fault");
+        let waiting = script.with_extension("waiting");
         std::fs::write(
             &script,
-            r#"import json, os, sys
+            r#"import json, sys, time
+from pathlib import Path
 key, mode = sys.argv[1:]
 assert mode == '--live'
-total = 151 if key == '01AAAAAAAAAAAAAAAAAAAA' else 1
+first = key == '01AAAAAAAAAAAAAAAAAAAA'
+total = 151 if first else 2
+fault_file = Path(__file__).with_suffix('.fault')
+fault = fault_file.read_text() if fault_file.exists() else ''
 def emit(**record):
-    print(json.dumps(record))
-emit(type='header', id=key, title=key, revision='1', total=total)
+    print(json.dumps(record), flush=True)
+emit(type='header', id=key, title='Refreshed' if fault else key, revision='1', total=total)
 for position in range(1, total + 1):
-    if position == 101 and os.path.isfile(__file__ + '.fault'):
-        emit(type='error', kind='network', retry_after=None)
-        sys.exit(0)
-    emit(type='item', position=position, kind='track', uri=f'spotify:track:{position:022}',
+    if position == 101:
+        if fault in ('network', 'rate_limited'):
+            emit(type='error', kind=fault, retry_after=60 if fault == 'rate_limited' else None)
+            sys.exit(0)
+        if fault == 'cancel':
+            Path(__file__).with_suffix('.waiting').touch()
+            time.sleep(30)
+    song = (50 if position == 51 else position) if first else 151 + position
+    kind = 'unavailable' if first and position == 49 else 'track'
+    emit(type='item', position=position, kind=kind, uri=f'spotify:track:{song:022}',
          title=f'Track {position}', artists=['Artist'], duration_ms=1000)
-emit(type='end', id=key, revision='1', rows=total, ended=True)
+emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total, ended=True)
 "#,
         )
         .unwrap();
@@ -3626,31 +3645,72 @@ emit(type='end', id=key, revision='1', rows=total, ended=True)
         );
         let first = "01AAAAAAAAAAAAAAAAAAAA";
         let second = "02BBBBBBBBBBBBBBBBBBBB";
-        let mut desktop =
-            Desktop::new(Store::open(&database).unwrap(), Recordings::default()).unwrap();
-        #[cfg(feature = "spotify-public-trial")]
-        if let Some(runtime) = python
+        let public_spotify = match python
             .parent()
             .filter(|p| p.join("python312._pth").is_file())
         {
-            // Stage the pinned embedded interpreter beside the offline worker as a trial would.
-            for entry in std::fs::read_dir(runtime).unwrap() {
-                let entry = entry.unwrap();
-                let target = dir.path().join(entry.file_name());
-                if entry.file_type().unwrap().is_file() && !target.exists() {
-                    std::fs::copy(entry.path(), target).unwrap();
+            #[cfg(feature = "spotify-public-trial")]
+            Some(embedded) => {
+                for entry in std::fs::read_dir(embedded).unwrap() {
+                    let entry = entry.unwrap();
+                    let target = runtime.join(entry.file_name());
+                    if entry.file_type().unwrap().is_file() && !target.exists() {
+                        std::fs::copy(entry.path(), target).unwrap();
+                    }
                 }
+                PublicSpotifyImport::startup_trial(dir.path(), Some("offline-runtime".into()))
             }
-            desktop.public_spotify =
-                PublicSpotifyImport::trial_runtime(Some(dir.path().as_os_str().into()));
-        }
-        if matches!(desktop.public_spotify, PublicSpotifyImport::Disabled) {
-            desktop.public_spotify = PublicSpotifyImport::Live(SpotifyPublicReader::live(
+            _ => PublicSpotifyImport::Live(SpotifyPublicReader::live(
                 python,
                 script,
                 Duration::from_secs(5),
-            ));
-        }
+            )),
+        };
+        let mut store = Store::open(&database).unwrap();
+        let playlist = PlaylistId::YouTube("PLplaying".into());
+        let video = VideoId("AAAAAAAAAAA".into());
+        let track = TrackId::YouTube(video.clone());
+        store
+            .save_listing(&Listing {
+                id: playlist.clone(),
+                title: "Playing playlist".into(),
+                tracks: vec![Track {
+                    id: track.clone(),
+                    title: "Playing track".into(),
+                    artists: Vec::new(),
+                    duration_ms: None,
+                }],
+                unavailable: 0,
+                duplicates: 0,
+            })
+            .unwrap();
+        store.replace_session(&[playlist], &[track], 0).unwrap();
+        let mut desktop = Desktop::startup(store, public_spotify).unwrap();
+        let now = Instant::now();
+        desktop.streams.insert(
+            desktop.stream_key(video, false),
+            now,
+            Ok(ResolvedStream {
+                url: "https://example.test/audio".into(),
+                headers: Default::default(),
+                format_id: "fixture".into(),
+            }),
+            &[],
+        );
+        let generation = desktop
+            .dispatch(DesktopEvent::Action(UiAction::Resume), now)
+            .into_iter()
+            .find_map(|effect| match effect {
+                DesktopEffect::Load { generation, .. } => Some(generation),
+                _ => None,
+            })
+            .expect("resume uses the cached fixture stream");
+        desktop.dispatch(
+            DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+            now,
+        );
+        assert!(desktop.view().playing);
+        let playing = desktop.snapshot().unwrap().clone();
         let host = WindowsHost::new().unwrap();
         let (messages, receiver) = mpsc::channel();
         let mut app = NativeApp {
@@ -3672,60 +3732,116 @@ emit(type='end', id=key, revision='1', rows=total, ended=True)
             published: None,
             deadline: None,
         };
-        app.handle(DesktopEvent::Action(UiAction::Import(format!(
-            "https://open.spotify.com/playlist/{first}?si=shared\nhttps://open.spotify.com/intl-th/playlist/{second}"
-        ))))
-        .unwrap();
-        while app.desktop.importing.is_some() {
-            let NativeMessage::Desktop(event) =
-                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
-            else {
-                continue;
-            };
-            app.handle(event).unwrap();
-        }
+        let action =
+            |app: &mut NativeApp<'_>, action| app.handle(DesktopEvent::Action(action)).unwrap();
+        let drain_imports = |app: &mut NativeApp<'_>| {
+            while app.desktop.importing.is_some() {
+                let NativeMessage::Desktop(event) =
+                    receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+                else {
+                    continue;
+                };
+                app.handle(event).unwrap();
+            }
+        };
+        action(&mut app, UiAction::Import(format!(
+            "https://open.spotify.com/playlist/{first}\nhttps://open.spotify.com/intl-th/playlist/{second}?si=shared"
+        )));
+        drain_imports(&mut app);
         let view = app.desktop.view();
-        assert_eq!(view.playlist_rows[1].count, Some(151));
-        assert_eq!(view.playlist_rows[2].count, Some(1));
-
-        std::fs::write(dir.path().join("spotify_playlist_reader.py.fault"), "").unwrap();
-        app.handle(DesktopEvent::Action(UiAction::Import(format!(
-            "https://open.spotify.com/playlist/{first}"
-        ))))
-        .unwrap();
-        while app.desktop.importing.is_some() {
-            let NativeMessage::Desktop(event) =
-                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
-            else {
-                continue;
-            };
-            app.handle(event).unwrap();
-        }
-        let view = app.desktop.view();
-        assert!(
-            matches!(&view.playlist_rows[1].state, PlaylistState::Failed(message)
-            if message.contains("connection"))
+        assert_eq!(view.playlist_rows[1].count, Some(149));
+        assert_eq!(
+            view.playlist_rows[1].state,
+            PlaylistState::Ready { unavailable: 1 }
         );
-        assert!(view.playlist_rows[1].selected);
+        assert_eq!(view.playlist_rows[2].count, Some(2));
+
+        let first_id = PlaylistId::SpotifyPublic(first.into());
+        let second_id = PlaylistId::SpotifyPublic(second.into());
+        let expected = |positions: std::ops::RangeInclusive<u32>| {
+            positions
+                .filter(|position| !matches!(position, 49 | 51))
+                .map(|position| TrackId::Spotify(format!("{position:022}")))
+                .collect::<Vec<_>>()
+        };
+        let check_saved = |app: &NativeApp<'_>| {
+            let store = Store::open(&database).unwrap();
+            for (id, positions) in [(&first_id, 1..=151), (&second_id, 152..=153)] {
+                let stored = store.weighted_tracks(&[id.clone()]).unwrap();
+                assert_eq!(
+                    stored.into_iter().map(|track| track.id).collect::<Vec<_>>(),
+                    expected(positions)
+                );
+            }
+            assert!(store
+                .playlist_history()
+                .unwrap()
+                .iter()
+                .any(|link| link.id == first_id
+                    && link.details.as_ref() == Some(&(first.into(), 151))));
+            assert_eq!(app.desktop.snapshot(), Some(&playing));
+            assert!(app.desktop.view().playing);
+        };
+
+        let refresh = || UiAction::Import(format!("https://open.spotify.com/playlist/{first}"));
+        for (fault_kind, message) in [("network", "connection"), ("changed", "changed")] {
+            std::fs::write(&fault, fault_kind).unwrap();
+            action(&mut app, refresh());
+            drain_imports(&mut app);
+            let view = app.desktop.view();
+            assert!(
+                matches!(&view.playlist_rows[1].state, PlaylistState::Failed(error) if error.contains(message))
+            );
+            assert!(view.playlist_rows[1].selected);
+            check_saved(&app);
+        }
+
+        std::fs::write(&fault, "cancel").unwrap();
+        action(&mut app, UiAction::RetryImport(1));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !waiting.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "worker did not reach its second page"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        action(&mut app, UiAction::CancelImport(1));
+        assert_eq!(
+            app.desktop.view().playlist_rows[1].state,
+            PlaylistState::Cancelled
+        );
+        check_saved(&app);
+        std::fs::remove_file(&fault).unwrap();
+        action(&mut app, UiAction::RetryImport(1));
+        drain_imports(&mut app);
+        assert_eq!(app.desktop.view().playlist_rows[1].count, Some(149));
+
+        std::fs::write(&fault, "rate_limited").unwrap();
+        action(&mut app, refresh());
+        drain_imports(&mut app);
+        assert!(
+            matches!(&app.desktop.view().playlist_rows[1].state, PlaylistState::Failed(error)
+            if error.contains("60 seconds"))
+        );
+        action(&mut app, UiAction::RetryImport(1));
+        assert!(app.desktop.importing.is_none());
+        assert!(matches!(
+            app.desktop.playlists[1].state,
+            ImportState::Queued
+        ));
+        check_saved(&app);
         app.shutdown_workers();
         drop(app);
 
         let store = Store::open(&database).unwrap();
-        let first_id = PlaylistId::SpotifyPublic(first.into());
-        let tracks = store.weighted_tracks(&[first_id.clone()]).unwrap();
-        assert_eq!(
-            tracks.into_iter().map(|track| track.id).collect::<Vec<_>>(),
-            (1..=151)
-                .map(|position| TrackId::Spotify(format!("{position:022}")))
-                .collect::<Vec<_>>()
-        );
         let mut reopened = Desktop::new(store, Recordings::default()).unwrap();
         assert!(matches!(
             reopened.dispatch(DesktopEvent::Action(UiAction::RecallLinks), Instant::now()).as_slice(),
             [DesktopEffect::ShowSavedLinks(links)] if links.iter().any(|link|
                 link.id == first_id && link.details == Some((first.into(), 151)))
-                && links.iter().any(|link| link.id == PlaylistId::SpotifyPublic(second.into())
-                    && link.details == Some((second.into(), 1)))
+                && links.iter().any(|link| link.id == second_id
+                    && link.details == Some((second.into(), 2)))
         ));
     }
 

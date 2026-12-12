@@ -4,13 +4,22 @@ param(
     [string]$Programs = [Environment]::GetFolderPath('Programs'),
     [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory'),
     [string[]]$SpotifyTrialPlaylistId,
-    [string]$SpotifyTrialInputDir
+    [string]$SpotifyTrialInputDir,
+    [string]$SpotifyPublicInputDir
 )
 # Refresh the always-latest development build in one fixed folder.
 # Versioned releases are packaged separately with package.ps1.
 $ErrorActionPreference = 'Stop'
 $spotifyTrial = $PSBoundParameters.ContainsKey('SpotifyTrialPlaylistId')
-if ($spotifyTrial -ne $PSBoundParameters.ContainsKey('SpotifyTrialInputDir') -or
+$spotifyTrialInput = $PSBoundParameters.ContainsKey('SpotifyTrialInputDir')
+$spotifyPublic = $PSBoundParameters.ContainsKey('SpotifyPublicInputDir')
+if ($spotifyPublic -and ($spotifyTrial -or $spotifyTrialInput)) {
+    throw 'Use -SpotifyPublicInputDir separately from the Spotify trial options.'
+}
+if ($spotifyPublic -and [string]::IsNullOrWhiteSpace($SpotifyPublicInputDir)) {
+    throw 'Supply a directory for -SpotifyPublicInputDir.'
+}
+if ($spotifyTrial -ne $spotifyTrialInput -or
     ($spotifyTrial -and [string]::IsNullOrWhiteSpace($SpotifyTrialInputDir))) {
     throw 'Supply -SpotifyTrialPlaylistId and -SpotifyTrialInputDir together.'
 }
@@ -43,8 +52,10 @@ New-Item -ItemType Directory -Force -Path $parent | Out-Null
 $suffix = [guid]::NewGuid().ToString('N')
 $staged = "$targetPath.new-$suffix"
 $old = "$targetPath.old-$suffix"
+$packageArgs = @{ RuntimeDir = $RuntimeDir; OutDir = $staged; SpotifyTrialBuild = $spotifyTrial }
+if ($spotifyPublic) { $packageArgs.SpotifyPublicInputDir = $SpotifyPublicInputDir }
 try {
-    & (Join-Path $PSScriptRoot 'package.ps1') -RuntimeDir $RuntimeDir -OutDir $staged -SpotifyTrialBuild:$spotifyTrial
+    & (Join-Path $PSScriptRoot 'package.ps1') @packageArgs
     if (!(Test-Path -LiteralPath (Join-Path $staged 'yourandy.exe'))) { throw 'Packaging did not produce yourandy.exe' }
     if ($spotifyTrial) {
         $trialRuntime = Join-Path $staged 'spotify-trial'

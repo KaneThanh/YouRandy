@@ -186,7 +186,7 @@ impl ImportFailure {
                 ..error.to_string().into()
             },
             SpotifyError::PublicReaderUnavailable => {
-                "Check the Spotify reader runtime in spotify-trial or YOURANDY_SPOTIFY_RUNTIME, then retry."
+                "Check the Spotify reader runtime in spotify-public, spotify-trial, or YOURANDY_SPOTIFY_RUNTIME, then retry."
                     .to_owned()
                     .into()
             }
@@ -254,8 +254,7 @@ enum PublicSpotifyImport {
     },
     #[cfg(any(test, feature = "spotify-public-trial"))]
     Live(SpotifyPublicReader),
-    /// Local cross-service integration tests use the real extractor path with fake inputs.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "spotify-public-trial"))]
     Playback(SpotifyPublicReader),
 }
 
@@ -266,6 +265,10 @@ impl PublicSpotifyImport {
         match std::fs::symlink_metadata(&runtime) {
             Ok(metadata) if metadata.is_dir() => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let public_runtime = directory.join("spotify-public");
+                if public_runtime.is_dir() {
+                    return Self::Playback(Self::live_reader(&public_runtime));
+                }
                 return Self::trial_runtime(directory, environment);
             }
             _ => return Self::Disabled,
@@ -295,9 +298,7 @@ impl PublicSpotifyImport {
                 Some(reader)
             }
             #[cfg(any(test, feature = "spotify-public-trial"))]
-            Self::Live(reader) => Some(reader),
-            #[cfg(test)]
-            Self::Playback(reader) => Some(reader),
+            Self::Live(reader) | Self::Playback(reader) => Some(reader),
             _ => None,
         }
     }
@@ -586,7 +587,7 @@ impl Status {
 impl Desktop {
     fn startup(store: Store, public_spotify: PublicSpotifyImport) -> Result<Self, StoreError> {
         let recordings = match public_spotify {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "spotify-public-trial"))]
             PublicSpotifyImport::Playback(_) => Recordings::with_public_extractor(),
             _ => Recordings::default(),
         };
@@ -3521,6 +3522,7 @@ mod worker_tests {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("spotify-trial");
         std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(dir.path().join("spotify-public")).unwrap();
         let allowed = [
             "01AAAAAAAAAAAAAAAAAAAA",
             "02BBBBBBBBBBBBBBBBBBBB",
@@ -3567,13 +3569,15 @@ mod worker_tests {
 
     #[test]
     #[cfg(feature = "spotify-public-trial")]
-    fn malformed_installed_spotify_trial_suppresses_the_environment_fallback() {
+    fn malformed_installed_spotify_trial_suppresses_other_modes() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = dir.path().join("spotify-trial");
         let key = "01AAAAAAAAAAAAAAAAAAAA";
         let startup =
             || PublicSpotifyImport::startup_trial(dir.path(), Some("environment-runtime".into()));
-        assert!(startup().reader(key).is_some());
+        assert!(matches!(startup(), PublicSpotifyImport::Live(_)));
+        std::fs::create_dir(dir.path().join("spotify-public")).unwrap();
+        assert!(matches!(startup(), PublicSpotifyImport::Playback(_)));
 
         std::fs::write(&runtime, "").unwrap();
         assert!(startup().reader(key).is_none());
@@ -3711,7 +3715,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
         .unwrap();
         let first = "01AAAAAAAAAAAAAAAAAAAA";
         let second = "02BBBBBBBBBBBBBBBBBBBB";
-        let public_spotify = offline_spotify_startup(dir.path());
+        let public_spotify = offline_spotify_startup(dir.path(), "offline-runtime");
         let mut store = Store::open(&database).unwrap();
         let playlist = PlaylistId::YouTube("PLplaying".into());
         let video = VideoId("AAAAAAAAAAA".into());
@@ -3892,8 +3896,11 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
         ));
     }
 
-    fn offline_spotify_startup(directory: &std::path::Path) -> PublicSpotifyImport {
-        let runtime = directory.join("offline-runtime");
+    fn offline_spotify_startup(
+        directory: &std::path::Path,
+        runtime_name: &str,
+    ) -> PublicSpotifyImport {
+        let runtime = directory.join(runtime_name);
         let python = std::env::var_os("YOURANDY_TEST_PYTHON").map_or_else(
             || std::path::PathBuf::from("python.exe"),
             std::path::PathBuf::from,
@@ -3910,13 +3917,23 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
                     std::fs::copy(entry.path(), target).unwrap();
                 }
             }
-            return PublicSpotifyImport::startup_trial(directory, Some("offline-runtime".into()));
+            return PublicSpotifyImport::startup_trial(directory, Some(runtime_name.into()));
         }
-        PublicSpotifyImport::Live(SpotifyPublicReader::live(
+        let worker = SpotifyPublicReader::live(
             python,
             runtime.join("spotify_playlist_reader.py"),
             Duration::from_secs(5),
-        ))
+        );
+        if runtime_name == "spotify-public" {
+            #[cfg(feature = "spotify-public-trial")]
+            assert!(matches!(
+                PublicSpotifyImport::startup_trial(directory, None),
+                PublicSpotifyImport::Playback(_)
+            ));
+            PublicSpotifyImport::Playback(worker)
+        } else {
+            PublicSpotifyImport::Live(worker)
+        }
     }
 
     #[test]
@@ -3999,7 +4016,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
 
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("recordings.sqlite3");
-        let runtime = dir.path().join("offline-runtime");
+        let runtime = dir.path().join("spotify-public");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::write(
             runtime.join("spotify_playlist_reader.py"),
@@ -4007,8 +4024,8 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
 key, mode = sys.argv[1:]
 assert mode == '--live'
 songs = {
-    '01AAAAAAAAAAAAAAAAAAAA': [(1, 'First Song')],
-    '02BBBBBBBBBBBBBBBBBBBB': [(2, 'Next Song'), (3, 'Removed Song')]
+    '4gQ2gCA3cLpJB7numF0stD': [(1, 'First Song')],
+    '3AcK9G6kMd3Tb0A5bZ0Q1m': [(2, 'Next Song'), (3, 'Removed Song')]
         + [(song, f'Track {song}') for song in range(4, 3001)],
 }[key]
 def emit(**record):
@@ -4021,11 +4038,9 @@ emit(type='end', id=key, revision='1', rows=len(songs), ended=True)
 "#,
         )
         .unwrap();
-        let PublicSpotifyImport::Live(reader) = offline_spotify_startup(dir.path()) else {
-            panic!("expected a general playlist reader");
-        };
-        let first = "01AAAAAAAAAAAAAAAAAAAA";
-        let second = "02BBBBBBBBBBBBBBBBBBBB";
+        let public_spotify = offline_spotify_startup(dir.path(), "spotify-public");
+        let first = "4gQ2gCA3cLpJB7numF0stD";
+        let second = "3AcK9G6kMd3Tb0A5bZ0Q1m";
         let tracks: Vec<_> = (1..=3_000)
             .map(|song| TrackId::Spotify(format!("{song:022}")))
             .collect();
@@ -4098,11 +4113,8 @@ switch ($args[-1]) {
                 script.to_str().unwrap().to_owned(),
             ],
         );
-        let desktop = Desktop::startup(
-            Store::open(&database).unwrap(),
-            PublicSpotifyImport::Playback(reader),
-        )
-        .unwrap();
+        let desktop = Desktop::startup(Store::open(&database).unwrap(), public_spotify).unwrap();
+        assert!(desktop.recordings.uses_public_extractor());
         let host = WindowsHost::new().unwrap();
         let (messages, receiver) = mpsc::channel();
         let mut app = NativeApp {

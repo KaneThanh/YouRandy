@@ -254,6 +254,9 @@ enum PublicSpotifyImport {
     },
     #[cfg(any(test, feature = "spotify-public-trial"))]
     Live(SpotifyPublicReader),
+    /// Local cross-service integration tests use the real extractor path with fake inputs.
+    #[cfg(test)]
+    Playback(SpotifyPublicReader),
 }
 
 impl PublicSpotifyImport {
@@ -294,6 +297,8 @@ impl PublicSpotifyImport {
             Self::OnlyPlaylist { id, reader } if id == playlist_id => Some(reader),
             #[cfg(any(test, feature = "spotify-public-trial"))]
             Self::Live(reader) => Some(reader),
+            #[cfg(test)]
+            Self::Playback(reader) => Some(reader),
             _ => None,
         }
     }
@@ -581,7 +586,12 @@ impl Status {
 
 impl Desktop {
     fn startup(store: Store, public_spotify: PublicSpotifyImport) -> Result<Self, StoreError> {
-        let mut desktop = Self::new(store, Recordings::default())?;
+        let recordings = match public_spotify {
+            #[cfg(test)]
+            PublicSpotifyImport::Playback(_) => Recordings::with_public_extractor(),
+            _ => Recordings::default(),
+        };
+        let mut desktop = Self::new(store, recordings)?;
         desktop.public_spotify = public_spotify;
         Ok(desktop)
     }
@@ -3639,33 +3649,9 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
 "#,
         )
         .unwrap();
-        let python = std::env::var_os("YOURANDY_TEST_PYTHON").map_or_else(
-            || std::path::PathBuf::from("python.exe"),
-            std::path::PathBuf::from,
-        );
         let first = "01AAAAAAAAAAAAAAAAAAAA";
         let second = "02BBBBBBBBBBBBBBBBBBBB";
-        let public_spotify = match python
-            .parent()
-            .filter(|p| p.join("python312._pth").is_file())
-        {
-            #[cfg(feature = "spotify-public-trial")]
-            Some(embedded) => {
-                for entry in std::fs::read_dir(embedded).unwrap() {
-                    let entry = entry.unwrap();
-                    let target = runtime.join(entry.file_name());
-                    if entry.file_type().unwrap().is_file() && !target.exists() {
-                        std::fs::copy(entry.path(), target).unwrap();
-                    }
-                }
-                PublicSpotifyImport::startup_trial(dir.path(), Some("offline-runtime".into()))
-            }
-            _ => PublicSpotifyImport::Live(SpotifyPublicReader::live(
-                python,
-                script,
-                Duration::from_secs(5),
-            )),
-        };
+        let public_spotify = offline_spotify_startup(dir.path());
         let mut store = Store::open(&database).unwrap();
         let playlist = PlaylistId::YouTube("PLplaying".into());
         let video = VideoId("AAAAAAAAAAA".into());
@@ -3686,6 +3672,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             .unwrap();
         store.replace_session(&[playlist], &[track], 0).unwrap();
         let mut desktop = Desktop::startup(store, public_spotify).unwrap();
+        assert!(!desktop.recordings.uses_public_extractor());
         let now = Instant::now();
         desktop.streams.insert(
             desktop.stream_key(video, false),
@@ -3845,6 +3832,33 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
         ));
     }
 
+    fn offline_spotify_startup(directory: &std::path::Path) -> PublicSpotifyImport {
+        let runtime = directory.join("offline-runtime");
+        let python = std::env::var_os("YOURANDY_TEST_PYTHON").map_or_else(
+            || std::path::PathBuf::from("python.exe"),
+            std::path::PathBuf::from,
+        );
+        #[cfg(feature = "spotify-public-trial")]
+        if let Some(embedded) = python
+            .parent()
+            .filter(|p| p.join("python312._pth").is_file())
+        {
+            for entry in std::fs::read_dir(embedded).unwrap() {
+                let entry = entry.unwrap();
+                let target = runtime.join(entry.file_name());
+                if entry.file_type().unwrap().is_file() && !target.exists() {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+            return PublicSpotifyImport::startup_trial(directory, Some("offline-runtime".into()));
+        }
+        PublicSpotifyImport::Live(SpotifyPublicReader::live(
+            python,
+            runtime.join("spotify_playlist_reader.py"),
+            Duration::from_secs(5),
+        ))
+    }
+
     #[test]
     fn native_worker_reads_only_the_configured_public_spotify_fixture() {
         let dir = tempfile::tempdir().unwrap();
@@ -3920,10 +3934,41 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
     }
 
     #[test]
-    fn native_public_recording_uses_extractor_for_play_and_preload() {
+    fn native_spotify_playback_startup_imports_two_playlists_for_play_and_shuffle() {
         use std::io::{BufRead, BufReader};
 
         let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("recordings.sqlite3");
+        let runtime = dir.path().join("offline-runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(
+            runtime.join("spotify_playlist_reader.py"),
+            r#"import json, sys
+key, mode = sys.argv[1:]
+assert mode == '--live'
+songs = {
+    '01AAAAAAAAAAAAAAAAAAAA': [(1, 'First Song')],
+    '02BBBBBBBBBBBBBBBBBBBB': [(2, 'Next Song'), (3, 'Removed Song')]
+        + [(song, f'Track {song}') for song in range(4, 3001)],
+}[key]
+def emit(**record):
+    print(json.dumps(record), flush=True)
+emit(type='header', id=key, title=key, revision='1', total=len(songs))
+for position, (song, title) in enumerate(songs, 1):
+    emit(type='item', position=position, kind='track', uri=f'spotify:track:{song:022}',
+         title=title, artists=['Fixture Artist'], duration_ms=210000)
+emit(type='end', id=key, revision='1', rows=len(songs), ended=True)
+"#,
+        )
+        .unwrap();
+        let PublicSpotifyImport::Live(reader) = offline_spotify_startup(dir.path()) else {
+            panic!("expected a general playlist reader");
+        };
+        let first = "01AAAAAAAAAAAAAAAAAAAA";
+        let second = "02BBBBBBBBBBBBBBBBBBBB";
+        let tracks: Vec<_> = (1..=3_000)
+            .map(|song| TrackId::Spotify(format!("{song:022}")))
+            .collect();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let media_url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -3993,38 +4038,11 @@ switch ($args[-1]) {
                 script.to_str().unwrap().to_owned(),
             ],
         );
-        let mut store = Store::open(&dir.path().join("recordings.sqlite3")).unwrap();
-        let tracks = ["First Song", "Next Song", "Removed Song"].map(|title| Track {
-            id: TrackId::Spotify(title.into()),
-            title: title.into(),
-            artists: vec!["Fixture Artist".into()],
-            duration_ms: Some(210_000),
-        });
-        let playlist = store
-            .save_public_spotify_listing(&Listing {
-                id: PlaylistId::SpotifyPublic("01AAAAAAAAAAAAAAAAAAAA".into()),
-                title: "Public playlist".into(),
-                tracks: tracks.to_vec(),
-                unavailable: 0,
-                duplicates: 0,
-            })
-            .unwrap();
-        let mut desktop = Desktop::new(store, Recordings::with_public_extractor()).unwrap();
-        desktop.playlists.push(PlaylistRow {
-            id: Some(playlist),
-            label: "Public playlist".into(),
-            selected: true,
-            has_listing: true,
-            state: ImportState::Ready {
-                available: tracks.len(),
-                unavailable: 0,
-            },
-        });
-        desktop.refresh_selection(Instant::now(), &mut Vec::new());
-        assert!(matches!(
-            Recordings::default().lookup_scoped(&tracks[0].id, true, &desktop.store.borrow()),
-            Err(Failure::Unavailable(message)) if message.contains("unavailable in this build")
-        ));
+        let desktop = Desktop::startup(
+            Store::open(&database).unwrap(),
+            PublicSpotifyImport::Playback(reader),
+        )
+        .unwrap();
         let host = WindowsHost::new().unwrap();
         let (messages, receiver) = mpsc::channel();
         let mut app = NativeApp {
@@ -4046,9 +4064,34 @@ switch ($args[-1]) {
             published: None,
             deadline: None,
         };
+        app.handle(DesktopEvent::Action(UiAction::Import(format!(
+            "https://open.spotify.com/playlist/{first}\nhttps://open.spotify.com/intl-th/playlist/{second}?si=shared"
+        ))))
+        .unwrap();
+        while app.desktop.importing.is_some() {
+            let NativeMessage::Desktop(event) =
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                continue;
+            };
+            app.handle(event).unwrap();
+        }
+        assert_eq!(app.desktop.view().playlist_rows[1].count, Some(1));
+        assert_eq!(app.desktop.view().playlist_rows[2].count, Some(2_999));
+        assert!(app.fetch.is_none() && app.playback.is_none());
+        assert!(Store::open(&database).unwrap().resume().unwrap().is_none());
         app.handle(DesktopEvent::Action(UiAction::PlayInOrder))
             .unwrap();
-        let mut loads = 0;
+        let saved = Store::open(&database).unwrap().resume().unwrap().unwrap();
+        let playlists = [first, second].map(|id| PlaylistId::SpotifyPublic(id.into()));
+        assert_eq!(saved.playlists, playlists);
+        assert!(saved.entries.iter().all(|entry| entry.spotify_public));
+        assert!(saved.entries.iter().map(|entry| &entry.id).eq(&tracks));
+        assert_eq!(
+            app.desktop.recording_job.as_ref().map(|job| &job.track.id),
+            Some(&tracks[0])
+        );
+        let mut loads = Vec::new();
         loop {
             let NativeMessage::Desktop(event) =
                 receiver.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -4070,11 +4113,19 @@ switch ($args[-1]) {
                 }
                 // Check the player handoff without opening any fixture URL.
                 let effects = app.desktop.dispatch(event, Instant::now());
-                if effects.iter().any(|effect| {
-                    matches!(effect, DesktopEffect::Load { stream, .. }
-                        if stream.format_id == "251" && stream.url == format!("{media_url}/a"))
-                }) {
-                    loads += 1;
+                for effect in effects {
+                    if let DesktopEffect::Load {
+                        generation,
+                        stream,
+                        offset_ms,
+                        ..
+                    } = effect
+                    {
+                        assert_eq!(stream.format_id, "251");
+                        assert_eq!(stream.url, format!("{media_url}/a"));
+                        assert_eq!(offset_ms, 0);
+                        loads.push(generation);
+                    }
                 }
                 if removed {
                     assert!(
@@ -4088,7 +4139,7 @@ switch ($args[-1]) {
                 app.handle(event).unwrap();
             }
         }
-        assert_eq!(loads, 1);
+        assert_eq!(loads.len(), 1);
         assert!(app.desktop.streams.is_fresh(
             &StreamKey {
                 video: VideoId("BBBBBBBBBBB".into()),
@@ -4115,11 +4166,30 @@ switch ($args[-1]) {
                 app.desktop
                     .store
                     .borrow()
-                    .recording_match(crate::store::RecordingScope::Public, &track.id,)
+                    .recording_match(crate::store::RecordingScope::Public, track)
                     .unwrap(),
                 Some(crate::store::StoredMatch::Automatic(VideoId(id.into())))
             );
         }
+        app.desktop.dispatch(
+            DesktopEvent::Player(PlayerEvent::PlaybackRestarted {
+                generation: loads[0],
+            }),
+            Instant::now(),
+        );
+        app.handle(DesktopEvent::Action(UiAction::AddOpening(1)))
+            .unwrap();
+        let effects = app
+            .desktop
+            .dispatch(DesktopEvent::Action(UiAction::Shuffle), Instant::now());
+        assert!(effects.iter().any(|effect| matches!(effect,
+            DesktopEffect::Load { stream, offset_ms: 0, .. }
+                if stream.format_id == "251" && stream.url == format!("{media_url}/b"))));
+        let saved = Store::open(&database).unwrap().resume().unwrap().unwrap();
+        assert_eq!(saved.playlists, playlists);
+        assert_eq!(saved.entries.len(), tracks.len());
+        assert_eq!(saved.entries[0].id, tracks[1]);
+        assert!(saved.entries[0].pinned && saved.entries[0].spotify_public);
         app.shutdown_workers();
     }
 

@@ -3,7 +3,7 @@ param(
     [string]$Target = 'D:\Apps\YouRandy',
     [string]$Programs = [Environment]::GetFolderPath('Programs'),
     [string]$Desktop = [Environment]::GetFolderPath('DesktopDirectory'),
-    [string]$SpotifyTrialPlaylistId,
+    [string[]]$SpotifyTrialPlaylistId,
     [string]$SpotifyTrialInputDir
 )
 # Refresh the always-latest development build in one fixed folder.
@@ -14,8 +14,15 @@ if ($spotifyTrial -ne $PSBoundParameters.ContainsKey('SpotifyTrialInputDir') -or
     ($spotifyTrial -and [string]::IsNullOrWhiteSpace($SpotifyTrialInputDir))) {
     throw 'Supply -SpotifyTrialPlaylistId and -SpotifyTrialInputDir together.'
 }
-if ($spotifyTrial -and $SpotifyTrialPlaylistId -cnotmatch '\A[A-Za-z0-9]{22}\z') {
-    throw 'Spotify trial playlist ID must contain exactly 22 ASCII letters or digits.'
+if ($spotifyTrial) {
+    if ($SpotifyTrialPlaylistId.Count -lt 1 -or $SpotifyTrialPlaylistId.Count -gt 3) {
+        throw 'Supply one to three Spotify trial playlist IDs.'
+    }
+    foreach ($id in $SpotifyTrialPlaylistId) {
+        if ($id -cnotmatch '\A[A-Za-z0-9]{22}\z') {
+            throw 'Each Spotify trial playlist ID must contain exactly 22 ASCII letters or digits.'
+        }
+    }
 }
 $targetPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Target).TrimEnd('\')
 

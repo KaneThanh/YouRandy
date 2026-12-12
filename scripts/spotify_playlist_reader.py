@@ -120,14 +120,18 @@ def live_item(position, item):
         if uri.startswith("spotify:episode:"):
             kind = "episode"
         elif (uri.startswith("spotify:track:") and SPOTIFY_ID.fullmatch(uri.removeprefix("spotify:track:"))
-              and isinstance(title, str) and title.strip()
-              and (item.playability is None or item.playability.playable is not False)):
-            kind = "track"
-            if item.artists is not None:
-                row["artists"] = [artist.profile.name for artist in item.artists.items
-                                  if artist.profile is not None
-                                  and isinstance(artist.profile.name, str)
-                                  and artist.profile.name.strip()]
+              and isinstance(title, str) and title.strip()):
+            artists = []
+            artist_items = getattr(item.artists, "items", None)
+            if isinstance(artist_items, list):
+                for artist in artist_items:
+                    name = getattr(getattr(artist, "profile", None), "name", None)
+                    if isinstance(name, str) and name.strip():
+                        artists.append(name)
+            # Spotify playback restrictions do not prevent a YouTube match.
+            if artists or item.playability is None or item.playability.playable is not False:
+                kind = "track"
+                row["artists"] = artists
 
     duration_ms = item.duration.total_milliseconds if item.duration is not None else None
     row.update(kind=kind, uri=uri if isinstance(uri, str) else None,

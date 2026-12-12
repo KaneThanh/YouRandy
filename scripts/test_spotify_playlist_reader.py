@@ -86,6 +86,7 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
         # The pinned SpotAPI decoder keeps the UID but drops local item payloads.
         rows[51].item = None
         rows[52].item.duration = None
+        rows[52].item.playability.playable = False
         result, records = await self.capture(metadata(), metadata(), [rows[:100], rows[100:]])
         self.assertEqual(result, 0)
         self.assertEqual(records[0], {"type": "header", "id": PLAYLIST, "title": "Danh sách thử",
@@ -96,14 +97,31 @@ class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
                                      "title": "Bài thử 1", "artists": ["Nghệ sĩ, A", "B"],
                                      "duration_ms": 12345})
         self.assertEqual([record["kind"] for record in records[49:54]],
-                         ["episode", "removed", "unavailable", "removed", "track"])
+                         ["episode", "removed", "track", "removed", "track"])
         self.assertEqual(records[49]["title"], "Tập thử")
         self.assertIsNone(records[49]["duration_ms"])
         self.assertIsNone(records[50]["uri"])
+        self.assertEqual(records[51]["artists"], records[1]["artists"])
+        self.assertEqual(records[51]["duration_ms"], 12345)
         self.assertIsNone(records[53]["duration_ms"])
         self.assertEqual(records[100]["uri"], records[101]["uri"])
         self.assertEqual(records[-1], {"type": "end", "id": PLAYLIST, "revision": "revision-1",
                                        "rows": 151, "ended": True})
+
+    def test_unplayable_track_requires_usable_metadata(self):
+        for fields in (
+            {"uri": "spotify:local:Artist:Album:Track:12"},
+            {"uri": "spotify:track:invalid"},
+            {"name": "  "},
+            {"artists": None},
+            {"artists": Model(items=7)},
+            {"artists": Model(items=[Model(profile=None), Model(profile=Model(name=" "))])},
+        ):
+            with self.subTest(fields=fields):
+                item = occurrence(1).item
+                item.playability.playable = False
+                item.__dict__.update(fields)
+                self.assertEqual(reader.live_item(1, item)["kind"], "unavailable")
 
     async def test_rejects_a_same_length_edit_with_a_terminal_error(self):
         result, records = await self.capture(metadata(1), metadata(1, "revision-2"),

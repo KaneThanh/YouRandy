@@ -298,6 +298,40 @@ impl Recordings {
             .map_err(local_error)
     }
 
+    pub(crate) fn items(
+        &self,
+        public: bool,
+        store: &Store,
+    ) -> Result<Vec<crate::store::RecordingItem>, Failure> {
+        match self.enabled_scope(public, store)? {
+            Some(scope) => store.recording_items(scope).map_err(local_error),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn dismiss(
+        &self,
+        track: &TrackId,
+        public: bool,
+        store: &mut Store,
+    ) -> Result<(), Failure> {
+        let scope = self.scope(track, public, store)?;
+        store.dismiss_review(scope, track).map_err(local_error)
+    }
+
+    pub(crate) fn forget(
+        &self,
+        track: &TrackId,
+        public: bool,
+        video: &VideoId,
+        store: &mut Store,
+    ) -> Result<bool, Failure> {
+        let scope = self.scope(track, public, store)?;
+        store
+            .forget_recording(scope, track, video)
+            .map_err(local_error)
+    }
+
     pub fn review_keys(&self, store: &Store) -> Result<Vec<TrackId>, Failure> {
         self.review_keys_scoped(false, store)
     }
@@ -373,7 +407,7 @@ fn local_error(error: StoreError) -> Failure {
 }
 
 fn needs_review() -> Failure {
-    Failure::Unavailable("Choose a recording for this Spotify track".into())
+    Failure::NeedsRecording("Choose a recording for this Spotify track".into())
 }
 
 /// Accept a YouTube video ID or a video link. No media is fetched at confirmation.

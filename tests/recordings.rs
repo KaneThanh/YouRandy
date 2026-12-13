@@ -234,7 +234,7 @@ fn commits_three_thousand_source_ids_before_searching_the_pinned_opener() {
 }
 
 #[test]
-fn ambiguity_skips_forward_and_a_saved_correction_plays_on_back_after_reopen() {
+fn below_threshold_suggestions_skip_forward_and_a_saved_correction_plays_on_back_after_reopen() {
     let mut fixture = Fixture::public();
     let (a, _) = fixture.commit_abc();
     fixture.finish_search(a, vec![candidate("A", 'a')]).unwrap();
@@ -242,7 +242,12 @@ fn ambiguity_skips_forward_and_a_saved_correction_plays_on_back_after_reopen() {
     let effects = fixture.send(2, Input::Next);
     let (b, lookup) = fixture.lookup(&effects);
     assert_eq!(lookup, Lookup::Search(metadata("B")));
-    let b_candidates = vec![candidate("B", 'b'), candidate("B", 'x')];
+    let mut b_candidates = vec![candidate("B", 'b'), candidate("B", 'x')];
+    b_candidates[0].title.push_str(" (Live)");
+    b_candidates[1].title.push_str(" (Remix)");
+    for row in &mut b_candidates {
+        row.duration_ms = Some(240_000);
+    }
     let result = fixture.finish_search(b, b_candidates.clone());
     let effects = fixture.send(
         3,
@@ -465,7 +470,7 @@ fn removed_video_becomes_review_only_if_it_is_still_the_saved_choice() {
         fixture
             .recordings
             .complete_stream(a + 1, Err(gone()), &mut fixture.db),
-        Some(Err(Failure::Unavailable(_)))
+        Some(Err(Failure::NeedsRecording(_)))
     ));
     assert_eq!(
         fixture.db.recording_match(ACCOUNT, &track("A")).unwrap(),

@@ -56,6 +56,7 @@ pub enum Input {
 pub enum Failure {
     Network(String),
     Unavailable(String),
+    NeedsRecording(String),
     /// The video is gone from YouTube; skip it without counting toward the consecutive-failure limit.
     Removed(String),
     Expired(String),
@@ -112,18 +113,25 @@ enum AfterSave {
 }
 
 #[derive(Default)]
+struct TrackFailures {
+    consecutive: usize,
+    needs_recording: usize,
+}
+
+#[derive(Default)]
 pub struct Session {
     snapshot: Option<SessionSnapshot>,
     phase: Phase,
     generation: u64,
     backwards: bool,
-    failures: usize,
+    failures: TrackFailures,
     refreshed: bool,
     load_offset_ms: u64,
     want_pause: bool,
     observed_pause: bool,
     restarted: bool,
     buffering: bool,
+    cache_percent: Option<u8>,
     seeking: bool,
     seek_pending: bool,
     audible_since: Option<Instant>,
@@ -166,6 +174,14 @@ impl Session {
 
     pub fn loading(&self) -> bool {
         self.play_requested() && !self.playing()
+    }
+
+    pub(crate) fn buffering_percent(&self) -> Option<u8> {
+        if self.buffering {
+            self.cache_percent
+        } else {
+            None
+        }
     }
 
     pub fn deadline(&self) -> Option<Instant> {
@@ -261,7 +277,7 @@ impl Session {
                     self.retry_at = None;
                     self.want_pause = false;
                     self.backwards = false;
-                    self.failures = 0;
+                    self.failures = TrackFailures::default();
                     self.refreshed = false;
                     self.fractional_ns = vec![0; s.entries.len()];
                     let finished = s.finished;
@@ -286,7 +302,7 @@ impl Session {
                 self.play_at(index, &mut effects);
             }
             Input::Next | Input::Back if self.snapshot.is_some() => {
-                self.failures = 0;
+                self.failures = TrackFailures::default();
                 self.backwards = matches!(input, Input::Back);
                 self.navigate(false, &mut effects);
             }
@@ -304,7 +320,7 @@ impl Session {
                 }
             }
             Input::Retry if self.phase == Phase::Waiting => {
-                self.failures = 0;
+                self.failures = TrackFailures::default();
                 self.refreshed = false;
                 self.resolve(&mut effects);
             }
@@ -353,7 +369,7 @@ impl Session {
                     PlayerEvent::PlaybackRestarted { .. } => {
                         self.restarted = true;
                         self.seek_pending = false;
-                        self.failures = 0;
+                        self.failures = TrackFailures::default();
                     }
                     PlayerEvent::Progress { position_ms, .. } => {
                         if !self.seek_pending {
@@ -367,6 +383,7 @@ impl Session {
                         }
                     }
                     PlayerEvent::Buffering { buffering, .. } => self.buffering = buffering,
+                    PlayerEvent::CachePercent { percent, .. } => self.cache_percent = Some(percent),
                     PlayerEvent::Seeking { seeking, .. } => {
                         self.seeking = seeking;
                         if seeking {
@@ -376,7 +393,7 @@ impl Session {
                     }
                     PlayerEvent::Eof { .. } => {
                         self.backwards = false;
-                        self.failures = 0;
+                        self.failures = TrackFailures::default();
                         self.navigate(false, &mut effects);
                     }
                     PlayerEvent::Failed { error, .. } => {
@@ -526,6 +543,7 @@ impl Session {
         self.phase = Phase::Resolving;
         self.restarted = false;
         self.buffering = false;
+        self.cache_percent = None;
         self.seeking = false;
         self.seek_pending = false;
         effects.push(Effect::Resolve {
@@ -541,7 +559,7 @@ impl Session {
         }
         self.want_pause = false;
         self.backwards = false;
-        self.failures = 0;
+        self.failures = TrackFailures::default();
         self.snapshot.as_mut().unwrap().finished = false;
         self.move_to(index, effects);
     }
@@ -590,6 +608,7 @@ impl Session {
         let detail = match &cause {
             Failure::Network(s)
             | Failure::Unavailable(s)
+            | Failure::NeedsRecording(s)
             | Failure::Removed(s)
             | Failure::Expired(s)
             | Failure::SeekUnsupported(s) => s,
@@ -615,12 +634,34 @@ impl Session {
                 self.resolve(effects);
             }
             // A confirmed removal says nothing about the source as a whole, so the skip is unlimited.
-            Failure::Removed(_) => self.navigate(true, effects),
-            Failure::Unavailable(_) => {
-                self.failures += 1;
-                if self.failures < 3 {
+            Failure::Removed(_) => {
+                self.failures.needs_recording = 0;
+                self.navigate(true, effects);
+            }
+            Failure::Unavailable(_) | Failure::NeedsRecording(_) => {
+                self.failures.consecutive += 1;
+                if matches!(cause, Failure::NeedsRecording(_)) {
+                    self.failures.needs_recording += 1;
+                } else {
+                    self.failures.needs_recording = 0;
+                }
+                if self.failures.consecutive < 3 {
                     self.navigate(true, effects);
                 } else {
+                    if self.failures.needs_recording == 3 {
+                        let has_next = self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|saved| saved.cursor + 1 < saved.entries.len());
+                        let guidance = if has_next {
+                            "Press Next to continue, or choose a recording in Needs a recording and retry playback."
+                        } else {
+                            "Choose a recording in Needs a recording, then retry playback."
+                        };
+                        effects.push(Effect::Status(format!(
+                            "Playback paused. 3 tracks in a row need a recording. {guidance}"
+                        )));
+                    }
                     self.wait(effects);
                 }
             }

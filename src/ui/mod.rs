@@ -30,9 +30,11 @@ use windows_sys::{
     },
 };
 
+mod clipboard;
 mod controls;
 mod lists;
 pub mod paint;
+mod review;
 pub mod theme;
 
 use paint::{Icon, Painter, Type};
@@ -68,13 +70,27 @@ const LISTS: [Id; 7] = [
 ];
 const TABS: [Id; 3] = [Id::TracksTab, Id::OpeningTab, Id::QueueTab];
 /// Text fields, whose frames are part of the surface behind them.
-const FIELDS: [Id; 3] = [Id::Input, Id::TracksSearch, Id::QueueSearch];
+const FIELDS: [Id; 4] = [
+    Id::Input,
+    Id::TracksSearch,
+    Id::QueueSearch,
+    Id::ReviewSearch,
+];
 const HINTS: [&str; FIELDS.len()] = [
     "YouTube or Spotify playlist links",
     "Search tracks",
     "Search queue",
+    "Search songs",
 ];
-pub type RecordingRows = Rc<Vec<(TrackId, bool, Option<VideoId>)>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordingRow {
+    pub track: TrackId,
+    pub public: bool,
+    pub title: String,
+    pub label: String,
+    pub video: Option<VideoId>,
+    pub candidates: Vec<crate::matching::Candidate>,
+}
 /// Buttons that show only an icon. Their names appear as tooltips.
 const ICON_BUTTONS: [Id; 7] = [
     Id::Back,
@@ -121,6 +137,9 @@ pub enum UiAction {
     ConnectSpotify,
     DisconnectSpotify,
     ConfirmRecording(TrackId, bool, VideoId),
+    DismissReview(TrackId, bool),
+    ForgetRecording(TrackId, bool, VideoId),
+    DismissUnavailable(TrackId),
     /// Search text for "Tracks in selected playlists".
     SearchTracks(String),
     /// Search text for "Play queue".
@@ -214,8 +233,8 @@ pub struct ViewState {
     pub tracks: Rows,
     pub opening: Rows,
     pub queue: Rows,
-    pub recordings: Rows,
-    pub recording_keys: RecordingRows,
+    pub recordings: Rc<Vec<RecordingRow>>,
+    pub unavailable_keys: Rc<Vec<TrackId>>,
     /// Tracks YouTube reported as removed, private or blocked; shown on demand over the queue.
     pub unavailable: Rows,
     pub queue_cursor: Option<usize>,
@@ -232,6 +251,7 @@ pub struct ViewState {
     pub can_retry_playback: bool,
     pub play_requested: bool,
     pub loading: bool,
+    pub loading_percent: u8,
     pub playing: bool,
     pub spotify_configured: bool,
     pub can_disconnect_spotify: bool,
@@ -264,8 +284,8 @@ impl Default for ViewState {
             tracks: Rows::default(),
             opening: Rows::default(),
             queue: Rows::default(),
-            recordings: Rows::default(),
-            recording_keys: Rc::default(),
+            recordings: Rc::default(),
+            unavailable_keys: Rc::default(),
             unavailable: Rows::default(),
             queue_cursor: None,
             title: String::new(),
@@ -280,6 +300,7 @@ impl Default for ViewState {
             can_retry_playback: false,
             play_requested: false,
             loading: false,
+            loading_percent: 0,
             playing: false,
             spotify_configured: false,
             can_disconnect_spotify: false,
@@ -357,11 +378,16 @@ impl Ui {
             hearts: RefCell::new([Rc::new(|_| false), Rc::new(|_| false)]),
             hover: Cell::new(None),
             opened: Instant::now(),
-            recording_keys: RefCell::default(),
+            recording_items: RefCell::default(),
+            review_indices: RefCell::default(),
+            recorded: Cell::new(false),
+            unavailable_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
+            has_track_title: Cell::new(false),
             queue_total: Cell::new(0),
             playing: Cell::new(false),
             loading: Cell::new(false),
+            loading_percent: Cell::new(0),
             unavailable_count: Cell::new(0),
             recording_count: Cell::new(0),
             reviewing: Cell::new(false),
@@ -512,20 +538,12 @@ impl Ui {
             unsafe { SendMessageW(state[Id::Volume], TBM_SETPOS, 1, model.volume.into()) };
         }
         set_text(state[Id::VolumeLabel], &format!("{}%", model.volume));
-        if *state.recording_keys.borrow() != model.recording_keys {
-            let mut item: LVITEMW = unsafe { std::mem::zeroed() };
-            item.stateMask = LVIS_SELECTED;
-            unsafe {
-                SendMessageW(
-                    state[Id::Recordings],
-                    LVM_SETITEMSTATE,
-                    usize::MAX,
-                    &item as *const _ as isize,
-                );
-            }
-            state
-                .recording_keys
-                .replace(Rc::clone(&model.recording_keys));
+        state
+            .unavailable_keys
+            .replace(Rc::clone(&model.unavailable_keys));
+        let review_changed = *state.recording_items.borrow() != model.recordings;
+        if review_changed {
+            state.update_recordings(Rc::clone(&model.recordings));
         }
         let hearts = [&model.track_favourite, &model.queue_favourite].map(Rc::clone);
         state.hearts.replace(hearts);
@@ -564,7 +582,6 @@ impl Ui {
             &model.opening,
             &model.queue,
             &model.unavailable,
-            &model.recordings,
         ];
         for (index, (id, rows)) in LISTS.into_iter().zip(rows).enumerate() {
             let list = state[id];
@@ -589,15 +606,7 @@ impl Ui {
         }
         state.queue_total.set(model.queue_total);
         state.unavailable_count.set(model.unavailable.len);
-        let recording_count = model
-            .recording_keys
-            .iter()
-            .filter(|(_, _, video)| video.is_none())
-            .count();
-        if state.recording_count.replace(recording_count) != recording_count {
-            if recording_count == 0 {
-                state.reviewing.set(false);
-            }
+        if review_changed {
             state.layout();
         } else {
             state.name_queue();
@@ -614,6 +623,7 @@ impl Ui {
         state.refresh_hover();
         state.spin();
 
+        state.has_track_title.set(!model.title.is_empty());
         let title = if model.title.is_empty() {
             "No track selected"
         } else {
@@ -623,12 +633,19 @@ impl Ui {
         set_text(state[Id::Subtitle], &model.subtitle);
         let names = ["Add to favourites", "Remove from favourites"];
         state.set_on(Id::Favourite, model.favourite, names);
+        if state.loading_percent.replace(model.loading_percent) != model.loading_percent
+            && model.loading
+        {
+            unsafe { InvalidateRect(state[Id::PlayPause], null(), 0) };
+        }
         if state.loading.replace(model.loading) != model.loading {
             state.update_loading_timer();
             unsafe { InvalidateRect(state[Id::PlayPause], null(), 0) };
         }
+        let loading;
         let pause = if model.loading {
-            "Loading, Pause"
+            loading = format!("Loading {}%, Pause", model.loading_percent);
+            &loading
         } else {
             "Pause"
         };
@@ -695,12 +712,10 @@ pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -
 }
 
 /// Text drawn on the glass by `label_proc`.
-const LABELS: [(Id, Type); 11] = [
+const LABELS: [(Id, Type); 9] = [
     (Id::LibraryLabel, Type::Heading),
     (Id::InputLabel, Type::Label),
     (Id::QueueLabel, Type::Heading),
-    (Id::RecordingsLabel, Type::Label),
-    (Id::VideoLabel, Type::Label),
     (Id::RecordingFeedback, Type::Status),
     (Id::Title, Type::Title),
     (Id::Subtitle, Type::Label),
@@ -709,7 +724,7 @@ const LABELS: [(Id, Type); 11] = [
     (Id::Total, Type::Total),
 ];
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u16)]
 enum Id {
     // 1 and 2 are IDOK and IDCANCEL, which IsDialogMessage sends for Enter and Escape.
@@ -738,8 +753,9 @@ enum Id {
     LibraryLabel,
     InputLabel,
     QueueLabel,
-    RecordingsLabel,
-    VideoLabel,
+    ReviewSearch,
+    ToggleRecorded,
+    Suggestions,
     RecordingFeedback,
     ToggleRecordings,
     ToggleUnavailable,
@@ -855,11 +871,16 @@ struct WindowState {
     hover: Cell<Option<lists::Hover>>,
     /// The start of the turning circles.
     opened: Instant,
-    recording_keys: RefCell<RecordingRows>,
+    recording_items: RefCell<Rc<Vec<RecordingRow>>>,
+    review_indices: RefCell<Vec<usize>>,
+    recorded: Cell<bool>,
+    unavailable_keys: RefCell<Rc<Vec<TrackId>>>,
     queue_cursor: Cell<Option<usize>>,
+    has_track_title: Cell<bool>,
     queue_total: Cell<usize>,
     playing: Cell<bool>,
     loading: Cell<bool>,
+    loading_percent: Cell<u8>,
     unavailable_count: Cell<usize>,
     recording_count: Cell<usize>,
     reviewing: Cell<bool>,
@@ -1168,7 +1189,8 @@ impl WindowState {
         let reviewing = queue && self.reviewing.get();
         let show_queue = queue && !expanded && !reviewing;
         let searching = show_queue && self.searching.get();
-        let has_recordings = self.recording_count.get() > 0;
+        let has_recordings = !self.recording_items.borrow().is_empty();
+        let recorded = self.recorded.get();
         for (id, visible) in [
             (Id::QueueTab, narrow),
             (Id::TracksSearch, tab == Id::TracksTab),
@@ -1182,9 +1204,10 @@ impl WindowState {
             (Id::Unavailable, queue && expanded),
             (Id::ToggleUnavailable, queue),
             (Id::ToggleRecordings, queue && has_recordings),
-            (Id::RecordingsLabel, reviewing),
+            (Id::ReviewSearch, reviewing),
+            (Id::ToggleRecorded, reviewing),
             (Id::Recordings, reviewing),
-            (Id::VideoLabel, reviewing),
+            (Id::Suggestions, reviewing && !recorded),
             (Id::Video, reviewing),
             (Id::ConfirmRecording, reviewing),
             (Id::RecordingFeedback, reviewing),
@@ -1236,9 +1259,6 @@ impl WindowState {
         let tracks_field = search(Id::TracksSearch, x, body, inner);
         place(Id::Tracks, x, body + 48, inner, last - body - 48);
         place(Id::Opening, x, body, inner, last - body);
-        // The toast floats over the centre card, clear of the library buttons.
-        self.place_toast(area(x, bottom - 56, inner, 44));
-
         // The queue has its own card, or the centre card with its heading beside the tabs.
         let (x, inner, mut body) = if narrow {
             place(Id::SearchQueue, x + inner - 28, first + 4, 28, 28);
@@ -1253,24 +1273,51 @@ impl WindowState {
             body += 48;
         }
         let queue_end = last - if has_recordings { 84 } else { 44 };
+        let review_list_end = queue_end - if reviewing { 100 } else { 0 };
+        // Leave room for the toast's slide above the review controls and footer.
+        let toast_bottom = if narrow && queue && has_recordings {
+            review_list_end - controls::TOAST_SLIDE
+        } else {
+            bottom - 12
+        };
+        let toast_width = centre_width - 32;
+        self.place_toast(area(centre + 16, toast_bottom - 44, toast_width, 44));
         place(Id::Queue, x, body, inner, queue_end - body);
         place(Id::Unavailable, x, body, inner, queue_end - body);
         place(Id::ToggleRecordings, x, last - 72, inner, 32);
         place(Id::ToggleUnavailable, x, last - 32, inner, 32);
-        if reviewing {
-            place(Id::RecordingsLabel, x, body, inner, 18);
-            place(Id::Recordings, x, body + 24, inner, queue_end - body - 120);
-            place(Id::VideoLabel, x, queue_end - 92, inner, 18);
-            place(Id::Video, x, queue_end - 70, inner, 24);
-            place(Id::ConfirmRecording, x, queue_end - 38, 148, 32);
+        let review_field = if reviewing {
+            let frame = search(Id::ReviewSearch, x, body, inner - 120);
+            place(Id::ToggleRecorded, x + inner - 112, body, 112, 36);
             place(
-                Id::RecordingFeedback,
-                x + 156,
-                queue_end - 40,
-                inner - 156,
-                38,
+                Id::Recordings,
+                x,
+                body + 44,
+                inner,
+                review_list_end - body - 44,
             );
-        }
+            place(Id::RecordingFeedback, x, queue_end - 98, inner, 20);
+            place(Id::Video, x, queue_end - 74, inner, 28);
+            place(Id::Suggestions, x, queue_end - 38, inner - 156, 32);
+            set_text(
+                self[Id::ConfirmRecording],
+                if recorded {
+                    "Save link"
+                } else {
+                    "Confirm recording"
+                },
+            );
+            place(
+                Id::ConfirmRecording,
+                x + inner - 148,
+                queue_end - 38,
+                148,
+                32,
+            );
+            frame
+        } else {
+            nothing
+        };
         self.fields.set([
             area(32, first + 49, 216, 68),
             if tab == Id::TracksTab {
@@ -1279,6 +1326,7 @@ impl WindowState {
                 nothing
             },
             if searching { queue_field } else { nothing },
+            review_field,
         ]);
 
         let middle = width / 2;
@@ -1327,7 +1375,15 @@ impl WindowState {
     /// Writes the heading of the queue and the toggle below it.
     fn name_queue(&self) {
         let count = self.unavailable_count.get();
-        let (heading, total, action) = if self.reviewing.get() {
+        let recorded = self.recording_items.borrow().len() - self.recording_count.get();
+        let arrow = if self.recorded.get() { "▾" } else { "▸" };
+        set_text(
+            self[Id::ToggleRecorded],
+            &format!("{arrow} Recorded ({recorded})"),
+        );
+        let (heading, total, action) = if self.reviewing.get() && self.recorded.get() {
+            ("RECORDED", recorded, "Show")
+        } else if self.reviewing.get() {
             ("NEEDS A RECORDING", self.recording_count.get(), "Show")
         } else if self.expanded.get() {
             ("UNAVAILABLE ON YOUTUBE", count, "Hide")
@@ -1346,6 +1402,8 @@ impl WindowState {
             self[Id::ToggleRecordings],
             &if self.reviewing.get() {
                 "Back to queue".into()
+            } else if self.recording_count.get() == 0 && recorded > 0 {
+                format!("Recorded ({recorded})")
             } else {
                 format!("Needs a recording ({})", self.recording_count.get())
             },
@@ -1457,6 +1515,16 @@ impl WindowState {
                 None
             }
             id if id == Id::RecallLinks as u16 => Some(UiAction::RecallLinks),
+            id if id == Id::ToggleRecorded as u16 && self.reviewing.get() => {
+                self.recorded.set(!self.recorded.get());
+                self.filter_recordings(None);
+                self.layout();
+                None
+            }
+            id if id == Id::Suggestions as u16 && self.reviewing.get() => {
+                self.suggest_recording();
+                None
+            }
             id if id == Id::ConfirmRecording as u16 && self.reviewing.get() => {
                 self.confirm_recording()
             }
@@ -1479,10 +1547,17 @@ impl WindowState {
                 self.layout();
                 None
             }
-            id if id == Id::ToggleRecordings as u16 && self.recording_count.get() > 0 => {
+            id if id == Id::ToggleRecordings as u16
+                && !self.recording_items.borrow().is_empty() =>
+            {
                 self.expanded.set(false);
                 let open = !self.reviewing.get();
                 self.reviewing.set(open);
+                if open {
+                    self.recorded.set(self.recording_count.get() == 0);
+                    set_text(self[Id::ReviewSearch], "");
+                    self.filter_recordings(None);
+                }
                 self.layout();
                 let focus = if open { Id::Recordings } else { Id::Queue };
                 unsafe { SetFocus(self[focus]) };
@@ -1521,33 +1596,6 @@ impl WindowState {
             UiAction::MoveOpeningDown(index)
         })
     }
-
-    fn confirm_recording(&self) -> Option<UiAction> {
-        let keys = self.recording_keys.borrow();
-        let selected = self
-            .selected(Id::Recordings)
-            .and_then(|index| keys.get(index));
-        let Some((track, public, candidate)) = selected else {
-            set_text(self[Id::RecordingFeedback], "Select a track first.");
-            return None;
-        };
-        let input = get_text(self[Id::Video]);
-        let video = if input.trim().is_empty() {
-            candidate.clone()
-        } else {
-            parse_video(&input).ok()
-        };
-        let Some(video) = video else {
-            set_text(
-                self[Id::RecordingFeedback],
-                "Choose a candidate or check the link.",
-            );
-            return None;
-        };
-        set_text(self[Id::RecordingFeedback], "");
-        set_text(self[Id::Video], "");
-        Some(UiAction::ConfirmRecording(track.clone(), *public, video))
-    }
 }
 
 fn register_class() -> Result<(), HostError> {
@@ -1576,6 +1624,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
     use ControlClass::{Button as BUTTON, Edit as EDIT, List as LIST, Text as TEXT};
 
     const SS_NOPREFIX: u32 = 0x0080;
+    const SS_NOTIFY: u32 = 0x0100;
     const OWNER_DATA: u32 =
         LVS_REPORT | LVS_OWNERDATA | LVS_NOCOLUMNHEADER | LVS_SINGLESEL | LVS_SHOWSELALWAYS;
 
@@ -1626,24 +1675,25 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         (Id::Queue, LIST, "Up next", OWNER_DATA),
         (Id::Unavailable, LIST, "Unavailable on YouTube", OWNER_DATA),
         (Id::ToggleUnavailable, BUTTON, "", 0),
-        (
-            Id::RecordingsLabel,
-            TEXT,
-            "Select a Spotify track or YouTube candidate.",
-            0,
-        ),
+        (Id::ReviewSearch, EDIT, "", ES_AUTOHSCROLL as u32),
+        (Id::ToggleRecorded, BUTTON, "Recorded", 0),
         (
             Id::Recordings,
             LIST,
             "Tracks needing a recording",
             OWNER_DATA,
         ),
-        (Id::VideoLabel, TEXT, "YouTube video link or ID", 0),
+        (Id::Suggestions, BUTTON, "Suggestions", 0),
         (Id::Video, EDIT, "", ES_AUTOHSCROLL as u32 | WS_BORDER),
         (Id::ConfirmRecording, BUTTON, "Confirm recording", 0),
-        (Id::RecordingFeedback, TEXT, "", 0),
+        (
+            Id::RecordingFeedback,
+            TEXT,
+            "Select a song, then choose or paste a video.",
+            0,
+        ),
         (Id::ToggleRecordings, BUTTON, "", 0),
-        (Id::Title, TEXT, "", 0),
+        (Id::Title, TEXT, "", SS_NOTIFY),
         (Id::Subtitle, TEXT, "", 0),
         (Id::Back, BUTTON, "Back", 0),
         (Id::PlayPause, BUTTON, "Play", 0),
@@ -1716,9 +1766,10 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
             Id::SavedPlaylists
                 | Id::Status
                 | Id::ToggleRecordings
-                | Id::RecordingsLabel
+                | Id::ReviewSearch
+                | Id::ToggleRecorded
                 | Id::Recordings
-                | Id::VideoLabel
+                | Id::Suggestions
                 | Id::Video
                 | Id::ConfirmRecording
                 | Id::RecordingFeedback
@@ -1748,6 +1799,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
     for (id, message, hint) in [
         (Id::TracksSearch, EM_SETCUEBANNER, HINTS[1]),
         (Id::QueueSearch, EM_SETCUEBANNER, HINTS[2]),
+        (Id::ReviewSearch, EM_SETCUEBANNER, HINTS[3]),
         (Id::Video, EM_SETCUEBANNER, "YouTube link or video ID"),
     ] {
         let (control, hint) = (controls[id as usize], wide(hint));
@@ -1837,6 +1889,12 @@ unsafe extern "system" fn label_proc(
 ) -> isize {
     let state = unsafe { &*(state as *const WindowState) };
     match message {
+        WM_CONTEXTMENU if id == Id::Title as usize && lparam != -1 => {
+            if state.has_track_title.get() {
+                clipboard::copy_title_menu(state.window, message_point(lparam), &get_text(label));
+            }
+            0
+        }
         WM_PAINT | WM_PRINTCLIENT => {
             let rect = state.child_rect(label);
             let origin = POINT {
@@ -2079,6 +2137,8 @@ unsafe extern "system" fn window_proc(
                 state.fit_input();
             } else if id == Id::TracksSearch as u16 {
                 (state.send)(UiAction::SearchTracks(get_text(state[Id::TracksSearch])));
+            } else if id == Id::ReviewSearch as u16 {
+                state.filter_recordings(None);
             } else if id == Id::QueueSearch as u16 {
                 (state.send)(UiAction::SearchQueue(get_text(state[Id::QueueSearch])));
             }
@@ -2104,6 +2164,13 @@ fn set_text(window: HWND, value: &str) {
     // The same text again would only cause a redraw.
     if get_text(window) != value {
         unsafe { SetWindowTextW(window, wide(value).as_ptr()) };
+    }
+}
+
+fn message_point(lparam: isize) -> POINT {
+    POINT {
+        x: lparam as i16 as i32,
+        y: (lparam >> 16) as i16 as i32,
     }
 }
 
@@ -2181,8 +2248,14 @@ mod tests {
     }
 
     pub(super) fn with_recording_review(mut model: ViewState) -> ViewState {
-        model.recordings = Rows::new(1, |_| "Fixture track".into());
-        model.recording_keys = Rc::new(vec![(TrackId::Spotify("fixture".into()), true, None)]);
+        model.recordings = Rc::new(vec![RecordingRow {
+            track: TrackId::Spotify("fixture".into()),
+            public: true,
+            title: "Fixture track".into(),
+            label: "Fixture track".into(),
+            video: None,
+            candidates: Vec::new(),
+        }]);
         model
     }
 
@@ -2683,9 +2756,10 @@ mod tests {
         for id in [
             Id::ConnectSpotify,
             Id::DisconnectSpotify,
-            Id::RecordingsLabel,
+            Id::ReviewSearch,
+            Id::ToggleRecorded,
             Id::Recordings,
-            Id::VideoLabel,
+            Id::Suggestions,
             Id::Video,
             Id::ConfirmRecording,
             Id::RecordingFeedback,
@@ -2703,11 +2777,21 @@ mod tests {
         let track = TrackId::Spotify("fixture".into());
         let candidate = VideoId("aaaaaaaaaaa".into());
         ui.render(&ViewState {
-            recordings: Rows::new(2, |row| ["Spotify song", "YouTube candidate"][row].into()),
-            recording_keys: Rc::new(vec![
-                (track.clone(), true, None),
-                (track.clone(), true, Some(candidate.clone())),
-            ]),
+            recordings: Rc::new(vec![RecordingRow {
+                track: track.clone(),
+                public: true,
+                title: "Spotify song".into(),
+                label: "Spotify song".into(),
+                video: None,
+                candidates: vec![crate::matching::Candidate {
+                    video_id: candidate.clone(),
+                    title: "YouTube candidate".into(),
+                    artists: vec![],
+                    channel: None,
+                    duration_ms: None,
+                    official: false,
+                }],
+            }]),
             ..ViewState::default()
         });
         if ui.state.narrow.get() {
@@ -2735,7 +2819,9 @@ mod tests {
                 );
             }
         };
-        select(1);
+        select(0);
+        let song = ui.state.selected_recording().unwrap();
+        ui.state.choose_candidate(&song, 0);
         press(&ui, Id::ConfirmRecording);
         assert!(matches!(
             receive.try_recv().unwrap(),
@@ -2752,6 +2838,41 @@ mod tests {
         assert!(visible(&ui, Id::Queue));
         assert!(!visible(&ui, Id::ToggleRecordings));
         assert!(!visible(&ui, Id::Recordings));
+    }
+
+    #[test]
+    fn playback_error_leaves_recording_controls_reachable_in_the_queue_tab() {
+        let mut ui = Ui::open(|_| {}).unwrap();
+        resize(&ui, MIN_CLIENT.0, MIN_CLIENT.1, 96);
+        ui.render(&with_recording_review(ViewState {
+            status: "Playback paused. 3 tracks in a row need a recording. Press Next to continue, or choose a recording in Needs a recording and retry playback.".into(),
+            status_error: true,
+            can_retry_playback: true,
+            ..ViewState::default()
+        }));
+        press(&ui, Id::QueueTab);
+        let rect = |id| ui.state.child_rect(ui.state[id]);
+        let clear = |id| {
+            assert!(visible(&ui, id));
+            let mut overlap = rect(id);
+            assert_eq!(
+                unsafe { IntersectRect(&mut overlap, &rect(id), &rect(Id::Status)) },
+                0,
+                "{id:?} overlaps the playback error"
+            );
+        };
+        clear(Id::ToggleRecordings);
+        clear(Id::ToggleUnavailable);
+        press(&ui, Id::ToggleRecordings);
+        for id in [
+            Id::RecordingFeedback,
+            Id::Video,
+            Id::Suggestions,
+            Id::ConfirmRecording,
+            Id::ToggleRecordings,
+        ] {
+            clear(id);
+        }
     }
 
     #[test]
@@ -3082,6 +3203,9 @@ mod tests {
         let ui = Ui::open(|_| {}).unwrap();
         press(&ui, Id::SearchQueue);
         for (id, frame) in FIELDS.into_iter().zip(ui.state.fields.get()) {
+            if id == Id::ReviewSearch {
+                continue;
+            }
             unsafe {
                 SetFocus(ui.state.window);
                 let point = (frame.top + 2) << 16 | (frame.left + 8);
@@ -3130,6 +3254,9 @@ mod tests {
             UiAction::DismissStatus(_) => "DismissStatus",
             UiAction::ConnectSpotify
             | UiAction::DisconnectSpotify
+            | UiAction::DismissUnavailable(..)
+            | UiAction::DismissReview(..)
+            | UiAction::ForgetRecording(..)
             | UiAction::ConfirmRecording(..) => return None,
         })
     }

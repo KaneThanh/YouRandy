@@ -542,6 +542,7 @@ fn preparing_a_public_spotify_starter_reuses_the_lookup_when_play_is_pressed() {
         DesktopEffect::PrepareRecording { .. } | DesktopEffect::Search { .. }
     )));
     assert!(desktop.view().loading);
+    assert_eq!(desktop.view().loading_percent, 25);
     assert_eq!(desktop.snapshot().unwrap().entries[0].id, song.id);
     action(&mut desktop, UiAction::Close, now);
     desktop.dispatch(DesktopEvent::Media(MediaCommand::Pause), now);
@@ -606,6 +607,72 @@ fn failed_public_foreground_match_waits_for_explicit_retry() {
     let (retry, id) = prepared_recording(&action(&mut desktop, UiAction::RetryPlayback, now));
     assert_ne!(attempt, retry);
     assert_eq!(id, song.id);
+}
+
+#[test]
+fn three_unmatched_spotify_tracks_show_recovery_instructions_until_next() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("public-review-limit.sqlite")).unwrap();
+    let playlist = PlaylistId::SpotifyPublic(PUBLIC_SPOTIFY_ID.into());
+    let songs: Vec<_> = (0..5)
+        .map(|index| track(TrackId::Spotify(format!("track{index}")), "Song"))
+        .collect();
+    store
+        .save_public_spotify_listing(&listing(playlist.clone(), songs.clone()))
+        .unwrap();
+    for song in &songs[1..4] {
+        store
+            .save_recording_match(RecordingScope::Public, &song.id, &StoredMatch::NeedsReview)
+            .unwrap();
+    }
+    for index in [0, 4] {
+        store
+            .save_recording_match(
+                RecordingScope::Public,
+                &songs[index].id,
+                &StoredMatch::Automatic(numbered(index)),
+            )
+            .unwrap();
+    }
+    store
+        .replace_session(
+            &[playlist],
+            &songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>(),
+            0,
+        )
+        .unwrap();
+    let mut desktop = Desktop::new(store, Recordings::default())
+        .unwrap()
+        .with_public_recording_fixture(Default::default());
+    let now = Instant::now();
+    let (attempt, _) = public_fetch(&action(&mut desktop, UiAction::Resume, now));
+    let generation = loading(&fetched(
+        &mut desktop,
+        attempt,
+        numbered(0),
+        Ok(stream()),
+        now,
+    ))
+    .expect("the first song loads");
+    fetched(&mut desktop, attempt, numbered(4), Ok(stream()), now);
+    desktop.dispatch(DesktopEvent::FetchDone { attempt }, now);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    let effects = desktop.dispatch(DesktopEvent::Player(PlayerEvent::Eof { generation }), now);
+    assert!(loading(&effects).is_none());
+    let view = desktop.view();
+    assert_eq!(view.queue_cursor, Some(3));
+    assert!(view.status_error);
+    assert!(view.status.contains("3 tracks in a row"), "{}", view.status);
+    assert!(view.status.contains("Next") && view.status.contains("Needs a recording"));
+    assert!(view.can_next && view.can_retry_playback);
+    assert_eq!(view.recordings.len(), 3);
+
+    assert!(loading(&next(&mut desktop, now)).is_some());
+    assert_eq!(desktop.view().queue_cursor, Some(4));
+    assert!(!desktop.view().status_error);
 }
 
 #[test]
@@ -2170,6 +2237,28 @@ fn burst_skips_cached_removed_entry_without_new_job() {
 }
 
 #[test]
+fn dismissed_unavailable_is_checked_again_and_can_return() {
+    let (_directory, mut desktop) = numbered_queue(8);
+    let now = Instant::now();
+    resume_with_cache(&mut desktop, now, Err(SourceError::Removed("gone".into())));
+    let id = TrackId::YouTube(numbered(2));
+    assert_eq!(&*desktop.view().unavailable_keys, &[id.clone()]);
+    action(&mut desktop, UiAction::DismissUnavailable(id.clone()), now);
+    assert!(desktop.view().unavailable.is_empty());
+    loading(&next(&mut desktop, now)).unwrap();
+    let attempt = fetching(&next(&mut desktop, now), numbered(2));
+    fetched(
+        &mut desktop,
+        attempt,
+        numbered(2),
+        Err(SourceError::Removed("gone".into())),
+        now,
+    );
+    assert_eq!(&*desktop.view().unavailable_keys, &[id]);
+    assert_eq!(desktop.snapshot().unwrap().entries.len(), 8);
+}
+
+#[test]
 fn incomplete_batch_results_are_not_cached() {
     let (_directory, mut desktop) = numbered_queue(8);
     let now = Instant::now();
@@ -2593,6 +2682,56 @@ fn progress(desktop: &mut Desktop, generation: u64, position_ms: u64, now: Insta
         }),
         now,
     );
+}
+
+#[test]
+fn play_button_uses_preparation_steps_then_current_buffer_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Instant::now();
+    let (mut desktop, _, generation) = loaded_pair(dir.path(), now);
+    assert_eq!(desktop.view().loading_percent, 75);
+    desktop.dispatch(DesktopEvent::Player(PlayerEvent::Ready { generation }), now);
+    assert_eq!(desktop.view().loading_percent, 90);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Buffering {
+            generation,
+            buffering: true,
+        }),
+        now,
+    );
+    desktop.take_dirty();
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::CachePercent {
+            generation,
+            percent: 42,
+        }),
+        now,
+    );
+    assert!(desktop.take_dirty());
+    assert_eq!(desktop.view().loading_percent, 42);
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::CachePercent {
+            generation: generation + 1,
+            percent: 88,
+        }),
+        now,
+    );
+    assert_eq!(desktop.view().loading_percent, 42);
+    assert!(!desktop.take_dirty());
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::Buffering {
+            generation,
+            buffering: false,
+        }),
+        now,
+    );
+    desktop.dispatch(
+        DesktopEvent::Player(PlayerEvent::PlaybackRestarted { generation }),
+        now,
+    );
+    assert!(!desktop.view().loading);
+    next(&mut desktop, now);
+    assert_eq!(desktop.view().loading_percent, 50);
 }
 
 #[test]

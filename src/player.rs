@@ -72,6 +72,10 @@ pub enum PlayerEvent {
         generation: u64,
         paused: bool,
     },
+    CachePercent {
+        generation: u64,
+        percent: u8,
+    },
     Buffering {
         generation: u64,
         buffering: bool,
@@ -104,6 +108,7 @@ impl PlayerEvent {
             | Self::Progress { generation, .. }
             | Self::Duration { generation, .. }
             | Self::Paused { generation, .. }
+            | Self::CachePercent { generation, .. }
             | Self::Buffering { generation, .. }
             | Self::Seeking { generation, .. }
             | Self::Seekable { generation, .. }
@@ -188,6 +193,7 @@ impl Player {
             (DURATION, c"duration", FORMAT_DOUBLE),
             (PAUSE, c"pause", FORMAT_FLAG),
             (BUFFERING, c"paused-for-cache", FORMAT_FLAG),
+            (CACHE_PERCENT, c"cache-buffering-state", FORMAT_INT64),
             (SEEKING, c"seeking", FORMAT_FLAG),
             (SEEKABLE, c"seekable", FORMAT_FLAG),
         ] {
@@ -547,6 +553,12 @@ fn translate_property(event: &NativeEvent, generation: u64) -> Option<PlayerEven
             generation,
             paused: unsafe { *property.data.cast::<c_int>() != 0 },
         }),
+        (CACHE_PERCENT, FORMAT_INT64) if !property.data.is_null() => {
+            Some(PlayerEvent::CachePercent {
+                generation,
+                percent: unsafe { *property.data.cast::<i64>() }.clamp(0, 100) as u8,
+            })
+        }
         (BUFFERING, FORMAT_FLAG) => Some(PlayerEvent::Buffering {
             generation,
             buffering: unsafe { *property.data.cast::<c_int>() != 0 },
@@ -611,6 +623,7 @@ const BUFFERING: u64 = 3;
 const SEEKING: u64 = 4;
 const DURATION: u64 = 5;
 const SEEKABLE: u64 = 6;
+const CACHE_PERCENT: u64 = 7;
 
 // These representations mirror the x64 libmpv client header.
 #[repr(C)]

@@ -72,6 +72,7 @@ pub enum Icon {
     HeartFilled = 0xEB52,
     Add = 0xE710,
     Trash = 0xE74D,
+    Check = 0xE73E,
     Remove = 0xE738,
     Up = 0xE74A,
     Down = 0xE74B,

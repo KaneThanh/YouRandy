@@ -45,16 +45,18 @@ enum Look {
     Footer,
 }
 
-const LOOKS: [(Id, Look); 20] = [
+const LOOKS: [(Id, Look); 22] = [
     (Id::Import, Look::Quiet),
     (Id::RecallLinks, Look::Quiet),
     (Id::ToggleUnavailable, Look::Footer),
     (Id::ToggleRecordings, Look::Quiet),
+    (Id::ToggleRecorded, Look::Quiet),
+    (Id::Suggestions, Look::Quiet),
     (Id::ConfirmRecording, Look::Quiet),
     (Id::RetryPlayback, Look::Quiet),
     (Id::PlayInOrder, Look::Quiet),
     (Id::Shuffle, Look::Primary),
-    (Id::Resume, Look::Ghost),
+    (Id::Resume, Look::Primary),
     (Id::Replay, Look::Ghost),
     (Id::Back, Look::Transport(Icon::Back)),
     (Id::PlayPause, Look::Play),
@@ -77,7 +79,7 @@ const RING_OFFSET: i32 = 2;
 const THUMB: i32 = 12;
 const TRACK_HEIGHT: i32 = 4;
 const TOAST_RADIUS: i32 = 12;
-const TOAST_SLIDE: i32 = 16;
+pub(super) const TOAST_SLIDE: i32 = 16;
 const TOAST_MIN: i32 = 44;
 const TOAST_MAX: i32 = 160;
 const RETRY_WIDTH: i32 = 124;
@@ -444,7 +446,7 @@ impl WindowState {
         let checked = saved_open
             || look == Look::Tab
                 && unsafe { SendMessageW(button, BM_GETCHECK, 0, 0) } as u32 == BST_CHECKED;
-        let focused = self.focused(button) || saved_open;
+        let focused = self.focused(button);
         let rect = self.child_rect(button);
         let text = get_text(button);
         let primary = matches!(look, Look::Primary | Look::Play);
@@ -557,8 +559,13 @@ impl WindowState {
             }
             match icon {
                 _ if round && self.loading.get() => {
-                    let margin = ((body.right - body.left - px(20)) / 2).max(0);
-                    self.draw_spinner(inset(body, margin), px(2) as f32, ink, ink);
+                    self.draw_spinner(inset(body, px(4)), px(2) as f32, ink, ink);
+                    painter.text(
+                        &format!("{}%", self.loading_percent.get()),
+                        body,
+                        Type::Button,
+                        ink,
+                    );
                 }
                 Some((icon, size)) => painter.icon(icon, body, size, ink),
                 None if look == Look::Footer => {
@@ -708,6 +715,14 @@ unsafe extern "system" fn button_proc(
         }
         WM_MOUSEMOVE => state.hover(id, true),
         WM_MOUSELEAVE => state.hover(id, false),
+        WM_LBUTTONDOWN => unsafe {
+            SendMessageW(
+                state.window,
+                WM_CHANGEUISTATE,
+                (UISF_HIDEFOCUS << 16 | UIS_SET) as usize,
+                0,
+            );
+        },
         WM_ENABLE if wparam == 0 => state.hover(id, false),
         WM_NCDESTROY => unsafe {
             RemoveWindowSubclass(button, Some(button_proc), id);
@@ -1031,22 +1046,65 @@ mod tests {
     }
 
     #[test]
-    fn saved_links_keep_the_blue_border_while_the_list_has_focus() {
+    fn saved_links_show_the_open_state_without_a_focus_border() {
         let (ui, _) = open();
         unsafe { SetFocus(ui.state[Id::Input]) };
-        assert_eq!(count(&pixels(&ui, Id::RecallLinks), FOCUS), 0);
+        let closed = pixels(&ui, Id::RecallLinks);
+        assert_eq!(count(&closed, FOCUS), 0);
         ui.show_saved_links(vec![crate::store::SavedPlaylist {
             id: crate::catalog::PlaylistId::YouTube("PLsaved".into()),
             details: None,
         }]);
         assert_eq!(unsafe { GetFocus() }, ui.state[Id::SavedPlaylists]);
-        assert!(count(&pixels(&ui, Id::RecallLinks), FOCUS) > 10);
+        let opened = pixels(&ui, Id::RecallLinks);
+        assert_ne!(closed, opened);
+        let (bitmap, width, height) = picture(&ui, Id::RecallLinks);
+        assert_ne!(bitmap.pixel(1, height / 2), FOCUS);
+        assert_ne!(bitmap.pixel(width - 2, height / 2), FOCUS);
+    }
+
+    #[test]
+    fn mouse_click_hides_the_keyboard_focus_border() {
+        let (mut ui, sent) = open();
+        ui.render(&ViewState::default());
+        let button = ui.state[Id::Import];
+        unsafe {
+            SetFocus(button);
+            SendMessageW(
+                ui.state.window,
+                WM_CHANGEUISTATE,
+                (UISF_HIDEFOCUS << 16 | UIS_CLEAR) as usize,
+                0,
+            );
+        }
+        assert!(ui.state.focused(button));
+        let point = 12 << 16 | 24;
+        unsafe {
+            SendMessageW(button, WM_LBUTTONDOWN, 1, point);
+            SendMessageW(button, WM_LBUTTONUP, 0, point);
+        }
+        assert_eq!(sent.take(), [UiAction::Import(String::new())]);
+        assert_eq!(unsafe { GetFocus() }, button);
+        assert_eq!(count(&pixels(&ui, Id::Import), FOCUS), 0);
+    }
+
+    #[test]
+    fn resume_uses_a_bright_fill_only_when_available() {
+        let (mut ui, _) = open();
+        ui.render(&ViewState::default());
+        assert_eq!(count(&pixels(&ui, Id::Resume), ACCENT), 0);
+        ui.render(&ViewState {
+            can_resume: true,
+            ..ViewState::default()
+        });
+        assert!(count(&pixels(&ui, Id::Resume), ACCENT) > 100);
     }
 
     #[test]
     fn reopening_loading_transport_restores_pause_action_and_animation_policy() {
         let pending = ViewState {
             loading: true,
+            loading_percent: 75,
             play_requested: true,
             ..model(false)
         };
@@ -1054,7 +1112,7 @@ mod tests {
             let (mut ui, sent) = open();
             ui.render(&pending);
             let button = ui.state[Id::PlayPause];
-            assert_eq!(get_text(button), "Loading, Pause");
+            assert_eq!(get_text(button), "Loading 75%, Pause");
             assert!(!timer(&ui, Id::PlayPause, lists::SPIN_TIMER));
             settings(&ui, false, true);
             assert!(timer(&ui, Id::PlayPause, lists::SPIN_TIMER));
@@ -1242,7 +1300,12 @@ mod tests {
             activate();
             assert!(visible(&ui, Id::Recordings));
             assert_eq!(unsafe { GetFocus() }, ui.state[Id::Recordings]);
-            for id in [Id::Video, Id::ConfirmRecording, Id::ToggleRecordings] {
+            for id in [
+                Id::Suggestions,
+                Id::Video,
+                Id::ConfirmRecording,
+                Id::ToggleRecordings,
+            ] {
                 key(&ui, VK_TAB);
                 assert_eq!(unsafe { GetFocus() }, ui.state[id]);
             }

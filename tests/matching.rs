@@ -64,13 +64,19 @@ fn credit_prefix_and_featured_artist_names_normalize_with_punctuation_and_unicod
 }
 
 #[test]
-fn a_featured_artist_requires_credit_even_when_the_primary_artist_matches() {
+fn one_artist_is_enough_even_for_unverified_uploads() {
     let track = track("Song", &["Lead", "Guest"], Some(210_000));
-    review_both_orders(&track, vec![candidate("ABCDEFGHIJK", "Song", "Lead")]);
+    for artist in ["Lead", "Guest", "Other & Guest"] {
+        assert_eq!(
+            choose_recording(&track, &[candidate("ABCDEFGHIJK", "Song", artist)]),
+            accepted("ABCDEFGHIJK")
+        );
+    }
+    review_both_orders(&track, vec![candidate("ABCDEFGHIJK", "Song", "Other")]);
 }
 
 #[test]
-fn studio_recording_does_not_match_other_editions() {
+fn studio_recording_outranks_variants_that_also_reach_the_threshold() {
     let track = track("Song", &["Lead"], Some(210_000));
     let editions = [
         candidate("AAAAAAAAAAA", "Song (Live at Hall)", "Lead"),
@@ -78,7 +84,12 @@ fn studio_recording_does_not_match_other_editions() {
         candidate("CCCCCCCCCCC", "Song (Cover)", "Lead"),
         candidate("DDDDDDDDDDD", "Song [Acoustic Version]", "Lead"),
     ];
-    review_both_orders(&track, editions.to_vec());
+    for row in &editions {
+        assert_eq!(
+            choose_recording(&track, std::slice::from_ref(row)),
+            MatchDecision::Accepted(row.video_id.clone())
+        );
+    }
     let mut includes_studio = editions.to_vec();
     includes_studio.push(candidate("ZZZZZZZZZZZ", "Song (Official Video)", "Lead"));
     assert_eq!(
@@ -88,7 +99,7 @@ fn studio_recording_does_not_match_other_editions() {
 }
 
 #[test]
-fn a_named_live_edition_requires_agreement_on_the_version() {
+fn matching_live_venue_earns_the_edition_bonus() {
     let track = track("Song - Live at Hall", &["Lead"], Some(210_000));
     let wrong_live = candidate("AAAAAAAAAAA", "Song (Live at Arena)", "Lead");
     let hall = candidate("BBBBBBBBBBB", "Song (Live at Hall)", "Lead");
@@ -109,16 +120,20 @@ fn words_in_a_real_title_need_no_edition() {
 }
 
 #[test]
-fn duration_difference_allows_exactly_ten_seconds() {
+fn duration_difference_over_thirty_seconds_still_scores_five() {
     let track = track("Song", &["Lead"], Some(210_000));
     let edge = Candidate {
-        duration_ms: Some(220_000),
+        duration_ms: Some(240_000),
         ..candidate("ABCDEFGHIJK", "Song", "Lead")
     };
     let beyond = Candidate {
-        duration_ms: Some(220_001),
+        duration_ms: Some(240_001),
         ..candidate("ZYXWVUTSRQP", "Song", "Lead")
     };
+    assert_eq!(
+        choose_recording(&track, std::slice::from_ref(&beyond)),
+        accepted("ZYXWVUTSRQP")
+    );
     assert_eq!(
         choose_recording(&track, &[beyond, edge]),
         accepted("ABCDEFGHIJK")
@@ -126,13 +141,16 @@ fn duration_difference_allows_exactly_ten_seconds() {
 }
 
 #[test]
-fn missing_duration_requires_official_evidence() {
+fn missing_duration_uses_lowest_duration_score() {
     let track = track("Song", &["Lead"], Some(210_000));
     let missing_duration = Candidate {
         duration_ms: None,
         ..candidate("ABCDEFGHIJK", "Song", "Lead")
     };
-    review_both_orders(&track, vec![missing_duration.clone()]);
+    assert_eq!(
+        choose_recording(&track, std::slice::from_ref(&missing_duration)),
+        accepted("ABCDEFGHIJK")
+    );
     let official = Candidate {
         official: true,
         ..missing_duration
@@ -173,11 +191,26 @@ fn duplicate_video_ids_do_not_make_a_single_recording_ambiguous() {
 }
 
 #[test]
-fn two_supported_distinct_recordings_require_review_in_any_order() {
+fn ties_use_closest_duration_then_stable_id() {
     let track = track("Song", &["Lead"], Some(210_000));
     let a = candidate("ABCDEFGHIJK", "Song", "Lead");
-    let b = candidate("ZYXWVUTSRQP", "Song", "Lead");
-    review_both_orders(&track, vec![a, b]);
+    let mut b = candidate("ZYXWVUTSRQP", "Song", "Lead");
+    assert_eq!(
+        choose_recording(&track, &[b.clone(), a.clone()]),
+        accepted("ABCDEFGHIJK")
+    );
+    b.duration_ms = Some(211_000);
+    assert_eq!(
+        choose_recording(&track, &[b.clone(), a.clone()]),
+        accepted("ABCDEFGHIJK")
+    );
+    b.duration_ms = Some(210_000);
+    let mut farther = a;
+    farther.duration_ms = Some(210_450);
+    assert_eq!(
+        choose_recording(&track, &[farther, b]),
+        accepted("ZYXWVUTSRQP")
+    );
 }
 
 fn fixture(script: &str) -> (tempfile::TempDir, Source) {
@@ -284,4 +317,292 @@ if ($args[-1] -like 'ytsearch*') {
         .search_candidates(&wanted, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(choose_recording(&wanted, &rows), accepted("BBBBBBBBBBB"));
+}
+
+#[test]
+fn project_suffix_and_missing_guest_can_reach_exactly_75() {
+    let wanted = track("Hero", &["Mili", "Guest"], Some(210_000));
+    let mut row = candidate("ABCDEFGHIJK", "Mili - Hero [Limbus Company]", "Mili");
+    row.official = true;
+    row.duration_ms = Some(230_000);
+    assert_eq!(
+        choose_recording(&wanted, &[row.clone()]),
+        accepted("ABCDEFGHIJK")
+    );
+    for label in [
+        "Nightcore",
+        "Sped Up",
+        "Slowed + Reverb",
+        "Live at Hall",
+        "Extended Mix",
+        "Male Cover",
+        "Loop",
+        "Piano Version",
+        "Remix",
+        "Instrumental",
+    ] {
+        row.title = format!("Mili - Hero [{label}]");
+        review_both_orders(&wanted, vec![row.clone()]);
+    }
+}
+
+#[test]
+fn personal_channel_can_credit_artists_in_either_order() {
+    let wanted = track("Compass", &["Mili"], Some(200_000));
+    for title in ["[MV] Compass - Mili", "Mili - Compass (Lyrics)"] {
+        let mut row = candidate("ABCDEFGHIJK", title, "");
+        row.artists.clear();
+        assert_eq!(choose_recording(&wanted, &[row]), accepted("ABCDEFGHIJK"));
+    }
+}
+
+#[test]
+fn official_metadata_can_match_only_a_guest() {
+    let wanted = track("Song", &["Lead", "Guest"], Some(210_000));
+    let mut row = candidate("ABCDEFGHIJK", "Song", "Guest");
+    row.official = true;
+    row.artists.push("Writer".into());
+    assert_eq!(
+        choose_recording(&wanted, std::slice::from_ref(&row)),
+        accepted("ABCDEFGHIJK")
+    );
+    row.artists.push("Lead".into());
+    assert_eq!(choose_recording(&wanted, &[row]), accepted("ABCDEFGHIJK"));
+}
+
+#[test]
+fn second_query_resolves_and_stops_before_topic() {
+    let (_dir, source) = fixture(
+        r#"
+switch ($args[-1]) {
+ 'ytsearch5:Song (feat. Guest) Lead Guest' { }
+ 'ytsearch5:Song Lead Official Audio' { '{"id":"AAAAAAAAAAA","title":"Song","artists":["Lead","Guest"],"duration":210}' }
+ default { exit 2 }
+}
+"#,
+    );
+    let wanted = track("Song (feat. Guest)", &["Lead", "Guest"], Some(210_000));
+    let rows = source
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(choose_recording(&wanted, &rows), accepted("AAAAAAAAAAA"));
+}
+
+#[test]
+fn topic_combines_results_and_keeps_the_required_version() {
+    let (_dir, source) = fixture(
+        r#"
+switch ($args[-1]) {
+ 'ytsearch5:Song (Live at Hall) Lead' { '{"id":"AAAAAAAAAAA","title":"Song (Live at Arena)","artist":"Lead","duration":260}' }
+ 'ytsearch5:song live at hall Lead Official Audio' { '{"id":"AAAAAAAAAAA","title":"Song (Live at Arena)","artist":"Lead","duration":260}' }
+ 'ytsearch5:song live at hall Lead Topic' { '{"id":"BBBBBBBBBBB","title":"Song (Live at Hall)","artist":"Lead","duration":210}' }
+ default { exit 2 }
+}
+"#,
+    );
+    let wanted = track("Song (Live at Hall)", &["Lead"], Some(210_000));
+    let rows = source
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(choose_recording(&wanted, &rows), accepted("BBBBBBBBBBB"));
+}
+
+#[test]
+fn accent_folding_requires_official_evidence_and_supports_vietnamese() {
+    let wanted = track("Đêm", &["Lead", "Guest"], Some(210_000));
+    let mut row = candidate("ABCDEFGHIJK", "Lead × Guest - Dem", "Lead");
+    review_both_orders(&wanted, vec![row.clone()]);
+    row.official = true;
+    assert_eq!(choose_recording(&wanted, &[row]), accepted("ABCDEFGHIJK"));
+}
+
+#[test]
+fn rate_limit_on_fallback_is_retryable() {
+    let (_dir, source) = fixture(
+        r#"
+switch ($args[-1]) {
+ 'ytsearch5:Song Lead' { '{"id":"AAAAAAAAAAA","title":"Song (Remix)","artist":"Lead","duration":260}' }
+ 'ytsearch5:Song Lead Official Audio' { [Console]::Error.WriteLine('ERROR: HTTP Error 429: Too Many Requests'); exit 1 }
+ default { exit 2 }
+}
+"#,
+    );
+    let wanted = track("Song", &["Lead"], Some(210_000));
+    assert!(matches!(
+        source.search_candidates(&wanted, &AtomicBool::new(false)),
+        Err(SourceError::Network(_))
+    ));
+}
+
+#[test]
+fn daily_mix_audio_and_studio_credits_are_removed_in_layers() {
+    let blame = track(
+        "Blame (feat. John Newman)",
+        &["Calvin Harris", "John Newman"],
+        Some(212960),
+    );
+    for label in [
+        "(Audio)",
+        "[Audio]",
+        "(HD)",
+        "[HQ]",
+        "(Official Audio HD)",
+        "(Official Music HQ Sound)",
+        "(Official Lyrics)",
+    ] {
+        let mut row = candidate(
+            "HJb0VYVtaNc",
+            &format!("Calvin Harris - Blame {label} ft. John Newman 🎵"),
+            "Calvin Harris",
+        );
+        row.duration_ms = Some(212000);
+        assert_eq!(choose_recording(&blame, &[row]), accepted("HJb0VYVtaNc"));
+    }
+    let jagger = track(
+        r#"Moves Like Jagger - Studio Recording From "The Voice" Performance"#,
+        &["Maroon 5", "Christina Aguilera"],
+        Some(201493),
+    );
+    let mut row = candidate(
+        "suRsxpoAc5w",
+        "Moves Like Jagger - Maroon 5 featuring Christina Aguilera",
+        "Maroon 5",
+    );
+    row.official = true;
+    row.duration_ms = Some(203000);
+    assert_eq!(
+        choose_recording(&jagger, &[row.clone()]),
+        accepted("suRsxpoAc5w")
+    );
+    // A project title, partial credits and mismatched edition score only 70.
+    for version in ["Radio Edit", "The Voice Live Premiere", "Cover", "Remix"] {
+        row.title = format!("Moves Like Jagger ({version})");
+        review_both_orders(&jagger, vec![row.clone()]);
+    }
+}
+
+#[test]
+fn daily_mix_pompeii_prefers_matching_channel_when_duration_ties() {
+    let wanted = track("Pompeii", &["Bastille"], Some(214147));
+    let mut audio = candidate(
+        "O3R36x_u-CY",
+        "Bastille - Pompeii (Official Audio)",
+        "Bastille",
+    );
+    audio.duration_ms = Some(214000);
+    let mut lyric = audio.clone();
+    lyric.video_id = VideoId("ilLEuwH4hws".into());
+    lyric.channel = Some("BASTILLEvideos".into());
+    let mut other = candidate("cvQ2LF3hyuY", "Pompeii", "Bastille");
+    other.duration_ms = Some(216000);
+    assert_eq!(
+        choose_recording(&wanted, &[audio, other, lyric]),
+        accepted("ilLEuwH4hws")
+    );
+}
+
+#[test]
+fn recognized_film_context_needs_enough_other_evidence() {
+    let wanted = track("Song", &["Đức Anh"], Some(210000));
+    let mut row = candidate(
+        "ABCDEFGHIJK",
+        "Song (From the Motion Picture Example)",
+        "DUC-ANH",
+    );
+    assert_eq!(
+        choose_recording(&wanted, &[row.clone()]),
+        accepted("ABCDEFGHIJK")
+    );
+    row.duration_ms = Some(240001);
+    assert_eq!(
+        choose_recording(&wanted, std::slice::from_ref(&row)),
+        accepted("ABCDEFGHIJK")
+    );
+    row.duration_ms = Some(210000);
+    for title in ["Song (Other Song)", "Other Song (Official Audio Remix)"] {
+        row.title = title.into();
+        review_both_orders(&wanted, vec![row.clone()]);
+    }
+}
+
+#[test]
+fn verified_artist_channel_suffixes_and_unverified_lookalikes() {
+    let (_dir, source) = fixture(
+        r#"
+if ($args[-1] -notlike 'ytsearch*') { exit 2 }
+'{"id":"AAAAAAAAAAA","title":"Pompeii","artist":"Bastille","channel":"BASTILLEvideos","channel_is_verified":true,"duration":214}'
+'{"id":"BBBBBBBBBBB","title":"Pompeii","artist":"Bastille","channel":"BastilleVEVO","duration":214}'
+'{"id":"CCCCCCCCCCC","title":"Pompeii","artist":"Bastille","channel":"BastilleFanMusic","channel_is_verified":true,"duration":214}'
+"#,
+    );
+    let wanted = track("Pompeii", &["Bastille"], Some(214147));
+    let rows = source
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert!(rows[0].official);
+    assert!(!rows[1].official && !rows[2].official);
+}
+
+#[test]
+fn daily_mix_duo_with_and_partial_credits_are_independent_of_title() {
+    for (song, artists, video) in [
+        (
+            "Dreamer",
+            vec![r"Axwell /\ Ingrosso", "Axwell", "Sebastian Ingrosso"],
+            "Axwell Λ Ingrosso - Dreamer",
+        ),
+        (
+            "It Ain't Me (with Selena Gomez)",
+            vec!["Kygo", "Selena Gomez"],
+            "Kygo & Selena Gomez - It Ain't Me (Audio)",
+        ),
+        (
+            "Better Off (Alone, Pt. III)",
+            vec!["Alan Walker", "Just Like Earth", "Vikkstar"],
+            "Alan Walker, Dash Berlin & Vikkstar - Better Off (Alone, Pt. III)",
+        ),
+        (
+            "I Could Be The One (Avicii Vs. Nicky Romero) - Radio Edit",
+            vec!["Avicii", "Nicky Romero"],
+            "Avicii vs Nicky Romero - I Could Be The One (Radio Edit)",
+        ),
+        (
+            "Reload - Radio Edit",
+            vec!["Sebastian Ingrosso", "Tommy Trash", "John Martin"],
+            "Sebastian Ingrosso & Tommy Trash ft. John Martin - Reload (Vocal Edit/ Radio Edit)",
+        ),
+        (
+            "Summertime Sadness (Lana Del Rey Vs. Cedric Gervais) - Cedric Gervais Remix",
+            vec!["Lana Del Rey", "Cedric Gervais"],
+            "Lana Del Rey - Summertime Sadness (Cedric Gervais Remix) (Lyrics)",
+        ),
+    ] {
+        let wanted = track(song, &artists, Some(210000));
+        let mut row = candidate("ABCDEFGHIJK", video, "");
+        row.artists.clear();
+        assert_eq!(
+            choose_recording(&wanted, &[row]),
+            accepted("ABCDEFGHIJK"),
+            "{song}"
+        );
+    }
+}
+
+#[test]
+fn long_video_still_gets_missing_artist_metadata() {
+    let (_dir, source) = fixture(
+        r#"
+switch ($args[-1]) {
+ 'ytsearch5:Song Lead Guest' { '{"id":"AAAAAAAAAAA","title":"Song","duration":260}' }
+ 'https://www.youtube.com/watch?v=AAAAAAAAAAA' { '{"id":"AAAAAAAAAAA","title":"Song","artist":"Guest","duration":260}' }
+ default { exit 2 }
+}
+"#,
+    );
+    let wanted = track("Song", &["Lead", "Guest"], Some(210000));
+    let rows = source
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(choose_recording(&wanted, &rows), accepted("AAAAAAAAAAA"));
 }

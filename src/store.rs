@@ -105,6 +105,14 @@ impl<'a> RecordingScope<'a> {
     }
 }
 
+pub(crate) struct RecordingItem {
+    pub id: TrackId,
+    pub title: String,
+    pub artists: Vec<String>,
+    pub video: Option<VideoId>,
+    pub candidates: Vec<Candidate>,
+}
+
 pub struct Store {
     db: Connection,
 }
@@ -782,6 +790,65 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// One row per scoped song, including manual choices but excluding automatic matches.
+    pub(crate) fn recording_items(&self, scope: RecordingScope<'_>) -> Result<Vec<RecordingItem>> {
+        let mut query = self.db.prepare(
+            "SELECT m.spotify_id,t.title,t.artists,m.video_id,m.candidates
+             FROM recording_matches m JOIN tracks t ON t.provider=1 AND t.id=m.spotify_id
+             WHERE m.account IS ?1 AND m.origin IN ('review','manual')
+             ORDER BY m.spotify_id",
+        )?;
+        let mut rows = query.query([scope.account()])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut candidates: Vec<Candidate> = match row.get::<_, Option<String>>(4)? {
+                Some(json) => serde_json::from_str(&json)?,
+                None => Vec::new(),
+            };
+            let mut seen = HashSet::new();
+            candidates.retain(|candidate| seen.insert(candidate.video_id.clone()));
+            items.push(RecordingItem {
+                id: TrackId::Spotify(row.get(0)?),
+                title: row.get(1)?,
+                artists: serde_json::from_str(&row.get::<_, String>(2)?)?,
+                video: row.get::<_, Option<String>>(3)?.map(VideoId),
+                candidates,
+            });
+        }
+        Ok(items)
+    }
+
+    pub(crate) fn dismiss_review(
+        &mut self,
+        scope: RecordingScope<'_>,
+        key: &TrackId,
+    ) -> Result<()> {
+        if let TrackId::Spotify(id) = key {
+            self.db.execute(
+                "DELETE FROM recording_matches WHERE account IS ?1 AND spotify_id=?2 AND origin='review'",
+                (scope.account(), id),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn forget_recording(
+        &mut self,
+        scope: RecordingScope<'_>,
+        key: &TrackId,
+        video: &VideoId,
+    ) -> Result<bool> {
+        let TrackId::Spotify(id) = key else {
+            return Ok(false);
+        };
+        let removed = self.db.execute(
+            "DELETE FROM recording_matches
+             WHERE account IS ?1 AND spotify_id=?2 AND origin='manual' AND video_id=?3",
+            (scope.account(), id, &video.0),
+        )?;
+        Ok(removed != 0)
     }
 
     pub(crate) fn recording_review_keys<'a>(

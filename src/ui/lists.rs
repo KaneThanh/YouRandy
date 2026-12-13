@@ -1,10 +1,13 @@
 //! The rows of the lists: their drawing, icons, hover and keys.
 
 use windows_sys::Win32::{
-    Graphics::Gdi::{RectVisible, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT},
+    Graphics::Gdi::{
+        ClientToScreen, RectVisible, ScreenToClient, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+        COLOR_HIGHLIGHTTEXT,
+    },
     UI::Input::KeyboardAndMouse::{
-        GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_DOWN,
-        VK_ESCAPE, VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
+        GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_C, VK_CONTROL, VK_DELETE,
+        VK_DOWN, VK_ESCAPE, VK_F5, VK_H, VK_RETURN, VK_SPACE, VK_UP,
     },
 };
 
@@ -24,6 +27,7 @@ pub(super) const SPIN_TIMER: usize = 0x5903;
 pub(super) const SPIN_FRAME_MS: u32 = 40;
 /// One turn of the circle on a playlist that is being read.
 const SPIN_MS: u128 = 1_000;
+const COPYABLE_LISTS: [Id; 4] = [Id::Tracks, Id::Queue, Id::Recordings, Id::Unavailable];
 
 /// An icon at the right end of a row; without an action it is drawn disabled.
 struct RowIcon {
@@ -127,6 +131,17 @@ impl WindowState {
         } else {
             row
         };
+        if id == Id::Recordings {
+            return self
+                .recording_index(row)
+                .and_then(|index| {
+                    self.recording_items
+                        .borrow()
+                        .get(index)
+                        .map(|item| item.label.clone())
+                })
+                .unwrap_or_default();
+        }
         if id == Id::SavedPlaylists {
             return self
                 .saved_playlists
@@ -152,6 +167,17 @@ impl WindowState {
         // The borrow ends before the lookup runs.
         let track = Rc::clone(&self.track_rows.borrow()[index]);
         track(row)
+    }
+
+    fn track_title(&self, id: Id, row: usize) -> Option<String> {
+        match id {
+            Id::Recordings => {
+                let index = self.recording_index(row)?;
+                Some(self.recording_items.borrow().get(index)?.title.clone())
+            }
+            Id::Unavailable => Some(self.label(id, row)),
+            _ => self.track(id, row).map(|track| track.title),
+        }
     }
 
     fn favourite(&self, id: Id, row: usize) -> bool {
@@ -191,6 +217,17 @@ impl WindowState {
                     4,
                     vec![(Icon::Up, up), (Icon::Down, down), (Icon::Remove, remove)],
                 )
+            }
+            Id::Recordings if self.recorded.get() => (
+                4,
+                0,
+                vec![
+                    (Icon::Check, None),
+                    (Icon::Trash, self.dismiss_action(id, row)),
+                ],
+            ),
+            Id::Recordings | Id::Unavailable => {
+                (4, 0, vec![(Icon::Trash, self.dismiss_action(id, row))])
             }
             Id::SavedPlaylists => (
                 4,
@@ -245,6 +282,29 @@ impl WindowState {
         icons.into_iter().enumerate().map(place).collect()
     }
 
+    fn dismiss_action(&self, id: Id, row: usize) -> Option<UiAction> {
+        match id {
+            Id::Unavailable => self
+                .unavailable_keys
+                .borrow()
+                .get(row)
+                .cloned()
+                .map(UiAction::DismissUnavailable),
+            Id::Recordings => {
+                let idx = self.recording_index(row)?;
+                let items = self.recording_items.borrow();
+                let item = items.get(idx)?;
+                Some(match &item.video {
+                    Some(video) => {
+                        UiAction::ForgetRecording(item.track.clone(), item.public, video.clone())
+                    }
+                    None => UiAction::DismissReview(item.track.clone(), item.public),
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn icon_at(&self, id: Id, row: usize, point: POINT) -> Option<RowIcon> {
         let area = row_rect(self[id], row)?;
         let mut icons = self.icons(id, row, area).into_iter();
@@ -293,7 +353,15 @@ impl WindowState {
         };
         let action = match self.icon_at(id, row, point) {
             // The first click on Retry may have put Cancel in its place.
-            Some(_) if double && matches!(id, Id::Playlists | Id::SavedPlaylists) => None,
+            Some(_)
+                if double
+                    && matches!(
+                        id,
+                        Id::Playlists | Id::SavedPlaylists | Id::Recordings | Id::Unavailable
+                    ) =>
+            {
+                None
+            }
             Some(icon) => icon.action,
             None => match id {
                 Id::SavedPlaylists if !double => {
@@ -332,6 +400,9 @@ impl WindowState {
             row
         };
         Some(match (id, key, alt) {
+            (Id::Unavailable | Id::Recordings, VK_DELETE, false) => {
+                return self.dismiss_action(id, row)
+            }
             (Id::SavedPlaylists, VK_DELETE, false) => {
                 UiAction::ForgetLink(self.saved_playlists.borrow().get(row)?.id.clone())
             }
@@ -408,6 +479,12 @@ impl WindowState {
                     return CDRF_SKIPDEFAULT as isize;
                 }
             }
+            LVN_ITEMCHANGED if id == Id::Recordings => {
+                let item = unsafe { &*(lparam as *const NMLISTVIEW) };
+                if (item.uOldState ^ item.uNewState) & LVIS_SELECTED != 0 {
+                    self.recording_selection_changed();
+                }
+            }
             LVN_GETDISPINFOW => {
                 let item = unsafe { &(*(lparam as *const NMLVDISPINFOW)).item };
                 if item.mask & LVIF_TEXT != 0 {
@@ -477,6 +554,12 @@ impl WindowState {
             Some(Icon::Heart) => "Add to favourites",
             Some(Icon::HeartFilled) => "Remove from favourites",
             Some(Icon::Add) => "Add to opening tracks",
+            Some(Icon::Check) => "Recording confirmed",
+            Some(Icon::Trash) if id == Id::Recordings && self.recorded.get() => {
+                "Remove saved recording"
+            }
+            Some(Icon::Trash) if id == Id::Recordings => "Dismiss until the next lookup",
+            Some(Icon::Trash) if id == Id::Unavailable => "Dismiss until the next playback attempt",
             Some(Icon::Trash) => "Delete saved link",
             Some(Icon::Remove) => "Remove",
             Some(Icon::Up) => "Move up",
@@ -568,7 +651,7 @@ impl WindowState {
             Id::Playlists => (18, 10, 4),
             Id::Queue => (24, 10, 4),
             Id::SavedPlaylists => (0, 4, 4),
-            Id::Unavailable => (0, 0, 0),
+            Id::Unavailable | Id::Recordings => (0, 0, 4),
             _ => (28, 12, 12),
         };
         let span = |left: i32, right: i32| RECT {
@@ -814,13 +897,15 @@ impl WindowState {
                 highlight(icon.area, px(8) as f32);
             }
             let color = match icon.icon {
+                Icon::Check => accent,
                 _ if icon.action.is_none() && high_contrast => Color::system(COLOR_GRAYTEXT),
                 _ if icon.action.is_none() => theme::TEXT_DISABLED,
                 Icon::HeartFilled => accent,
                 _ if hovered => text,
                 _ => secondary,
             };
-            painter.icon(icon.icon, icon.area, 15, color);
+            let size = if icon.icon == Icon::Check { 18 } else { 15 };
+            painter.icon(icon.icon, icon.area, size, color);
         }
     }
 }
@@ -852,11 +937,7 @@ pub(super) unsafe extern "system" fn list_proc(
                 leave.hwndTrack = list;
                 unsafe { TrackMouseEvent(&mut leave) };
             }
-            let point = POINT {
-                x: lparam as i16 as i32,
-                y: (lparam >> 16) as i16 as i32,
-            };
-            state.set_hover(id, Some(point));
+            state.set_hover(id, Some(message_point(lparam)));
         }
         // The pointer may already be over another list.
         WM_MOUSELEAVE if state.hover.get().is_some_and(|hover| hover.list == id) => {
@@ -870,6 +951,47 @@ pub(super) unsafe extern "system" fn list_proc(
             if lparam & (1 << 30) == 0 {
                 if let Some(row) = state.focused_row(id) {
                     state.choose_saved_link(row);
+                }
+            }
+            return 0;
+        }
+        WM_CONTEXTMENU if COPYABLE_LISTS.contains(&id) => {
+            let target = if lparam == -1 {
+                state.focused_row(id).and_then(|row| {
+                    let rect = row_rect(list, row)?;
+                    let mut point = POINT {
+                        x: rect.left,
+                        y: rect.bottom,
+                    };
+                    (unsafe { ClientToScreen(list, &mut point) } != 0).then_some((point, row))
+                })
+            } else {
+                let point = message_point(lparam);
+                let mut local = point;
+                if unsafe { ScreenToClient(list, &mut local) } != 0 {
+                    row_at(list, local).map(|row| (point, row))
+                } else {
+                    None
+                }
+            };
+            if let Some((point, row)) = target {
+                if let Some(title) = state.track_title(id, row) {
+                    clipboard::copy_title_menu(state.window, point, &title);
+                }
+            }
+            return 0;
+        }
+        WM_KEYDOWN
+            if COPYABLE_LISTS.contains(&id)
+                && wparam == VK_C as usize
+                && unsafe { GetKeyState(VK_CONTROL.into()) } < 0 =>
+        {
+            if lparam & (1 << 30) == 0 {
+                if let Some(title) = state
+                    .focused_row(id)
+                    .and_then(|row| state.track_title(id, row))
+                {
+                    clipboard::copy_title(state.window, &title);
                 }
             }
             return 0;
@@ -1060,6 +1182,138 @@ mod tests {
                 DispatchMessageW(&message);
             }
         }
+    }
+
+    #[test]
+    fn recording_search_folder_and_dismissals_target_visible_songs() {
+        let (mut ui, receive) = open(96);
+        let song = |name: &str, artist: &str, recorded: bool| RecordingRow {
+            track: TrackId::Spotify(name.into()),
+            public: true,
+            title: name.into(),
+            label: format!("{name} · {artist}"),
+            video: recorded.then(|| VideoId("aaaaaaaaaaa".into())),
+            candidates: vec![],
+        };
+        let pending = song("Đêm", "Hồng", false);
+        let saved = song("Saved", "Artist", true);
+        let removed = TrackId::YouTube(VideoId("bbbbbbbbbbb".into()));
+        let mut model = ViewState {
+            recordings: Rc::new(vec![
+                song("First", "Artist", false),
+                pending.clone(),
+                saved.clone(),
+            ]),
+            unavailable: Rows::new(1, |_| "Gone".into()),
+            unavailable_keys: Rc::new(vec![removed.clone()]),
+            ..model()
+        };
+        ui.render(&model);
+        let button = |ui: &Ui, id| {
+            ui.state.command(id as u16);
+        };
+        button(&ui, Id::ToggleRecordings);
+        let list = ui.state[Id::Recordings];
+        let count = || unsafe { SendMessageW(list, LVM_GETITEMCOUNT, 0, 0) };
+        assert_eq!(count(), 2);
+        let search = ui.state[Id::ReviewSearch];
+        set_text(search, "hong DEM");
+        assert_eq!(count(), 1);
+        assert_eq!(ui.state.label(Id::Recordings, 0), pending.label);
+        assert_eq!(ui.state.track_title(Id::Recordings, 0), Some("Đêm".into()));
+        assert_eq!(ui.state.track_title(Id::Recordings, 1), None);
+        let icon = |ui: &Ui, id: Id| {
+            ui.state
+                .content(id, 0, row_rect(ui.state[id], 0))
+                .icons
+                .remove(0)
+        };
+        let trash = icon(&ui, Id::Recordings);
+        assert_eq!(trash.icon, Icon::Trash);
+        click(list, trash.area.left + 10, trash.area.top + 10);
+        assert_eq!(
+            receive.try_recv().unwrap(),
+            UiAction::DismissReview(pending.track.clone(), true)
+        );
+        set_text(search, "");
+        focus(list, 1);
+        set_text(ui.state[Id::Video], "aaaaaaaaaaa");
+        Rc::make_mut(&mut model.recordings).insert(0, song("New", "Artist", false));
+        ui.render(&model);
+        assert_eq!(ui.state.selected_recording(), Some(pending));
+        assert_eq!(get_text(ui.state[Id::Video]), "aaaaaaaaaaa");
+        button(&ui, Id::ToggleRecorded);
+        assert_eq!(count(), 1);
+        assert_eq!(ui.state.label(Id::Recordings, 0), saved.label);
+        assert_eq!(
+            ui.state.track_title(Id::Recordings, 0),
+            Some("Saved".into())
+        );
+        assert!(get_text(ui.state[Id::Video]).is_empty());
+        let row = row_rect(list, 0);
+        click(list, 24, (row.top + row.bottom) / 2);
+        assert_eq!(
+            get_text(ui.state[Id::Video]),
+            "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+        );
+        set_text(ui.state[Id::Video], "https://youtu.be/bbbbbbbbbbb");
+        let action = ui.state.command(Id::ConfirmRecording as u16);
+        assert_eq!(
+            action,
+            Some(UiAction::ConfirmRecording(
+                saved.track.clone(),
+                true,
+                VideoId("bbbbbbbbbbb".into()),
+            ))
+        );
+        let trash = ui.state.icons(Id::Recordings, 0, row).remove(1);
+        assert_eq!(trash.icon, Icon::Trash);
+        click(list, trash.area.left + 10, trash.area.top + 10);
+        assert_eq!(
+            receive.try_recv().unwrap(),
+            UiAction::ForgetRecording(saved.track.clone(), true, VideoId("aaaaaaaaaaa".into()))
+        );
+        let check = icon(&ui, Id::Recordings);
+        assert_eq!(check.icon, Icon::Check);
+        assert!(check.action.is_none());
+        let pixels = picture(list);
+        // The diagonal glyph is antialiased against the dark background.
+        let mut cyan = 0;
+        let mut brightest = 0;
+        for x in check.area.left..check.area.right {
+            for y in check.area.top..check.area.bottom {
+                let pixel = pixels.pixel(x, y);
+                if pixel & 255 > brightest & 255 {
+                    brightest = pixel;
+                }
+                if (pixel >> 16) & 255 < 60 && (pixel >> 8) & 255 > 135 && pixel & 255 > 155 {
+                    cyan += 1;
+                }
+            }
+        }
+        assert!(cyan >= 6, "{cyan} cyan pixels, peak {brightest:08x}");
+        button(&ui, Id::ToggleRecorded);
+        assert_eq!(count(), 3);
+        button(&ui, Id::ToggleUnavailable);
+        assert_eq!(
+            ui.state.track_title(Id::Unavailable, 0),
+            Some("Gone".into())
+        );
+        let trash = icon(&ui, Id::Unavailable);
+        click(
+            ui.state[Id::Unavailable],
+            trash.area.left + 10,
+            trash.area.top + 10,
+        );
+        assert_eq!(
+            receive.try_recv().unwrap(),
+            UiAction::DismissUnavailable(removed)
+        );
+        model.recordings = Rc::new(vec![saved]);
+        ui.render(&model);
+        assert_eq!(get_text(ui.state[Id::ToggleRecordings]), "Recorded (1)");
+        button(&ui, Id::ToggleRecordings);
+        assert_eq!(icon(&ui, Id::Recordings).icon, Icon::Check);
     }
 
     #[test]

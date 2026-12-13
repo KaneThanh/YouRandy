@@ -31,7 +31,7 @@ use crate::{
     spotify_auth::SpotifyAuth,
     spotify_public::SpotifyPublicReader,
     store::{SavedPlaylist, SessionSnapshot, Store, StoreError},
-    ui::{self, PlaylistState, RecordingRows, Rows, TrackRow, Ui, UiAction, ViewState},
+    ui::{self, PlaylistState, RecordingRow, Rows, TrackRow, Ui, UiAction, ViewState},
     windows_host::{MediaCommand, SingleInstance, TrayCommand, WindowsHost},
 };
 
@@ -474,7 +474,7 @@ impl Filter {
 }
 
 /// Lowercase without Vietnamese or other accents, so "hon hop" finds "Hỗn hợp".
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     use unicode_normalization::{char::is_combining_mark, UnicodeNormalization};
     text.nfd()
         .filter(|c| !is_combining_mark(*c))
@@ -534,6 +534,7 @@ pub struct Desktop {
     /// Position and length of the loaded track; only the displayed second matters.
     progress: (u64, Option<u64>),
     seekable: bool,
+    preparation_percent: u8,
     progress_changed: bool,
     timing: Option<File>,
     load_timing: Option<LoadTiming>,
@@ -642,6 +643,7 @@ impl Desktop {
             dirty: true,
             progress: (0, None),
             seekable: false,
+            preparation_percent: 0,
             progress_changed: false,
             timing: None,
             load_timing: None,
@@ -694,6 +696,7 @@ impl Desktop {
                 | DesktopEvent::Player(
                     PlayerEvent::Progress { .. }
                         | PlayerEvent::Duration { .. }
+                        | PlayerEvent::CachePercent { .. }
                         | PlayerEvent::Seekable { .. }
                 )
         );
@@ -836,6 +839,7 @@ impl Desktop {
                 self.update_session(input, now, &mut effects);
             }
             DesktopEvent::Player(event) => {
+                let old_buffer = self.session.buffering_percent();
                 self.measure_audio(&event, now);
                 self.track_progress(&event);
                 let started = matches!(event, PlayerEvent::PlaybackRestarted { generation }
@@ -854,6 +858,8 @@ impl Desktop {
                     _ => Input::Player(event),
                 };
                 self.update_session(input, now, &mut effects);
+                self.dirty |=
+                    self.session.loading() && self.session.buffering_percent() != old_buffer;
                 if started {
                     self.streams.failed.clear();
                     self.streams.failed_matches.clear();
@@ -1180,6 +1186,46 @@ impl Desktop {
             }
             UiAction::DisconnectSpotify if self.spotify.is_some() => {
                 self.disconnect_spotify(now, effects)
+            }
+            UiAction::DismissReview(track, public) => {
+                match self
+                    .recordings
+                    .dismiss(&track, public, &mut self.store.borrow_mut())
+                {
+                    Ok(()) if public => {
+                        // Don't recreate the row on the next idle refill. Explicit playback
+                        // still resolves it, and advancing the session re-enables preload.
+                        self.streams.failed_matches.insert(track);
+                    }
+                    Ok(()) => {}
+                    Err(error) => self.status.set(Err(failure_message(error))),
+                }
+            }
+            UiAction::DismissUnavailable(track @ TrackId::YouTube(_)) => {
+                self.note_unavailable(&track, false);
+                if let TrackId::YouTube(video) = track {
+                    let key = self.stream_key(video, false);
+                    self.streams.forget(&key);
+                    self.streams.failed.insert(key);
+                }
+            }
+            UiAction::ForgetRecording(track, public, video) => {
+                let result =
+                    self.recordings
+                        .forget(&track, public, &video, &mut self.store.borrow_mut());
+                match result {
+                    Ok(true) => {
+                        if public {
+                            self.streams.failed_matches.insert(track);
+                        }
+                        self.status.set(Ok(
+                            "Saved recording removed. This track will be matched again when it loads."
+                                .into(),
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(error) => self.status.set(Err(failure_message(error))),
+                }
             }
             UiAction::ConfirmRecording(track, public, video) => {
                 let result = self.recordings.confirm_scoped(
@@ -1522,6 +1568,9 @@ impl Desktop {
                     None
                 }
                 Effect::Resolve { generation, track } => {
+                    // Milestones for a stream with no total byte count: queue entry,
+                    // matched video, stream URL, then mpv readiness.
+                    self.preparation_percent = 25;
                     self.load_timing = self.timing.as_ref().map(|_| LoadTiming {
                         generation,
                         requested_at: now,
@@ -1582,6 +1631,7 @@ impl Desktop {
                     if let Some(timing) = &mut self.load_timing {
                         timing.offset_ms = offset_ms;
                     }
+                    self.preparation_percent = 75;
                     self.progress = (0, None);
                     self.seekable = false;
                     self.progress_changed = true;
@@ -1723,6 +1773,7 @@ impl Desktop {
         now: Instant,
         effects: &mut Vec<DesktopEffect>,
     ) -> Option<Input> {
+        self.preparation_percent = 50;
         if let Some(result) = self.streams.take_fresh(&key, now) {
             return self.finish_stream(generation, result);
         }
@@ -1780,6 +1831,7 @@ impl Desktop {
                 }
             }
             Some(Ok(video)) => {
+                self.preparation_percent = 50;
                 if let Some(timing) = &mut self.load_timing {
                     timing.resolve_started = Some(now);
                 }
@@ -2171,6 +2223,7 @@ impl Desktop {
             return;
         }
         match *event {
+            PlayerEvent::Ready { .. } => self.preparation_percent = 90,
             PlayerEvent::Progress { position_ms, .. } if !self.session.seek_pending() => {
                 self.progress_changed |= self.progress.0 / 1000 != position_ms / 1000;
                 self.progress.0 = position_ms;
@@ -2310,15 +2363,13 @@ impl Desktop {
                 }
             })
             .collect();
-        let (recordings, recording_keys) = self.review_rows();
-        let unavailable: Vec<_> = self
+        let (unavailable_keys, unavailable): (Vec<_>, Vec<_>) = self
             .store
             .borrow()
             .unavailable_tracks()
             .unwrap_or_default()
             .into_iter()
-            .map(|(_, title)| title)
-            .collect();
+            .unzip();
         let snapshot = self.snapshot();
         let active = snapshot.is_some_and(|saved| !saved.finished) && !self.exiting;
         let error = self.save_error.as_ref().or_else(|| self.status.error());
@@ -2350,8 +2401,8 @@ impl Desktop {
                     .and_then(|cursor| rows.binary_search(&cursor).ok()),
                 None => self.queue_cursor,
             },
-            recordings,
-            recording_keys,
+            recordings: Rc::new(self.review_rows()),
+            unavailable_keys: Rc::new(unavailable_keys),
             unavailable: Rows::new(unavailable.len(), move |index| {
                 unavailable.get(index).cloned().unwrap_or_default()
             }),
@@ -2364,6 +2415,10 @@ impl Desktop {
             can_retry_playback: self.session.waiting_for_retry() || self.save_error.is_some(),
             play_requested: self.session.play_requested(),
             loading: self.session.loading(),
+            loading_percent: self
+                .session
+                .buffering_percent()
+                .unwrap_or(self.preparation_percent),
             playing: self.session.playing(),
             spotify_configured: self.spotify.is_some(),
             can_disconnect_spotify: self.spotify.is_some(),
@@ -2383,69 +2438,43 @@ impl Desktop {
         }
     }
 
-    fn review_rows(&self) -> (Rows, RecordingRows) {
-        let mut labels = Vec::new();
-        let mut keys = Vec::new();
+    fn review_rows(&self) -> Vec<RecordingRow> {
         let store = self.store.borrow();
-        let public_keys = self
-            .recordings
-            .review_keys_scoped(true, &store)
-            .unwrap_or_default();
-        let account_keys = self
-            .recordings
-            .review_keys_scoped(false, &store)
-            .unwrap_or_default();
-        let account_tracks: HashSet<_> = account_keys.iter().collect();
-        let shared_tracks: HashSet<_> = public_keys
+        let public = self.recordings.items(true, &store).unwrap_or_default();
+        let account = self.recordings.items(false, &store).unwrap_or_default();
+        let account_ids: HashSet<_> = account.iter().map(|item| &item.id).collect();
+        let shared: HashSet<_> = public
             .iter()
-            .filter(|track| account_tracks.contains(track))
-            .cloned()
+            .filter(|item| account_ids.contains(&item.id))
+            .map(|item| item.id.clone())
             .collect();
-        for (track, public) in public_keys
+        public
             .into_iter()
-            .map(|track| (track, true))
-            .chain(account_keys.into_iter().map(|track| (track, false)))
-        {
-            let mut label = store.track(&track).ok().flatten().map_or_else(
-                || track_key(&track).into(),
-                |track| {
-                    if track.artists.is_empty() {
-                        track.title
-                    } else {
-                        format!("{} · {}", track.title, track.artists.join(", "))
-                    }
-                },
-            );
-            if shared_tracks.contains(&track) {
-                label.push_str(if public {
-                    " · Public playlist"
-                } else {
-                    " · Spotify account"
-                });
-            }
-            labels.push(label);
-            keys.push((track.clone(), public, None));
-            if let Ok(Some(candidates)) = self.recordings.review_scoped(&track, public, &store) {
-                for candidate in candidates {
-                    let artist = if candidate.artists.is_empty() {
-                        candidate.channel.clone().unwrap_or_default()
-                    } else {
-                        candidate.artists.join(", ")
-                    };
-                    let duration = candidate.duration_ms.map_or_else(String::new, |ms| {
-                        format!("{}:{:02}", ms / 60_000, ms / 1000 % 60)
-                    });
-                    labels.push(format!("{} · {artist} · {duration}", candidate.title));
-                    keys.push((track.clone(), public, Some(candidate.video_id.clone())));
+            .map(|item| (item, true))
+            .chain(account.into_iter().map(|item| (item, false)))
+            .map(|(item, public)| {
+                let mut label = item.title.clone();
+                if !item.artists.is_empty() {
+                    label.push_str(" · ");
+                    label.push_str(&item.artists.join(", "));
                 }
-            }
-        }
-        (
-            Rows::new(labels.len(), move |index| {
-                labels.get(index).cloned().unwrap_or_default()
-            }),
-            Rc::new(keys),
-        )
+                if shared.contains(&item.id) {
+                    label.push_str(if public {
+                        " · Public playlist"
+                    } else {
+                        " · Spotify account"
+                    });
+                }
+                RecordingRow {
+                    track: item.id,
+                    public,
+                    title: item.title,
+                    label,
+                    video: item.video,
+                    candidates: item.candidates,
+                }
+            })
+            .collect()
     }
 }
 
@@ -2530,6 +2559,7 @@ fn failure_message(cause: Failure) -> String {
     match cause {
         Failure::Network(message)
         | Failure::Unavailable(message)
+        | Failure::NeedsRecording(message)
         | Failure::Removed(message)
         | Failure::Expired(message)
         | Failure::SeekUnsupported(message) => message,
@@ -3347,30 +3377,97 @@ mod worker_tests {
         store.save_public_spotify_listing(&listing).unwrap();
         listing.id = PlaylistId::Spotify("fixture".into());
         store.save_spotify_listing("account", &listing).unwrap();
-        for track in [&first, &second] {
+        let suggestion = Candidate {
+            video_id: VideoId("aaaaaaaaaaa".into()),
+            title: first.title.clone(),
+            artists: first.artists.clone(),
+            channel: None,
+            duration_ms: None,
+            official: false,
+        };
+        for track in [&first, &second, &first] {
             store
-                .save_recording_review(crate::store::RecordingScope::Public, &track.id, &[])
+                .save_recording_review(
+                    crate::store::RecordingScope::Public,
+                    &track.id,
+                    &[suggestion.clone(), suggestion.clone()],
+                )
                 .unwrap();
         }
         store
             .save_recording_review("account", &first.id, &[])
             .unwrap();
-        let desktop = Desktop::new(store, Recordings::with_fixture_account("account".into()))
+        let mut desktop = Desktop::new(store, Recordings::with_fixture_account("account".into()))
             .unwrap()
             .with_public_recording_fixture(PublicRecordingFixture::default());
         let review = desktop.view().recordings;
+        assert_eq!(review.len(), 3, "one row per track and scope");
         assert_eq!(
-            review.get(0).as_deref(),
+            Some(review[0].label.as_str()),
             Some("Same song title · First artist, Guest artist · Public playlist")
         );
         assert_eq!(
-            review.get(1).as_deref(),
+            Some(review[1].label.as_str()),
             Some("Same song title · Other artist")
         );
         assert_eq!(
-            review.get(2).as_deref(),
+            Some(review[2].label.as_str()),
             Some("Same song title · First artist, Guest artist · Spotify account")
         );
+        assert_eq!(review[0].candidates.len(), 1);
+        let now = Instant::now();
+        let dismiss = UiAction::DismissReview(first.id.clone(), true);
+        desktop.dispatch(DesktopEvent::Action(dismiss.clone()), now);
+        assert_eq!(desktop.review_rows().len(), 2);
+        assert!(matches!(
+            desktop
+                .recordings
+                .lookup_scoped(&first.id, true, &desktop.store.borrow()),
+            Ok(Lookup::Search(_))
+        ));
+        desktop
+            .store
+            .borrow_mut()
+            .save_recording_review(crate::store::RecordingScope::Public, &first.id, &[])
+            .unwrap();
+        assert_eq!(desktop.review_rows().len(), 3);
+        desktop.dispatch(
+            DesktopEvent::Action(UiAction::ConfirmRecording(
+                first.id.clone(),
+                true,
+                suggestion.video_id,
+            )),
+            now,
+        );
+        desktop.dispatch(DesktopEvent::Action(dismiss), now);
+        let review = desktop.review_rows();
+        assert_eq!(review[0].video, Some(VideoId("aaaaaaaaaaa".into())));
+        assert!(review[2].video.is_none());
+        assert_eq!(review.len(), 3);
+
+        let new_video = VideoId("bbbbbbbbbbb".into());
+        let update = UiAction::ConfirmRecording(first.id.clone(), true, new_video.clone());
+        desktop.dispatch(DesktopEvent::Action(update), now);
+        assert_eq!(desktop.view().recordings[0].video, Some(new_video.clone()));
+        let forget = |video| UiAction::ForgetRecording(first.id.clone(), true, video);
+        desktop.dispatch(
+            DesktopEvent::Action(forget(VideoId("aaaaaaaaaaa".into()))),
+            now,
+        );
+        assert_eq!(desktop.view().recordings[0].video, Some(new_video.clone()));
+        desktop.dispatch(DesktopEvent::Action(forget(new_video)), now);
+        assert!(matches!(
+            desktop
+                .recordings
+                .lookup_scoped(&first.id, true, &desktop.store.borrow()),
+            Ok(Lookup::Search(_))
+        ));
+        assert_eq!(desktop.view().recordings.len(), 2);
+        assert!(desktop
+            .view()
+            .recordings
+            .iter()
+            .any(|item| item.track == first.id && !item.public && item.video.is_none()));
     }
 
     #[test]

@@ -9,6 +9,13 @@ $Destination = [IO.Path]::GetFullPath($Destination)
 $files = @('yourandy.exe', 'libmpv-2.dll', 'yt-dlp.exe', 'deno.exe', 'runtime.json',
     'runtime-notices.md', 'notices\libmpv-LGPL.txt', 'notices\deno-LICENSE.md',
     'notices\yt-dlp-LICENSE.txt', 'notices\standalone-GPL-3.0.txt')
+$spotify = Join-Path $Package 'spotify-public'
+if (!(Test-Path -LiteralPath (Join-Path $spotify 'python.exe') -PathType Leaf)) {
+    throw 'Missing spotify-public. Extract the entire download and run Install YouRandy again.'
+}
+$root = (Get-Item -LiteralPath $Package).FullName.TrimEnd('\')
+$files += Get-ChildItem -LiteralPath (Join-Path $root 'spotify-public') -Recurse -File |
+    ForEach-Object { $_.FullName.Substring($root.Length + 1) }
 foreach ($file in $files) {
     if (!(Test-Path -LiteralPath (Join-Path $Package $file) -PathType Leaf)) {
         throw "Missing $file. Extract the entire download and run Install YouRandy again."
@@ -21,7 +28,9 @@ if (Get-Process -Name yourandy -ErrorAction SilentlyContinue | Where-Object { $_
 if (!('ShellShortcut' -as [type])) {
     Add-Type -LiteralPath (Join-Path $PSScriptRoot 'ShellShortcut.cs')
 }
-[IO.Directory]::CreateDirectory((Join-Path $Destination 'notices')) | Out-Null
+foreach ($folder in $files | ForEach-Object { Split-Path -Parent (Join-Path $Destination $_) } | Select-Object -Unique) {
+    [IO.Directory]::CreateDirectory($folder) | Out-Null
+}
 # Serialize upgrades. The OS releases this lock if the installer exits.
 $lockPath = Join-Path $Destination '.install.lock'
 try {

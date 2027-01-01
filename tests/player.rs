@@ -146,6 +146,7 @@ fn each_http_stream_receives_only_its_own_headers() {
     });
 
     let first = ResolvedStream {
+        artist: String::new(),
         format_id: "fixture".into(),
         url: format!("http://{address}/first.wav"),
         headers: BTreeMap::from([
@@ -154,6 +155,7 @@ fn each_http_stream_receives_only_its_own_headers() {
         ]),
     };
     let second = ResolvedStream {
+        artist: String::new(),
         format_id: "fixture".into(),
         url: format!("http://{address}/second.wav"),
         headers: BTreeMap::new(),
@@ -240,6 +242,7 @@ impl WaveFixture {
 
     fn resolve(&self) -> ResolvedStream {
         ResolvedStream {
+            artist: String::new(),
             format_id: "local-wav".into(),
             url: self.path.to_str().unwrap().into(),
             headers: BTreeMap::new(),

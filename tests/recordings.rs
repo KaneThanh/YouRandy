@@ -47,6 +47,7 @@ fn candidate(id: &str, ch: char) -> Candidate {
 
 fn stream() -> ResolvedStream {
     ResolvedStream {
+        artist: String::new(),
         format_id: "opus".into(),
         url: "https://fixture.invalid/stream".into(),
         headers: Default::default(),

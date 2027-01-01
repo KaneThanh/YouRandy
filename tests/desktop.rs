@@ -99,6 +99,7 @@ fn stream() -> ResolvedStream {
     ResolvedStream {
         url: "https://example.test/audio".into(),
         headers: Default::default(),
+        artist: String::new(),
         format_id: "fixture".into(),
     }
 }
@@ -430,7 +431,7 @@ fn unsupported_spotify_links_show_a_brief_error_below_each_link() {
     )
     .unwrap();
     let now = Instant::now();
-    let links = ["album", "artist", "track"]
+    let links = ["artist", "track"]
         .map(|kind| format!("https://open.spotify.com/{kind}/01AAAAAAAAAAAAAAAAAAAA"));
     let effects = action(&mut desktop, UiAction::Import(links.join("\n")), now);
     assert!(effects.is_empty());
@@ -1593,7 +1594,13 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
     store
         .save_listing(&listing(
             id.clone(),
-            order.iter().map(|t| track(t.clone(), "T")).collect(),
+            order
+                .iter()
+                .map(|t| Track {
+                    artists: vec![],
+                    ..track(t.clone(), "T")
+                })
+                .collect(),
         ))
         .unwrap();
     store.replace_session(&[id], &order, 0).unwrap();
@@ -1614,7 +1621,16 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
     );
 
     // A ready link plays at once without starting yt-dlp again.
-    fetched(&mut desktop, attempt, video('B'), Ok(stream()), now);
+    fetched(
+        &mut desktop,
+        attempt,
+        video('B'),
+        Ok(ResolvedStream {
+            artist: "Lead, Guest".into(),
+            ..stream()
+        }),
+        now,
+    );
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
     assert!(
         !resolves(&effects) && fetch_of(&effects).is_none(),
@@ -1622,9 +1638,12 @@ fn next_uses_the_prefetched_stream_and_waits_for_one_in_flight() {
     );
     loading(&effects).expect("Next loads the prefetched stream at once");
 
+    assert_eq!(desktop.view().artist, "Lead, Guest");
+
     // Next while the job is still fetching waits for it instead of a second extractor.
     let effects = desktop.dispatch(DesktopEvent::Media(MediaCommand::Next), now);
     assert!(!resolves(&effects) && fetch_of(&effects).is_none() && loading(&effects).is_none());
+    assert!(desktop.view().artist.is_empty());
     let effects = fetched(&mut desktop, attempt, video('C'), Ok(stream()), now);
     loading(&effects).expect("the awaited job loads C");
 
@@ -1954,13 +1973,22 @@ fn invalid_queue_position_is_an_error_until_a_queue_starts() {
 }
 
 #[test]
-fn queue_finished_is_not_shown_once_the_queue_plays_again() {
+fn single_track_loops_on_eof_and_both_next_controls_using_the_cached_stream() {
     let (_directory, mut desktop) = numbered_queue(1);
     let now = Instant::now();
-    action(&mut desktop, UiAction::Resume, now);
-    next(&mut desktop, now);
-    assert_status(&desktop, "Queue finished", false);
-    action(&mut desktop, UiAction::PlayQueueRow(0), now);
+    let job = fetching(&action(&mut desktop, UiAction::Resume, now), numbered(0));
+    let generation = loading(&fetched(&mut desktop, job, numbered(0), Ok(stream()), now)).unwrap();
+    for event in [
+        DesktopEvent::Player(PlayerEvent::Eof { generation }),
+        DesktopEvent::Media(MediaCommand::Next),
+        DesktopEvent::Action(UiAction::Next),
+    ] {
+        let effects = desktop.dispatch(event, now);
+        assert!(loading(&effects).is_some());
+        assert!(fetch_of(&effects).is_none());
+        assert!(desktop.view().can_next);
+        assert!(!desktop.view().can_replay);
+    }
     assert_eq!(status(&desktop), (String::new(), false));
 }
 
@@ -2452,6 +2480,7 @@ fn spotify_playback_searches_after_commit_and_remembers_manual_correction() {
         assert!(action(&mut desktop, UiAction::AddOpening(index), now).is_empty());
     }
     let generation = search(action(&mut desktop, UiAction::Shuffle, now), &a);
+    assert_eq!(desktop.view().artist, "Artist");
     let saved = Store::open(&database).unwrap().resume().unwrap().unwrap();
     assert_eq!(saved.entries.len(), 3_000);
     assert_eq!(saved.entries[0].id, a);
@@ -2536,7 +2565,7 @@ fn search(effects: Vec<DesktopEffect>, expected: &TrackId) -> u64 {
 
 #[test]
 #[ignore = "requires YOURANDY_LIBMPV_DIR with a compatible x64 libmpv-2.dll"]
-fn native_loading_failure_refreshes_once_at_the_saved_offset() {
+fn native_loading_failure_retries_with_a_delay_at_the_saved_offset() {
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -2571,7 +2600,7 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut served = 0;
-        while served < 2 && Instant::now() < deadline {
+        while served < 3 && Instant::now() < deadline {
             match server.accept() {
                 Ok((mut socket, _)) => {
                     socket.set_nonblocking(false).unwrap();
@@ -2599,7 +2628,7 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
         &action(&mut desktop, UiAction::Resume, Instant::now()),
         video('A'),
     );
-    for attempt in 0..2 {
+    for attempt in 0..3 {
         let effects = fetched(
             &mut desktop,
             fetch,
@@ -2633,10 +2662,17 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
                 break event;
             }
         };
-        let effects = desktop.dispatch(DesktopEvent::Player(failure), Instant::now());
+        let now = Instant::now();
+        let effects = desktop.dispatch(DesktopEvent::Player(failure), now);
         if attempt == 0 {
             // The refused link is dropped from the cache and fetched again.
             fetch = fetching(&effects, video('A'));
+        } else if attempt == 1 {
+            assert!(!desktop.view().can_retry_playback);
+            fetch = fetching(
+                &desktop.dispatch(DesktopEvent::Timer, now + Duration::from_secs(2)),
+                video('A'),
+            );
         } else {
             assert!(
                 matches!(effects.as_slice(), [DesktopEffect::Cancel(active)] if *active == generation)
@@ -2646,7 +2682,7 @@ fn native_loading_failure_refreshes_once_at_the_saved_offset() {
     }
     assert_eq!(desktop.snapshot().unwrap().cursor, 0);
     assert_eq!(desktop.snapshot().unwrap().entries[0].heard_ms, 4_999);
-    assert_eq!(server.join().unwrap(), 2);
+    assert_eq!(server.join().unwrap(), 3);
 }
 
 /// A two-track session whose first track has loaded; returns the fetch job's attempt and the load's generation.
@@ -3176,7 +3212,9 @@ fn playlist_rows_carry_name_selection_count_and_every_state() {
                 "https://invalid.example",
                 false,
                 None,
-                PlaylistState::Failed("Choose a YouTube or Spotify playlist link".into())
+                PlaylistState::Failed(
+                    "Choose a YouTube playlist or Spotify playlist or album".into()
+                )
             ),
         ]
     );

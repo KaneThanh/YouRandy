@@ -635,3 +635,23 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn metadata_artists(value: &Value) -> Vec<String> {
+    let mut artists: Vec<String> = value["artists"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|artist| !artist.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    if artists.is_empty() {
+        artists.extend(
+            value["artist"]
+                .as_str()
+                .filter(|artist| !artist.trim().is_empty())
+                .map(str::to_owned),
+        );
+    }
+    artists
+}

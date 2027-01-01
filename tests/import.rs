@@ -55,7 +55,17 @@ fn spotify_share_links_use_the_public_playlist_identity() {
         assert_eq!(id, PlaylistId::SpotifyPublic(key.into()));
         assert_eq!(id.provider_link(), canonical);
     }
-    for kind in ["album", "artist", "track"] {
+    let album = parse_playlist(&format!(
+        "https://open.spotify.com/intl-vn/album/{key}?si=abc"
+    ))
+    .unwrap();
+    assert_eq!(
+        album.provider_link(),
+        format!("https://open.spotify.com/album/{key}")
+    );
+    assert_ne!(album, parse_playlist(&canonical).unwrap());
+    assert_eq!(parse_playlist(&album.provider_link()).unwrap(), album);
+    for kind in ["artist", "track"] {
         assert!(parse_playlist(&format!("https://open.spotify.com/{kind}/{key}")).is_err());
     }
     assert_eq!(

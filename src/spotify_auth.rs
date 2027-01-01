@@ -384,7 +384,7 @@ async fn read_tokens(response: reqwest::Response) -> Result<TokenResponse, Spoti
     Ok(tokens)
 }
 
-fn random_oauth_value() -> Result<String, SpotifyError> {
+pub(crate) fn random_oauth_value() -> Result<String, SpotifyError> {
     let mut bytes = [0; 32];
     OsRng
         .try_fill_bytes(&mut bytes)
@@ -392,7 +392,7 @@ fn random_oauth_value() -> Result<String, SpotifyError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-async fn receive_callback(
+pub(crate) async fn receive_callback(
     listener: &TcpListener,
     redirect: &Url,
     state: &str,
@@ -410,12 +410,9 @@ async fn receive_callback(
         };
         let code = validate_callback(&callback, state);
         let (status, text) = if code.is_ok() {
-            ("200 OK", "Return to YouRandy to finish connecting Spotify.")
+            ("200 OK", "Return to YouRandy to finish signing in.")
         } else {
-            (
-                "400 Bad Request",
-                "Return to YouRandy to retry the Spotify connection.",
-            )
+            ("400 Bad Request", "Return to YouRandy to retry signing in.")
         };
         let response = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
@@ -485,7 +482,7 @@ fn validate_callback(callback: &Url, expected_state: &str) -> Result<String, Spo
 }
 
 #[cfg(windows)]
-fn open_system_browser(authorization: &Url) -> Result<(), SpotifyError> {
+pub(crate) fn open_system_browser(authorization: &Url) -> Result<(), SpotifyError> {
     use std::ptr::null;
     use std::ptr::null_mut;
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -511,7 +508,7 @@ fn open_system_browser(authorization: &Url) -> Result<(), SpotifyError> {
 }
 
 #[cfg(not(windows))]
-fn open_system_browser(_: &Url) -> Result<(), SpotifyError> {
+pub(crate) fn open_system_browser(_: &Url) -> Result<(), SpotifyError> {
     Err(SpotifyError::InvalidConfiguration)
 }
 

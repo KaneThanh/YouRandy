@@ -9,6 +9,8 @@ use crate::catalog::{Track, VideoId};
 use crate::source::{Source, SourceError};
 
 const MAX_CANDIDATES: usize = 5;
+// Each of these rows needs its own metadata lookup.
+const MAX_MUSIC_CANDIDATES: usize = 3;
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Candidate {
@@ -28,7 +30,7 @@ pub enum MatchDecision {
 
 pub fn choose_recording(track: &Track, candidates: &[Candidate]) -> MatchDecision {
     let artists = track_artists(track);
-    let reference = parse_title(&track.title, &artists);
+    let reference = parse_title(split_composer(&track.title, track).1, &artists);
     let mut choices: Vec<_> = candidates
         .iter()
         .map(|candidate| {
@@ -93,7 +95,8 @@ fn recording_evidence(
     artists: &BTreeSet<String>,
     candidate: &Candidate,
 ) -> Option<Score> {
-    let mut title = parse_title(&candidate.title, artists);
+    let (composer, name) = split_composer(&candidate.title, track);
+    let mut title = parse_title(name, artists);
     if reference.base.is_empty() || artists.is_empty() {
         return None;
     }
@@ -115,6 +118,12 @@ fn recording_evidence(
     let extra_in_title = !title.artists.is_subset(artists);
     for artist in &candidate.artists {
         title.artists.extend(split_credits(artist, artists));
+    }
+    // Every performance of a work credits its composer.
+    if let Some(composer) = composer.filter(|_| artists.len() > 1) {
+        if title.artists.intersection(artists).eq([&composer]) {
+            return None;
+        }
     }
     let artist_points = if &title.artists == artists {
         30
@@ -168,6 +177,22 @@ fn track_artists(track: &Track) -> BTreeSet<String> {
         .map(|artist| artist_key(artist))
         .filter(|artist| !artist.is_empty())
         .collect()
+}
+
+/// Splits "Sibelius: Violin Concerto" when the track credits Sibelius, by surname or full name.
+fn split_composer<'a>(title: &'a str, track: &Track) -> (Option<String>, &'a str) {
+    let Some((prefix, work)) = title.split_once(": ") else {
+        return (None, title);
+    };
+    let prefix = normalized(prefix);
+    let composer = track.artists.iter().find(|artist| {
+        let artist = normalized(artist);
+        !prefix.is_empty() && (artist == prefix || artist.ends_with(&format!(" {prefix}")))
+    });
+    match composer {
+        Some(composer) => (Some(artist_key(composer)), work),
+        None => (None, title),
+    }
 }
 
 fn parse_title(title: &str, artists: &BTreeSet<String>) -> RecordingTitle {
@@ -380,6 +405,20 @@ fn artist_key(name: &str) -> String {
     without_accents(&normalized(name)).replace([' ', 'λ'], "")
 }
 
+/// The key of a name, in the order the track uses: "Hasegawa Tomoki" can be "Tomoki Hasegawa".
+fn credit_key(name: &str, artists: &BTreeSet<String>) -> String {
+    let key = artist_key(name);
+    if !artists.contains(&key) {
+        if let [first, last] = normalized(name).split(' ').collect::<Vec<_>>()[..] {
+            let swapped = artist_key(&format!("{last}{first}"));
+            if artists.contains(&swapped) {
+                return swapped;
+            }
+        }
+    }
+    key
+}
+
 fn channel_credits(channel: &str, artists: &BTreeSet<String>) -> Option<Vec<String>> {
     if let Some(names) = known_credits(channel, artists) {
         return Some(names);
@@ -409,7 +448,7 @@ fn matching_credits(value: &str, artists: &BTreeSet<String>) -> Option<Vec<Strin
 }
 
 fn split_credits(value: &str, artists: &BTreeSet<String>) -> Vec<String> {
-    let whole = artist_key(value);
+    let whole = credit_key(value, artists);
     if artists.contains(&whole) {
         return vec![whole];
     }
@@ -424,7 +463,7 @@ fn split_credits(value: &str, artists: &BTreeSet<String>) -> Vec<String> {
         .flat_map(|word| word.split(" ft "))
         .flat_map(|word| word.split(" feat. "))
         .flat_map(|word| word.split(" ft. "))
-        .map(artist_key)
+        .map(|word| credit_key(word, artists))
         .filter(|word| !word.is_empty())
         .collect()
 }
@@ -472,15 +511,22 @@ impl Source {
             song.push(' ');
             song.push_str(&edition);
         }
+        let full = format!("{title} {}", artists.join(" "));
+        // The Songs tab lists releases that the ordinary search can leave out.
+        let mut music = url::Url::parse("https://music.youtube.com/search").unwrap();
+        music.query_pairs_mut().append_pair("q", &full);
+        music.set_fragment(Some("songs"));
+        let search = |query| (format!("ytsearch{MAX_CANDIDATES}:{query}"), MAX_CANDIDATES);
         let queries = [
-            format!("{title} {}", artists.join(" ")),
-            format!("{song} {} Official Audio", artists[0]),
-            format!("{song} {} Topic", artists[0]),
+            search(full),
+            search(format!("{song} {} Official Audio", artists[0])),
+            search(format!("{song} {} Topic", artists[0])),
+            (music.into(), MAX_MUSIC_CANDIDATES),
         ];
         let mut searched = BTreeSet::new();
         let mut detailed = Vec::<Candidate>::new();
         let mut inspected = BTreeSet::new();
-        for query in queries {
+        for (query, limit) in queries {
             if cancel.load(Ordering::Acquire) {
                 return Err(SourceError::Cancelled);
             }
@@ -492,20 +538,32 @@ impl Source {
                 "--skip-download".into(),
                 "--no-check-formats".into(),
                 "--dump-json".into(),
+                "--playlist-items".into(),
+                format!("1:{limit}"),
                 "--".into(),
-                format!("ytsearch{MAX_CANDIDATES}:{query}"),
+                query,
             ];
             let mut page = Vec::new();
-            self.run(&args, cancel, |row| {
+            let result = self.run(&args, cancel, |row| {
                 let value: Value = serde_json::from_str(row)
                     .map_err(|_| SourceError::Incomplete("Invalid YouTube search result".into()))?;
-                if page.len() < MAX_CANDIDATES {
+                if page.len() < limit {
                     if let Some(candidate) = read_candidate(&value, &performer_names) {
                         page.push(candidate);
                     }
                 }
                 Ok(())
-            })?;
+            });
+            match result {
+                // A page yt-dlp can no longer read must not block the earlier results.
+                Err(
+                    SourceError::Tool(_)
+                    | SourceError::Incomplete(_)
+                    | SourceError::Unsupported(_)
+                    | SourceError::Unavailable(_),
+                ) if limit == MAX_MUSIC_CANDIDATES => break,
+                result => result?,
+            }
             for mut candidate in page {
                 if let Some(previous) = detailed
                     .iter_mut()
@@ -576,22 +634,7 @@ fn read_candidate(value: &Value, performer_names: &BTreeSet<String>) -> Option<C
     let channel = value["channel"]
         .as_str()
         .or_else(|| value["uploader"].as_str());
-    let mut artists: Vec<String> = value["artists"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|artist| !artist.trim().is_empty())
-        .map(str::to_owned)
-        .collect();
-    if artists.is_empty() {
-        artists.extend(
-            value["artist"]
-                .as_str()
-                .filter(|artist| !artist.trim().is_empty())
-                .map(str::to_owned),
-        );
-    }
+    let mut artists = crate::source::metadata_artists(value);
 
     let mut official = false;
     if let Some(channel) = channel {
@@ -604,9 +647,11 @@ fn read_candidate(value: &Value, performer_names: &BTreeSet<String>) -> Option<C
             }
         }
         if let Some(owner) = channel.strip_suffix(" - Topic") {
-            let owner = artist_key(owner);
+            let owner = credit_key(owner, performer_names);
             official |= performer_names.contains(&owner)
-                && artists.iter().any(|artist| artist_key(artist) == owner)
+                && artists
+                    .iter()
+                    .any(|artist| credit_key(artist, performer_names) == owner)
                 && value["track"].is_string()
                 && value["album"].is_string();
         }

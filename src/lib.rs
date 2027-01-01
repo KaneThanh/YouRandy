@@ -1,6 +1,8 @@
 pub mod catalog;
 #[cfg(windows)]
 pub mod desktop;
+#[cfg(windows)]
+mod discord;
 pub mod formats;
 pub mod matching;
 #[cfg(windows)]

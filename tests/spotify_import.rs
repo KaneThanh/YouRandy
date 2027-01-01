@@ -583,7 +583,7 @@ fn account_bound_import_reads_all_three_thousand_tracks_under_the_stable_account
 }
 
 #[test]
-fn accepts_spotify_playlist_share_urls_only() {
+fn accepts_spotify_playlist_and_album_share_urls() {
     for path in [
         format!("playlist/{PLAYLIST}?si=example"),
         format!("intl-th/playlist/{PLAYLIST}?si=example"),
@@ -593,7 +593,8 @@ fn accepts_spotify_playlist_share_urls_only() {
             PlaylistId::SpotifyPublic(PLAYLIST.into())
         );
     }
-    for kind in ["album", "track", "artist"] {
+    assert!(parse_playlist(&format!("https://open.spotify.com/album/{PLAYLIST}")).is_ok());
+    for kind in ["track", "artist"] {
         assert!(parse_playlist(&format!("https://open.spotify.com/{kind}/{PLAYLIST}")).is_err());
     }
 }

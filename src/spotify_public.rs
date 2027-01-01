@@ -62,7 +62,13 @@ impl SpotifyPublicReader {
             PlaylistId::Spotify(id) if self.fixture.is_some() => id,
             _ => return Err(SpotifyError::InvalidPlaylist),
         };
-        if !is_spotify_id(playlist_id) {
+        let raw_id = match id {
+            PlaylistId::SpotifyPublic(_) => {
+                playlist_id.strip_prefix("album:").unwrap_or(playlist_id)
+            }
+            _ => playlist_id,
+        };
+        if !is_spotify_id(raw_id) {
             return Err(SpotifyError::InvalidPlaylist);
         }
         let started = Instant::now();

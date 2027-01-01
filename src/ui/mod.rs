@@ -77,7 +77,7 @@ const FIELDS: [Id; 4] = [
     Id::ReviewSearch,
 ];
 const HINTS: [&str; FIELDS.len()] = [
-    "YouTube or Spotify playlist links",
+    "YouTube playlists, Spotify playlists or albums",
     "Search tracks",
     "Search queue",
     "Search songs",
@@ -92,12 +92,13 @@ pub struct RecordingRow {
     pub candidates: Vec<crate::matching::Candidate>,
 }
 /// Buttons that show only an icon. Their names appear as tooltips.
-const ICON_BUTTONS: [Id; 7] = [
+const ICON_BUTTONS: [Id; 8] = [
     Id::Back,
     Id::PlayPause,
     Id::Next,
     Id::Favourite,
     Id::OpenYouTube,
+    Id::Discord,
     Id::SearchQueue,
     Id::DismissStatus,
 ];
@@ -150,6 +151,7 @@ pub enum UiAction {
     ToggleFavouriteTrack(usize),
     /// Heart or unheart a visible row of "Play queue".
     ToggleFavouriteQueueRow(usize),
+    ToggleDiscord,
     OpenOnYouTube,
     /// The status text was read; a newer one stays.
     DismissStatus(String),
@@ -270,6 +272,7 @@ pub struct ViewState {
     pub queue_total: usize,
     /// Playlist and queue position of the current entry, such as "Chill evenings · 12 of 412".
     pub subtitle: String,
+    pub artist: String,
 }
 
 // Written out because `Rc<dyn Fn>` has no `Default`.
@@ -314,6 +317,7 @@ impl Default for ViewState {
             queue_row: Rc::new(|_| None),
             queue_total: 0,
             subtitle: String::new(),
+            artist: String::new(),
         }
     }
 }
@@ -384,6 +388,7 @@ impl Ui {
             unavailable_keys: RefCell::default(),
             queue_cursor: Cell::new(None),
             has_track_title: Cell::new(false),
+            has_artist: Cell::new(false),
             queue_total: Cell::new(0),
             playing: Cell::new(false),
             loading: Cell::new(false),
@@ -531,6 +536,22 @@ impl Ui {
         }
     }
 
+    pub(crate) fn discord(&self, enabled: bool, pending: bool, accepted: Option<bool>) {
+        let off = if pending {
+            "Cancel Discord sign-in"
+        } else {
+            "Sign in to Discord and share music"
+        };
+        let on = match accepted {
+            Some(true) => "Discord Desktop accepted this track. Click to disconnect.",
+            Some(false) => {
+                "Waiting for Discord Desktop to confirm this track. Click to disconnect."
+            }
+            None => "Stop sharing and disconnect Discord",
+        };
+        self.state.set_on(Id::Discord, enabled, [off, on]);
+    }
+
     pub fn render(&mut self, model: &ViewState) {
         let state = &self.state;
         self.set_progress(model.position_ms, model.duration_ms, model.seek_generation);
@@ -606,7 +627,10 @@ impl Ui {
         }
         state.queue_total.set(model.queue_total);
         state.unavailable_count.set(model.unavailable.len);
-        if review_changed {
+        let has_artist = !model.artist.is_empty();
+        let artist_changed = state.has_artist.replace(has_artist) != has_artist;
+        set_text(state[Id::Artist], &model.artist);
+        if review_changed || artist_changed {
             state.layout();
         } else {
             state.name_queue();
@@ -712,12 +736,13 @@ pub(crate) fn navigate(message: &windows::Win32::UI::WindowsAndMessaging::MSG) -
 }
 
 /// Text drawn on the glass by `label_proc`.
-const LABELS: [(Id, Type); 9] = [
+const LABELS: [(Id, Type); 10] = [
     (Id::LibraryLabel, Type::Heading),
     (Id::InputLabel, Type::Label),
     (Id::QueueLabel, Type::Heading),
     (Id::RecordingFeedback, Type::Status),
     (Id::Title, Type::Title),
+    (Id::Artist, Type::Label),
     (Id::Subtitle, Type::Label),
     (Id::VolumeLabel, Type::Meta),
     (Id::Elapsed, Type::Elapsed),
@@ -748,6 +773,7 @@ enum Id {
     Next,
     RetryPlayback,
     Title,
+    Artist,
     Subtitle,
     Status,
     LibraryLabel,
@@ -771,6 +797,7 @@ enum Id {
     RecallLinks,
     SavedPlaylists,
     Favourite,
+    Discord,
     OpenYouTube,
     DismissStatus,
     TracksTab,
@@ -877,6 +904,7 @@ struct WindowState {
     unavailable_keys: RefCell<Rc<Vec<TrackId>>>,
     queue_cursor: Cell<Option<usize>>,
     has_track_title: Cell<bool>,
+    has_artist: Cell<bool>,
     queue_total: Cell<usize>,
     playing: Cell<bool>,
     loading: Cell<bool>,
@@ -1246,6 +1274,8 @@ impl WindowState {
         place(Id::Replay, 32, last - 36, 216, 36);
 
         let (x, inner) = (centre + 16, centre_width - 32);
+        let discord_right = x + inner - if narrow && show_queue { 36 } else { 0 };
+        place(Id::Discord, discord_right - 36, first, 36, 36);
         self.tab_strip.set(area(x, first, 0, 36));
         self.place_tabs();
         for id in TABS {
@@ -1331,8 +1361,15 @@ impl WindowState {
 
         let middle = width / 2;
         let end = width - 36;
-        place(Id::Title, 36, bar + 15, 300, 25);
-        place(Id::Subtitle, 36, bar + 40, 300, 18);
+        self.show(Id::Artist, self.has_artist.get());
+        if !self.has_artist.get() {
+            place(Id::Title, 36, bar + 15, 300, 25);
+            place(Id::Subtitle, 36, bar + 40, 300, 18);
+        } else {
+            place(Id::Title, 36, bar + 5, 300, 25);
+            place(Id::Artist, 36, bar + 30, 300, 18);
+            place(Id::Subtitle, 36, bar + 49, 300, 18);
+        }
         place(Id::Back, middle - 78, bar + 16, 40, 40);
         place(Id::PlayPause, middle - 32, bar + 4, 64, 64);
         place(Id::Next, middle + 38, bar + 16, 40, 40);
@@ -1365,7 +1402,7 @@ impl WindowState {
             left = right + px(4);
         }
         if narrow {
-            let end = self.surfaces.get()[1].right - px(56);
+            let end = self.surfaces.get()[1].right - px(96);
             place(Id::QueueLabel, strip.right + px(16), end, 0);
         }
         self.tab_strip.set(strip);
@@ -1539,6 +1576,7 @@ impl WindowState {
             id if id == Id::ConnectSpotify as u16 => Some(UiAction::ConnectSpotify),
             id if id == Id::DisconnectSpotify as u16 => Some(UiAction::DisconnectSpotify),
             id if id == Id::Favourite as u16 => Some(UiAction::ToggleFavourite),
+            id if id == Id::Discord as u16 => Some(UiAction::ToggleDiscord),
             id if id == Id::OpenYouTube as u16 => Some(UiAction::OpenOnYouTube),
             id if id == Id::DismissStatus as u16 => Some(self.dismiss_status()),
             id if id == Id::ToggleUnavailable as u16 => {
@@ -1666,6 +1704,12 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         ),
         (Id::OpeningTab, BUTTON, "Opening", BS_AUTORADIOBUTTON as u32),
         (Id::QueueTab, BUTTON, "Up next", BS_AUTORADIOBUTTON as u32),
+        (
+            Id::Discord,
+            BUTTON,
+            "Sign in to Discord and share music",
+            WS_GROUP,
+        ),
         (Id::TracksSearch, EDIT, "", ES_AUTOHSCROLL as u32 | WS_GROUP),
         (Id::Tracks, LIST, "Tracks", OWNER_DATA),
         (Id::Opening, LIST, "Opening tracks", OWNER_DATA),
@@ -1694,6 +1738,7 @@ fn create_controls(window: HWND) -> Result<Controls, HostError> {
         ),
         (Id::ToggleRecordings, BUTTON, "", 0),
         (Id::Title, TEXT, "", SS_NOTIFY),
+        (Id::Artist, TEXT, "", 0),
         (Id::Subtitle, TEXT, "", 0),
         (Id::Back, BUTTON, "Back", 0),
         (Id::PlayPause, BUTTON, "Play", 0),
@@ -2878,7 +2923,9 @@ mod tests {
     #[test]
     fn controls_stay_apart_and_inside_the_client_area() {
         let mut ui = Ui::open(|_| {}).unwrap();
+        assert!(!visible(&ui, Id::Artist));
         ui.render(&with_recording_review(ViewState {
+            artist: "Lead, Guest".into(),
             status: "Playback failed".into(),
             status_error: true,
             ..ViewState::default()
@@ -2960,6 +3007,9 @@ mod tests {
             .filter(|id| !excluded.contains(id))
             .collect();
         assert_eq!(checked, expected);
+        assert_eq!(get_text(ui.state[Id::Artist]), "Lead, Guest");
+        ui.render(&ViewState::default());
+        assert!(!visible(&ui, Id::Artist));
     }
 
     #[test]
@@ -2979,7 +3029,7 @@ mod tests {
             |ui: &Ui| TABS.map(|id| unsafe { SendMessageW(ui.state[id], BM_GETCHECK, 0, 0) } == 1);
         let focus = |id| unsafe { SetFocus(ui.state[id]) };
         let focused = || unsafe { GetFocus() };
-        assert_eq!(get_text(ui.state[Id::QueueLabel]), "UP NEXT · 412");
+        assert_eq!(get_text(ui.state[Id::QueueLabel]), "UP NEXT \u{b7} 412");
 
         resize(&ui, 1080, 700, 96);
         assert_eq!(shown(&ui), [true, false, true, false]);
@@ -3046,7 +3096,7 @@ mod tests {
         let (name, width) = tab(0);
         assert_eq!(name, "Opening");
         let (name, wider) = tab(12);
-        assert_eq!(name, "Opening · 12");
+        assert_eq!(name, "Opening \u{b7} 12");
         assert!(wider > width);
         assert_eq!(tab(0), ("Opening".into(), width));
     }
@@ -3131,6 +3181,7 @@ mod tests {
                 "Next",
                 "Remove from favourites",
                 "Open on YouTube",
+                "Sign in to Discord and share music",
                 "Search queue",
                 "Dismiss"
             ]
@@ -3250,6 +3301,7 @@ mod tests {
             UiAction::ToggleFavourite => "ToggleFavourite",
             UiAction::ToggleFavouriteTrack(_) => "ToggleFavouriteTrack",
             UiAction::ToggleFavouriteQueueRow(_) => "ToggleFavouriteQueueRow",
+            UiAction::ToggleDiscord => "ToggleDiscord",
             UiAction::OpenOnYouTube => "OpenOnYouTube",
             UiAction::DismissStatus(_) => "DismissStatus",
             UiAction::ConnectSpotify
@@ -3326,6 +3378,7 @@ mod tests {
                 Id::Next,
                 Id::Favourite,
                 Id::OpenYouTube,
+                Id::Discord,
                 Id::DismissStatus,
             ] {
                 use_button(&ui, id);
@@ -3409,6 +3462,7 @@ mod tests {
                 "ToggleFavouriteTrack",
                 "ToggleFavouriteQueueRow",
                 "OpenOnYouTube",
+                "ToggleDiscord",
                 "DismissStatus",
             ]);
             assert_eq!(sent, all);

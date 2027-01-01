@@ -5,6 +5,7 @@ use url::Url;
 pub enum PlaylistId {
     YouTube(String),
     Spotify(String),
+    /// Bare playlist ID or "album:<id>" in the same public track catalogue.
     SpotifyPublic(String),
     /// The local list of hearted tracks; it has no provider page.
     Favourites,
@@ -13,6 +14,9 @@ impl PlaylistId {
     pub fn provider_link(&self) -> String {
         match self {
             Self::YouTube(id) => format!("https://www.youtube.com/playlist?list={id}"),
+            Self::SpotifyPublic(key) if key.starts_with("album:") => {
+                format!("https://open.spotify.com/album/{}", &key["album:".len()..])
+            }
             Self::Spotify(id) | Self::SpotifyPublic(id) => {
                 format!("https://open.spotify.com/playlist/{id}")
             }
@@ -63,7 +67,7 @@ pub struct Listing {
 pub struct InputError(pub &'static str);
 pub(crate) const PLAYLIST_LINK_HINT: &str = "Use a public/unlisted playlist.";
 pub(crate) const VIDEO_LINK_HINT: &str = "Video link. Paste a playlist.";
-pub(crate) const SPOTIFY_PLAYLIST_LINK_HINT: &str = "Choose a Spotify playlist link";
+pub(crate) const SPOTIFY_PLAYLIST_LINK_HINT: &str = "Choose a Spotify playlist or album link";
 impl std::fmt::Display for InputError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0)
@@ -151,16 +155,20 @@ pub fn parse_playlist(input: &str) -> Result<PlaylistId, InputError> {
             if path.peek().is_some_and(|p| p.starts_with("intl-")) {
                 path.next();
             }
-            if path.next() != Some("playlist") {
-                return Err(InputError(SPOTIFY_PLAYLIST_LINK_HINT));
-            }
+            let kind = match path.next() {
+                Some("playlist") => "",
+                Some("album") => "album:",
+                _ => return Err(InputError(SPOTIFY_PLAYLIST_LINK_HINT)),
+            };
             let id = path.next().unwrap_or_default();
             if path.next().is_some() || !is_spotify_id(id) {
-                return Err(InputError("Invalid Spotify playlist ID"));
+                return Err(InputError("Invalid Spotify playlist or album ID"));
             }
-            Ok(PlaylistId::SpotifyPublic(id.into()))
+            Ok(PlaylistId::SpotifyPublic(format!("{kind}{id}")))
         }
-        _ => Err(InputError("Choose a YouTube or Spotify playlist link")),
+        _ => Err(InputError(
+            "Choose a YouTube playlist or Spotify playlist or album",
+        )),
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]

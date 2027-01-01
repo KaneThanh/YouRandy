@@ -32,7 +32,7 @@ impl PlayerError {
 
     fn stream(message: String, status: c_int) -> Self {
         // libmpv cannot tell whether these errors were caused by an expired
-        // URL. The session can try one fresh resolution before pausing.
+        // URL. The session can request fresh links before pausing.
         Self(
             message,
             matches!(status, ERROR_LOADING_FAILED | ERROR_GENERIC),
@@ -821,6 +821,7 @@ mod tests {
         let stream = ResolvedStream {
             url: path.to_str().unwrap().into(),
             headers: Default::default(),
+            artist: String::new(),
             format_id: "silence".into(),
         };
         player.load(1, stream, 0, false).unwrap();

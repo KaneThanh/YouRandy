@@ -54,9 +54,9 @@ use windows_sys::{
                 DestroyMenu, FindWindowW, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
                 GetWindowThreadProcessId, KillTimer, LoadImageW, RegisterClassW,
                 RegisterWindowMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW,
-                TrackPopupMenu, GWLP_USERDATA, IMAGE_ICON, LR_SHARED, MF_BYCOMMAND, MF_GRAYED,
-                MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WM_TIMER, WNDCLASSW,
+                TrackPopupMenu, GWLP_USERDATA, IMAGE_ICON, LR_SHARED, MF_BYCOMMAND, MF_CHECKED,
+                MF_GRAYED, MF_SEPARATOR, MF_STRING, SM_CXSMICON, TPM_NONOTIFY, TPM_RETURNCMD,
+                TPM_RIGHTBUTTON, WM_CLOSE, WM_CONTEXTMENU, WM_NULL, WM_TIMER, WNDCLASSW,
             },
         },
     },
@@ -99,6 +99,7 @@ pub enum MediaCommand {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
+    Discord,
     Open,
     PlayPause,
     Next,
@@ -197,6 +198,12 @@ impl WindowsHost {
             deadline: Cell::new(None),
             _apartment: apartment,
         })
+    }
+
+    pub(crate) fn set_discord(&self, enabled: bool) {
+        if let Some(tray) = self.state.tray.get() {
+            tray.discord.set(enabled);
+        }
     }
 
     pub fn attach_tray(
@@ -395,6 +402,7 @@ struct Tray {
     taskbar_created: u32,
     wait: HANDLE,
     _instance: Rc<InstanceHandles>,
+    discord: Cell<bool>,
     status: Cell<TrayStatus>,
     send: Box<dyn Fn(TrayCommand)>,
 }
@@ -437,6 +445,7 @@ impl Tray {
             taskbar_created,
             wait,
             _instance: Rc::clone(&instance.handles),
+            discord: Cell::default(),
             status: Cell::default(),
             send: Box::new(send),
         })
@@ -451,25 +460,36 @@ impl Tray {
     }
 
     fn menu(&self) {
-        const ITEMS: [(TrayCommand, &str); 5] = [
+        const ITEMS: [(TrayCommand, &str); 6] = [
             (TrayCommand::Open, "Open YouRandy"),
             (TrayCommand::PlayPause, "Play / Pause"),
             (TrayCommand::Back, "Back"),
             (TrayCommand::Next, "Next"),
+            (TrayCommand::Discord, "Share music on Discord"),
             (TrayCommand::Exit, "Exit"),
         ];
         let status = self.status.get();
-        let enabled = [true, status.active, status.can_back, status.can_next, true];
+        let enabled = [
+            true,
+            status.active,
+            status.can_back,
+            status.can_next,
+            true,
+            true,
+        ];
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            for (index, (_, label)) in ITEMS.iter().enumerate() {
+            for (index, (command, label)) in ITEMS.iter().enumerate() {
                 if index == 1 || index == 4 {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
                 }
-                let flags = MF_STRING | if enabled[index] { 0 } else { MF_GRAYED };
+                let mut flags = MF_STRING | if enabled[index] { 0 } else { MF_GRAYED };
+                if *command == TrayCommand::Discord && self.discord.get() {
+                    flags |= MF_CHECKED;
+                }
                 AppendMenuW(menu, MF_BYCOMMAND | flags, index + 1, wide(label).as_ptr());
             }
             let window = self.icon.hWnd;

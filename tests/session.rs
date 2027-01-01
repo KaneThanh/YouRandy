@@ -24,6 +24,7 @@ fn resolved(generation: u64, ch: char) -> Input {
         result: Ok((
             video(ch),
             ResolvedStream {
+                artist: String::new(),
                 format_id: "opus".into(),
                 url: format!("https://fixture.invalid/{ch}"),
                 headers: Default::default(),
@@ -441,7 +442,7 @@ fn removed_videos_skip_past_the_three_failure_limit_until_one_plays() {
 }
 
 #[test]
-fn expired_url_refreshes_once_at_the_offset_and_preserves_pause() {
+fn stream_retries_preserve_offset_and_pause() {
     let mut f = Fixture::new("AB");
     let g = f.begin();
     f.play(0, g, 'A');
@@ -467,6 +468,43 @@ fn expired_url_refreshes_once_at_the_offset_and_preserves_pause() {
     assert!(!effects
         .iter()
         .any(|e| matches!(e, Effect::Resolve { track: id, .. } if *id == track('A'))));
+    assert_eq!(
+        f.session.deadline(),
+        Some(f.start + Duration::from_millis(6001))
+    );
+    f.send(6000, Input::Timer);
+    let last = request(&f.send(6001, Input::Timer), 'A');
+    let effects = f.send(6100, resolved(last, 'A'));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::Load {
+            offset_ms: 57_000,
+            paused: true,
+            ..
+        }
+    )));
+    assert_eq!(f.session.snapshot().unwrap().entries[0].heard_ms, 2000);
+}
+
+#[test]
+fn next_cancels_delayed_stream_retry() {
+    let mut f = Fixture::new("AB");
+    let first = f.begin();
+    f.send(0, resolved(first, 'A'));
+    let retry = request(
+        &f.send(10, failure(first, Failure::Expired("load".into()))),
+        'A',
+    );
+    f.send(20, resolved(retry, 'A'));
+    f.send(30, failure(retry, Failure::Expired("load".into())));
+    assert!(f.session.loading());
+    let next = request(&f.send(40, Input::Next), 'B');
+    f.play(50, next, 'B');
+    assert!(!f
+        .send(2030, Input::Timer)
+        .iter()
+        .any(|e| matches!(e, Effect::Resolve { .. })));
+    assert_eq!(f.session.loaded_generation(), Some(next));
 }
 
 #[test]
@@ -503,7 +541,51 @@ fn unsupported_recovery_seek_restarts_the_same_track_at_zero() {
 }
 
 #[test]
-fn replay_after_eof_starts_fresh_entries_in_the_saved_order() {
+fn eof_loops_in_the_same_session_and_resume_starts_at_the_first_track() {
+    let mut f = Fixture::new("AB");
+    let mut a = f.begin();
+    let original = f.snapshot();
+    for lap in 0..3 {
+        let start = lap * 12_000;
+        f.play(start, a, 'A');
+        let b = request(
+            &f.send(
+                start + 6000,
+                Input::Player(PlayerEvent::Eof { generation: a }),
+            ),
+            'B',
+        );
+        f.play(start + 6000, b, 'B');
+        f.send(
+            start + 11000,
+            Input::Player(PlayerEvent::Progress {
+                generation: b,
+                position_ms: 5000,
+            }),
+        );
+        a = request(
+            &f.send(
+                start + 12000,
+                Input::Player(PlayerEvent::Eof { generation: b }),
+            ),
+            'A',
+        );
+        let saved = f.snapshot();
+        assert_eq!(saved.session_id, original.session_id);
+        assert_eq!(
+            (saved.cursor, saved.offset_ms, saved.finished),
+            (0, 0, false)
+        );
+        assert!(saved.entries[0].pinned);
+        assert_eq!((f.history('A'), f.history('B')), (1, 1));
+    }
+    f.session = Session::default();
+    let saved = f.snapshot();
+    request(&f.send(37000, Input::Resume(saved)), 'A');
+}
+
+#[test]
+fn replay_of_a_legacy_finished_session_starts_fresh_entries_in_the_saved_order() {
     let mut f = Fixture::new("AB");
     let a = f.begin();
     f.play(0, a, 'A');
@@ -512,9 +594,8 @@ fn replay_after_eof_starts_fresh_entries_in_the_saved_order() {
         'B',
     );
     f.play(6001, b, 'B');
-    no_resolve(&f.send(6002, Input::Player(PlayerEvent::Eof { generation: b })));
-    let finished = f.snapshot();
-    assert!(finished.finished);
+    let mut finished = f.snapshot();
+    finished.finished = true;
     assert_eq!(f.history('A'), 1);
     let empty_listing = Listing {
         id: f.playlist.clone(),

@@ -37,6 +37,7 @@ pub struct MediaFormat {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedStream {
+    pub artist: String,
     pub format_id: String,
     pub url: String,
     pub headers: BTreeMap<String, String>,
@@ -324,6 +325,7 @@ async fn stream(
         merge_headers(&mut headers, &metadata["http_headers"])?;
         merge_headers(&mut headers, &row["http_headers"])?;
         let stream = ResolvedStream {
+            artist: crate::source::metadata_artists(metadata).join(", "),
             format_id: formats[selected].id.clone(),
             url: row["url"]
                 .as_str()

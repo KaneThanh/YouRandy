@@ -72,6 +72,44 @@ class FakeHTTPError(Exception):
 
 
 class PublicReaderTests(unittest.IsolatedAsyncioTestCase):
+    async def album(self, total, embedded, pages):
+        async def get_album(key):
+            self.assertEqual(key, PLAYLIST)
+            return Model(uri=f"spotify:album:{key}", name="Album",
+                         tracks_v2=Model(total_count=total,
+                                         items=[Model(track=t) for t in embedded]))
+
+        async def get_album_tracks(key):
+            self.assertEqual(key, PLAYLIST)
+            for page in pages:
+                yield page
+
+        catalogue = Model(get_album=get_album, get_album_tracks=get_album_tracks)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+            result = await reader.read_live(f"album:{PLAYLIST}", catalogue)
+        return result, [json.loads(line) for line in stdout.getvalue().splitlines()]
+
+    async def test_complete_album_uses_embedded_tracks(self):
+        result, records = await self.album(2, [occurrence(1).item, None], None)
+        self.assertEqual(result, 0)
+        self.assertEqual(records[0]["id"], f"album:{PLAYLIST}")
+        self.assertEqual(records[1]["duration_ms"], 12345)
+        self.assertEqual(records[2]["kind"], "removed")
+        self.assertEqual(records[-1]["rows"], 2)
+
+    async def test_album_pages_preserve_disc_order_and_reject_incomplete_reads(self):
+        songs = [occurrence(i).item for i in range(1, 5)]
+        for index, song in enumerate(songs):
+            song.disc_number, song.track_number = index // 2 + 1, index % 2 + 1
+        result, records = await self.album(4, songs[:1], [songs[:2], songs[2:]])
+        self.assertEqual(result, 0)
+        self.assertEqual([r["uri"] for r in records[1:-1]], [song.uri for song in songs])
+        for pages in [[songs[:2]], [songs[:2], songs[:2]], [songs[1:]], [songs, songs]]:
+            result, records = await self.album(4, songs[:1], pages)
+            self.assertNotEqual(result, 0)
+            self.assertNotIn("end", [r["type"] for r in records])
+
     async def capture(self, initial, final, pages):
         stdout = io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(io.StringIO()):

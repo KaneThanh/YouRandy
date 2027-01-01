@@ -20,6 +20,7 @@ use rand::{rngs::OsRng, SeedableRng};
 
 use crate::{
     catalog::{parse_playlist, Listing, PlaylistId, Track, TrackId, VideoId},
+    discord::Presence,
     formats::ResolvedStream,
     matching::Candidate,
     player::{Player, PlayerError, PlayerEvent},
@@ -154,7 +155,8 @@ pub struct ImportFailure {
 }
 
 impl ImportFailure {
-    const SPOTIFY_UNAVAILABLE: &str = "Live Spotify playlist import is unavailable in this build.";
+    const SPOTIFY_UNAVAILABLE: &str =
+        "Live Spotify playlist or album import is unavailable in this build.";
 
     const WARNING_DURATION: Duration = Duration::from_secs(3);
 
@@ -192,7 +194,7 @@ impl ImportFailure {
             }
             SpotifyError::Network => "Check your connection and retry shortly.".to_owned().into(),
             SpotifyError::Cancelled => "Import cancelled. Retry to start again.".to_owned().into(),
-            _ => "Could not read the Spotify playlist. Retry import."
+            _ => "Could not read the Spotify playlist or album. Retry import."
                 .to_owned()
                 .into(),
         }
@@ -524,6 +526,8 @@ pub struct Desktop {
     importing: Option<(u64, usize, Instant)>,
     last_attempt: u64,
     active_title: String,
+    active_artist: String,
+    stream_artist: String,
     /// Session playlist the current track comes from, if its name is known.
     active_playlist: Option<String>,
     status: Status,
@@ -636,6 +640,8 @@ impl Desktop {
             importing: None,
             last_attempt: 0,
             active_title: String::new(),
+            active_artist: String::new(),
+            stream_artist: String::new(),
             active_playlist: None,
             status: Status::default(),
             save_error: None,
@@ -1568,6 +1574,7 @@ impl Desktop {
                     None
                 }
                 Effect::Resolve { generation, track } => {
+                    self.stream_artist.clear();
                     // Milestones for a stream with no total byte count: queue entry,
                     // matched video, stream URL, then mpv readiness.
                     self.preparation_percent = 25;
@@ -1631,6 +1638,8 @@ impl Desktop {
                     if let Some(timing) = &mut self.load_timing {
                         timing.offset_ms = offset_ms;
                     }
+                    self.stream_artist.clone_from(&stream.artist);
+                    self.dirty = true;
                     self.preparation_percent = 75;
                     self.progress = (0, None);
                     self.seekable = false;
@@ -1742,10 +1751,16 @@ impl Desktop {
             self.progress = (0, None);
             self.progress_changed = true;
             self.queue_cursor = after.map(|(_, cursor)| cursor);
-            self.active_title = self
+            (self.active_title, self.active_artist) = self
                 .queue_cursor
                 .and_then(|index| self.queue.get(index))
-                .map_or_else(String::new, |track| track_title(&self.store, track));
+                .map(|id| {
+                    self.store.borrow().track(id).ok().flatten().map_or_else(
+                        || (track_key(id).into(), String::new()),
+                        |track| (track.title, track.artists.join(", ")),
+                    )
+                })
+                .unwrap_or_default();
             self.refresh_active_playlist();
             self.dirty = true;
         }
@@ -2296,6 +2311,20 @@ impl Desktop {
         }
     }
 
+    fn discord_generation(&self) -> Option<u64> {
+        self.session
+            .loaded_generation()
+            .filter(|_| !self.exiting && self.session.playing() && self.session.play_requested())
+    }
+
+    fn artist(&self) -> &str {
+        if self.active_artist.is_empty() && self.queue_cursor.is_some() {
+            &self.stream_artist
+        } else {
+            &self.active_artist
+        }
+    }
+
     pub fn view(&self) -> ViewState {
         let favourites = self.store.borrow().favourites().ok();
         let favourite_count = favourites.as_ref().map(Vec::len);
@@ -2434,6 +2463,7 @@ impl Desktop {
             track_row: track_rows(&self.store, &self.tracks, &self.track_filter.rows),
             queue_row: track_rows(&self.store, &self.queue, &self.queue_filter.rows),
             queue_total: self.queue.len(),
+            artist: self.artist().into(),
             subtitle: self.subtitle(),
         }
     }
@@ -2586,6 +2616,8 @@ impl EventSender {
 
 enum NativeMessage {
     Desktop(DesktopEvent),
+    ToggleDiscord,
+    DiscordLogin(u64, crate::discord::Login),
     Open,
 }
 
@@ -2637,6 +2669,7 @@ pub fn run_app() -> Result<(), AppError> {
     let tray = sender.clone();
     host.attach_tray(&instance, move |command| {
         let action = match command {
+            TrayCommand::Discord => return tray.send(NativeMessage::ToggleDiscord),
             TrayCommand::Open => return tray.send(NativeMessage::Open),
             TrayCommand::PlayPause => UiAction::PlayPause,
             TrayCommand::Next => UiAction::Next,
@@ -2658,9 +2691,17 @@ pub fn run_app() -> Result<(), AppError> {
         playback: None,
         fetch: None,
         retiring: RetiringWorkers::default(),
+        discord_login: None,
+        discord: None,
         published: None,
         deadline: None,
     };
+    if let Some(id) = std::fs::read_to_string(discord_setting())
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        app.set_discord(Some(id), false);
+    }
     app.show()?;
     app.render()?;
     host.run(|| match app.pump(&receiver) {
@@ -2669,6 +2710,11 @@ pub fn run_app() -> Result<(), AppError> {
         Err(error) => ControlFlow::Break(Err(error)),
     })?
     .unwrap_or(Ok(()))
+}
+
+fn discord_setting() -> std::path::PathBuf {
+    // Store::open_default already checked LOCALAPPDATA and created this directory.
+    std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("YouRandy/discord.txt")
 }
 
 struct MediaState {
@@ -2690,18 +2736,88 @@ struct NativeApp<'a> {
     playback: Option<(u64, Worker)>,
     fetch: Option<(u64, Worker)>,
     retiring: RetiringWorkers,
+    discord_login: Option<(u64, Worker)>,
+    discord: Option<Presence>,
     published: Option<MediaState>,
     deadline: Option<Instant>,
 }
 
 impl NativeApp<'_> {
+    fn toggle_discord(&mut self) {
+        self.desktop.dirty = true;
+        if self.discord.is_some() {
+            self.set_discord(None, true);
+        } else if self.discord_login.is_some() {
+            self.retiring.retire(self.discord_login.take());
+            self.desktop
+                .status
+                .set(Ok("Discord sign-in cancelled.".into()));
+        } else {
+            let sender = self.sender.clone();
+            let attempt = rand::random();
+            match Worker::start("discord-login", move |cancel| {
+                sender.send(NativeMessage::DiscordLogin(
+                    attempt,
+                    crate::discord::login(cancel),
+                ));
+            }) {
+                Ok(worker) => {
+                    self.discord_login = Some((attempt, worker));
+                    self.desktop
+                        .status
+                        .set(Ok("Finish signing in to Discord in your browser.".into()));
+                }
+                Err(_) => self
+                    .desktop
+                    .status
+                    .set(Err("Could not start Discord sign-in.".into())),
+            }
+        }
+    }
+
+    fn set_discord(&mut self, account: Option<u64>, save: bool) {
+        let result = (|| -> io::Result<()> {
+            if let Some(id) = account {
+                let presence = Presence::start(id)?;
+                if save {
+                    std::fs::write(discord_setting(), id.to_string())?;
+                }
+                self.discord = Some(presence);
+            } else if let Some(presence) = self.discord.take() {
+                presence.stop();
+                std::fs::write(discord_setting(), "off")?;
+            }
+            Ok(())
+        })();
+        self.host.set_discord(self.discord.is_some());
+        self.desktop.dirty = true;
+        if save && result.is_ok() {
+            let text = if self.discord.is_some() {
+                "Discord linked. Keep Discord Desktop open to share music."
+            } else {
+                "Discord disconnected. Sharing is off."
+            };
+            self.desktop.status.set(Ok(text.into()));
+        }
+        if let Err(error) = result {
+            self.desktop
+                .status
+                .set(Err(format!("Discord sharing setting failed: {error}")));
+            self.desktop.dirty = true;
+        }
+    }
+
     fn show(&mut self) -> Result<(), AppError> {
         if let Some(ui) = &self.ui {
             ui.show();
         } else {
             let sender = self.sender.clone();
             self.ui = Some(Ui::open(move |action| {
-                sender.event(DesktopEvent::Action(action))
+                if action == UiAction::ToggleDiscord {
+                    sender.send(NativeMessage::ToggleDiscord);
+                } else {
+                    sender.event(DesktopEvent::Action(action));
+                }
             })?);
             self.desktop.dirty = true;
         }
@@ -2743,6 +2859,21 @@ impl NativeApp<'_> {
                 NativeMessage::Desktop(event) => {
                     if self.handle(event)? {
                         return Ok(true);
+                    }
+                }
+                NativeMessage::ToggleDiscord => self.toggle_discord(),
+                NativeMessage::DiscordLogin(attempt, result) => {
+                    if self
+                        .discord_login
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == attempt)
+                    {
+                        self.retiring.retire(self.discord_login.take());
+                        self.desktop.dirty = true;
+                        match result {
+                            Ok(id) => self.set_discord(Some(id), true),
+                            Err(message) => self.desktop.status.set(Err(message.into())),
+                        }
                     }
                 }
                 NativeMessage::Open => self.show()?,
@@ -2951,6 +3082,28 @@ impl NativeApp<'_> {
             .desktop
             .snapshot()
             .filter(|saved| !saved.finished && !self.desktop.exiting);
+        if let Some(discord) = &self.discord {
+            discord.update(
+                self.desktop.discord_generation(),
+                &self.desktop.active_title,
+                self.desktop.artist(),
+                self.desktop.progress,
+            );
+        }
+        if let Some(ui) = &self.ui {
+            if full || (progress.is_some() && self.discord.is_some()) {
+                let accepted = self.discord.as_ref().and_then(|discord| {
+                    self.desktop
+                        .discord_generation()
+                        .map(|_| discord.accepted())
+                });
+                ui.discord(
+                    self.discord.is_some(),
+                    self.discord_login.is_some(),
+                    accepted,
+                );
+            }
+        }
         if let Some(active) = active {
             let title = &self.desktop.active_title;
             let playing = session.play_requested();
@@ -2972,8 +3125,12 @@ impl NativeApp<'_> {
     }
 
     fn shutdown_workers(&mut self) {
+        if let Some(presence) = self.discord.take() {
+            presence.stop();
+        }
         // Signal every worker before waiting on a shared extractor slot.
         for worker in [
+            self.discord_login.take(),
             self.import.take(),
             self.connect.take(),
             self.playback.take(),
@@ -3773,7 +3930,7 @@ mod worker_tests {
     }
 
     #[test]
-    fn native_worker_reads_two_public_spotify_ids_in_the_same_configuration() {
+    fn native_worker_reads_a_spotify_playlist_and_album_in_the_same_configuration() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("public.sqlite3");
         let runtime = dir.path().join("offline-runtime");
@@ -3841,6 +3998,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             Ok(ResolvedStream {
                 url: "https://example.test/audio".into(),
                 headers: Default::default(),
+                artist: String::new(),
                 format_id: "fixture".into(),
             }),
             &[],
@@ -3877,6 +4035,8 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             playback: None,
             fetch: None,
             retiring: RetiringWorkers::default(),
+            discord_login: None,
+            discord: None,
             published: None,
             deadline: None,
         };
@@ -3893,7 +4053,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             }
         };
         action(&mut app, UiAction::Import(format!(
-            "https://open.spotify.com/playlist/{first}\nhttps://open.spotify.com/intl-th/playlist/{second}?si=shared"
+            "https://open.spotify.com/playlist/{first}\nhttps://open.spotify.com/intl-th/album/{second}?si=shared"
         )));
         drain_imports(&mut app);
         let view = app.desktop.view();
@@ -3905,7 +4065,7 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
         assert_eq!(view.playlist_rows[2].count, Some(2));
 
         let first_id = PlaylistId::SpotifyPublic(first.into());
-        let second_id = PlaylistId::SpotifyPublic(second.into());
+        let second_id = PlaylistId::SpotifyPublic(format!("album:{second}"));
         let expected = |positions: std::ops::RangeInclusive<u32>| {
             positions
                 .filter(|position| !matches!(position, 49 | 51))
@@ -3989,7 +4149,8 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             [DesktopEffect::ShowSavedLinks(links)] if links.iter().any(|link|
                 link.id == first_id && link.details == Some((first.into(), 151)))
                 && links.iter().any(|link| link.id == second_id
-                    && link.details == Some((second.into(), 2)))
+                    && link.id.provider_link() == format!("https://open.spotify.com/album/{second}")
+                    && link.details == Some((format!("album:{second}"), 2)))
         ));
     }
 
@@ -4069,6 +4230,8 @@ emit(type='end', id=key, revision='2' if fault == 'changed' else '1', rows=total
             playback: None,
             fetch: None,
             retiring: RetiringWorkers::default(),
+            discord_login: None,
+            discord: None,
             published: None,
             deadline: None,
         };
@@ -4230,6 +4393,8 @@ switch ($args[-1]) {
             playback: None,
             fetch: None,
             retiring: RetiringWorkers::default(),
+            discord_login: None,
+            discord: None,
             published: None,
             deadline: None,
         };
@@ -4340,12 +4505,19 @@ switch ($args[-1]) {
                 Some(crate::store::StoredMatch::Automatic(VideoId(id.into())))
             );
         }
+        assert_eq!(app.desktop.discord_generation(), None);
         app.desktop.dispatch(
             DesktopEvent::Player(PlayerEvent::PlaybackRestarted {
                 generation: loads[0],
             }),
             Instant::now(),
         );
+        assert_eq!(app.desktop.discord_generation(), Some(loads[0]));
+        app.handle(DesktopEvent::Action(UiAction::Close)).unwrap();
+        assert_eq!(app.desktop.discord_generation(), Some(loads[0]));
+        app.desktop
+            .dispatch(DesktopEvent::Action(UiAction::PlayPause), Instant::now());
+        assert_eq!(app.desktop.discord_generation(), None);
         app.handle(DesktopEvent::Action(UiAction::AddOpening(1)))
             .unwrap();
         let effects = app
@@ -4401,6 +4573,8 @@ switch ($args[-1]) {
             playback: None,
             fetch: None,
             retiring: RetiringWorkers::default(),
+            discord_login: None,
+            discord: None,
             published: None,
             deadline: None,
         };

@@ -613,6 +613,83 @@ impl Painter {
     }
 
     /// Draws an icon of `size` 96-DPI units in the middle of `rect`.
+    // White symbol from discord.com/branding (64 x 48 viewBox).
+    pub fn discord(&self, rect: RECT, size: i32, fill: Color) {
+        if !self.gdi.get().is_null() {
+            return self.text("D", rect, Type::Button, fill);
+        }
+        let Some(Target { dc, brush }) = self.target_for(rect) else {
+            return;
+        };
+        let scale = theme::scale(size, self.dpi.get()) as f32 / 64.0;
+        let point = |x: f32, y: f32| D2D_POINT_2F {
+            x: (rect.left + rect.right) as f32 / 2.0 + (x - 32.0) * scale,
+            y: (rect.top + rect.bottom) as f32 / 2.0 + (y - 24.0) * scale,
+        };
+        let contours: &[((f32, f32), &[[f32; 6]])] = &[
+            (
+                (40.575, 0.0),
+                &[
+                    [39.9562, 1.09866, 39.4006, 2.2352, 38.8954, 3.397],
+                    [34.0967, 2.67719, 29.2096, 2.67719, 24.3982, 3.397],
+                    [23.9057, 2.2352, 23.3374, 1.09866, 22.7186, 0.0],
+                    [18.2104, 0.770324, 13.8157, 2.12155, 9.64839, 4.02841],
+                    [1.38951, 16.2652, -0.845688, 28.1863, 0.265599, 39.9432],
+                    [5.10222, 43.517, 10.5197, 46.2447, 16.2909, 47.9874],
+                    [17.5916, 46.2447, 18.7407, 44.3883, 19.7257, 42.4562],
+                    [17.8568, 41.7616, 16.0509, 40.8903, 14.3208, 39.88],
+                    [14.7755, 39.5517, 15.2175, 39.2107, 15.6468, 38.8824],
+                    [25.7873, 43.6559, 37.5316, 43.6559, 47.6847, 38.8824],
+                    [48.1141, 39.236, 48.5561, 39.577, 49.0107, 39.88],
+                    [47.2806, 40.9029, 45.4748, 41.7616, 43.5931, 42.4688],
+                    [44.5781, 44.4009, 45.7273, 46.2573, 47.028, 48.0],
+                    [52.7991, 46.2573, 58.2167, 43.5422, 63.0533, 39.9684],
+                    [64.3666, 26.3299, 60.8055, 14.5099, 53.6452, 4.04104],
+                    [49.4905, 2.13418, 45.0959, 0.782952, 40.5876, 0.0252565],
+                ],
+            ),
+            (
+                (21.1401, 32.7072),
+                &[
+                    [18.0209, 32.7072, 15.4321, 29.8785, 15.4321, 26.3804],
+                    [15.4321, 22.8824, 17.9199, 20.041, 21.1275, 20.041],
+                    [24.3351, 20.041, 26.886, 22.895, 26.8354, 26.3804],
+                    [26.7849, 29.8658, 24.3224, 32.7072, 21.1401, 32.7072],
+                ],
+            ),
+            (
+                (42.1788, 32.7072),
+                &[
+                    [39.047, 32.7072, 36.4834, 29.8785, 36.4834, 26.3804],
+                    [36.4834, 22.8824, 38.9712, 20.041, 42.1788, 20.041],
+                    [45.3864, 20.041, 47.9246, 22.895, 47.8741, 26.3804],
+                    [47.8236, 29.8658, 45.3611, 32.7072, 42.1788, 32.7072],
+                ],
+            ),
+        ];
+        unsafe {
+            let Ok(path) = self.factory.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = path.Open() else { return };
+            for &((x, y), curves) in contours {
+                sink.BeginFigure(point(x, y), D2D1_FIGURE_BEGIN_FILLED);
+                for &[a, b, c, d, e, f] in curves {
+                    sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                        point1: point(a, b),
+                        point2: point(c, d),
+                        point3: point(e, f),
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+            if sink.Close().is_ok() {
+                brush.SetColor(&color(fill));
+                dc.FillGeometry(&path, &brush, None);
+            }
+        }
+    }
+
     pub fn icon(&self, icon: Icon, rect: RECT, size: i32, fill: Color) {
         if !self.gdi.get().is_null() {
             let font = (self.icon_family, size, DWRITE_FONT_WEIGHT_NORMAL);

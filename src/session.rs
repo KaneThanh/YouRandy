@@ -100,6 +100,7 @@ pub enum Effect {
 enum Phase {
     #[default]
     Idle,
+    RetryStreamAt(Instant),
     Resolving,
     Loaded,
     Waiting,
@@ -125,7 +126,7 @@ pub struct Session {
     generation: u64,
     backwards: bool,
     failures: TrackFailures,
-    refreshed: bool,
+    stream_retries: u8,
     load_offset_ms: u64,
     want_pause: bool,
     observed_pause: bool,
@@ -169,7 +170,10 @@ impl Session {
     }
 
     pub fn play_requested(&self) -> bool {
-        matches!(self.phase, Phase::Resolving | Phase::Loaded) && !self.want_pause
+        matches!(
+            self.phase,
+            Phase::RetryStreamAt(_) | Phase::Resolving | Phase::Loaded
+        ) && !self.want_pause
     }
 
     pub fn loading(&self) -> bool {
@@ -278,7 +282,7 @@ impl Session {
                     self.want_pause = false;
                     self.backwards = false;
                     self.failures = TrackFailures::default();
-                    self.refreshed = false;
+                    self.stream_retries = 0;
                     self.fractional_ns = vec![0; s.entries.len()];
                     let finished = s.finished;
                     self.snapshot = Some(s);
@@ -319,9 +323,12 @@ impl Session {
                     self.checkpoint_current();
                 }
             }
+            Input::Timer if matches!(self.phase, Phase::RetryStreamAt(at) if now >= at) => {
+                self.resolve(&mut effects);
+            }
             Input::Retry if self.phase == Phase::Waiting => {
                 self.failures = TrackFailures::default();
-                self.refreshed = false;
+                self.stream_retries = 0;
                 self.resolve(&mut effects);
             }
             Input::SeekAccepted {
@@ -353,14 +360,14 @@ impl Session {
                             paused: self.want_pause,
                         });
                     }
-                    Err(cause) => self.fail(cause, &mut effects),
+                    Err(cause) => self.fail(cause, now, &mut effects),
                 }
             }
             Input::Failed { generation, cause }
                 if generation == self.generation
                     && matches!(self.phase, Phase::Loaded | Phase::Resolving) =>
             {
-                self.fail(cause, &mut effects)
+                self.fail(cause, now, &mut effects)
             }
             Input::Player(e)
                 if e.generation() == self.generation && self.phase == Phase::Loaded =>
@@ -462,7 +469,15 @@ impl Session {
                 )));
             now + remaining
         });
-        let next = playback.into_iter().chain(self.retry_at).min();
+        let stream_retry = match self.phase {
+            Phase::RetryStreamAt(at) => Some(at),
+            _ => None,
+        };
+        let next = playback
+            .into_iter()
+            .chain(self.retry_at)
+            .chain(stream_retry)
+            .min();
         if self.timer != next {
             self.timer = next;
             if let Some(deadline) = next {
@@ -571,7 +586,7 @@ impl Session {
         s.offset_ms = 0;
         s.video_id = None;
         self.checkpoint(old);
-        self.refreshed = false;
+        self.stream_retries = 0;
         self.resolve(effects);
     }
 
@@ -591,10 +606,8 @@ impl Session {
         } else if skipping {
             self.wait(effects);
         } else if !self.backwards {
-            s.finished = true;
-            self.checkpoint(old);
-            self.cancel(effects);
-            effects.push(Effect::Status("Queue finished".into()));
+            // Only EOF and explicit Next wrap. Failed tracks must not loop forever.
+            self.move_to(0, effects);
         }
     }
 
@@ -604,7 +617,7 @@ impl Session {
         self.phase = Phase::Waiting;
     }
 
-    fn fail(&mut self, cause: Failure, effects: &mut Vec<Effect>) {
+    fn fail(&mut self, cause: Failure, now: Instant, effects: &mut Vec<Effect>) {
         let detail = match &cause {
             Failure::Network(s)
             | Failure::Unavailable(s)
@@ -615,13 +628,20 @@ impl Session {
         };
         effects.push(Effect::Status(detail.clone()));
         match cause {
-            Failure::Expired(_) if !self.refreshed => {
-                effects.push(Effect::Status(
-                    "The audio stream stopped unexpectedly. Requesting a fresh stream.".into(),
-                ));
-                self.refreshed = true;
+            Failure::Expired(_) if self.stream_retries < 2 => {
+                self.stream_retries += 1;
                 self.checkpoint_current();
-                self.resolve(effects);
+                if self.stream_retries == 1 {
+                    effects.push(Effect::Status(
+                        "The audio stream stopped unexpectedly. Requesting a fresh stream.".into(),
+                    ));
+                    self.resolve(effects);
+                } else {
+                    // A fresh URL can fail during the same brief outage.
+                    self.cancel(effects);
+                    self.phase = Phase::RetryStreamAt(now + Duration::from_secs(2));
+                    effects.push(Effect::Status("Retrying playback in 2 seconds.".into()));
+                }
             }
             Failure::SeekUnsupported(_)
                 if self.phase == Phase::Loaded && self.load_offset_ms != 0 =>

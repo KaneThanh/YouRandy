@@ -39,13 +39,15 @@ enum Look {
     Icon(Icon),
     /// A small icon on a square.
     Small(Icon),
+    Discord,
     Heart,
     Tab,
     /// The name at the left end and, after a colon, what a click does at the right end.
     Footer,
 }
 
-const LOOKS: [(Id, Look); 22] = [
+const LOOKS: [(Id, Look); 23] = [
+    (Id::Discord, Look::Discord),
     (Id::Import, Look::Quiet),
     (Id::RecallLinks, Look::Quiet),
     (Id::ToggleUnavailable, Look::Footer),
@@ -467,6 +469,7 @@ impl WindowState {
             let ink = match look {
                 _ if !enabled => palette.disabled,
                 _ if checked => palette.on_selected,
+                Look::Discord if !high_contrast => palette.accent,
                 Look::Heart if visual.on => palette.accent,
                 Look::Heart | Look::Icon(_) | Look::Small(_) | Look::Tab | Look::Footer => {
                     palette.text_secondary
@@ -477,6 +480,7 @@ impl WindowState {
                 _ if !enabled || checked => ink,
                 // The system highlight behind it has a text colour of its own.
                 _ if high_contrast => palette.on_accent,
+                Look::Discord => palette.accent_hover,
                 Look::Heart if visual.on => ink,
                 _ => palette.text,
             };
@@ -548,7 +552,9 @@ impl WindowState {
                     painter.fill(halo, radius(halo), glow);
                 }
             }
-            painter.fill(body, radius(body), fill);
+            if look != Look::Discord || high_contrast {
+                painter.fill(body, radius(body), fill);
+            }
             if high_contrast {
                 let edge = if enabled {
                     palette.text
@@ -566,6 +572,19 @@ impl WindowState {
                         Type::Button,
                         ink,
                     );
+                }
+                _ if look == Look::Discord => {
+                    painter.discord(body, 21, ink);
+                    if visual.on {
+                        let dot = RECT {
+                            left: body.right - px(11),
+                            top: body.bottom - px(11),
+                            right: body.right,
+                            bottom: body.bottom,
+                        };
+                        painter.fill(dot, px(6) as f32, palette.accent);
+                        painter.icon(Icon::Check, dot, 9, palette.on_accent);
+                    }
                 }
                 Some((icon, size)) => painter.icon(icon, body, size, ink),
                 None if look == Look::Footer => {
@@ -961,6 +980,7 @@ mod tests {
                     Id::Resume,
                     // The arrow keys go on to the other tabs.
                     tab,
+                    Id::Discord,
                 ];
                 let bar = [
                     Id::Back,
@@ -1020,6 +1040,11 @@ mod tests {
                 Id::Favourite,
                 "Add to favourites",
                 UiAction::ToggleFavourite,
+            ),
+            (
+                Id::Discord,
+                "Sign in to Discord and share music",
+                UiAction::ToggleDiscord,
             ),
             (Id::OpenYouTube, "Open on YouTube", UiAction::OpenOnYouTube),
             (Id::RetryPlayback, "Retry playback", UiAction::RetryPlayback),
@@ -1531,6 +1556,37 @@ mod tests {
         }
         assert_eq!(hover(&ui, Id::Shuffle), 1.0);
         assert_eq!(top(&ui), ui.state.toast_area.get().top);
+    }
+
+    #[test]
+    fn discord_icon_tracks_link_status_in_the_centre_header() {
+        let (ui, _) = open();
+        let rect = ui.state.child_rect(ui.state[Id::Discord]);
+        let tabs = ui.state.tab_strip.get();
+        assert!(rect.left > tabs.right);
+        assert_eq!(rect.top, tabs.top);
+        assert_eq!(rect.bottom, tabs.bottom);
+        let off = pixels(&ui, Id::Discord);
+        assert!(off.contains(&ACCENT));
+        assert!(!off.contains(&0xff5865f2));
+        unsafe { SendMessageW(ui.state[Id::Discord], WM_MOUSEMOVE, 0, 0) };
+        let hovered = pixels(&ui, Id::Discord);
+        assert!(hovered.contains(&(0xff000000 | theme::ACCENT_STRONG.rgb)));
+        let edge = (rect.right - rect.left) as usize * 3 + 18;
+        assert_eq!(hovered[edge], off[edge]);
+        unsafe { SendMessageW(ui.state[Id::Discord], WM_MOUSELEAVE, 0, 0) };
+        ui.discord(false, true, None);
+        assert_eq!(get_text(ui.state[Id::Discord]), "Cancel Discord sign-in");
+        ui.discord(true, false, None);
+        assert!(off != pixels(&ui, Id::Discord));
+        assert_eq!(
+            get_text(ui.state[Id::Discord]),
+            "Stop sharing and disconnect Discord"
+        );
+        ui.discord(true, false, Some(false));
+        assert!(get_text(ui.state[Id::Discord]).starts_with("Waiting for Discord"));
+        ui.discord(true, false, Some(true));
+        assert!(get_text(ui.state[Id::Discord]).starts_with("Discord Desktop accepted"));
     }
 
     #[test]

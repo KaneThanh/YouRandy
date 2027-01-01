@@ -606,3 +606,88 @@ switch ($args[-1]) {
         .unwrap();
     assert_eq!(choose_recording(&wanted, &rows), accepted("AAAAAAAAAAA"));
 }
+
+#[test]
+fn artist_names_match_in_family_name_first_order() {
+    let wanted = track("風浦可符香", &["Tomoki Hasegawa"], Some(198_000));
+    let mut row = candidate("uqpIdRN2gtU", "風浦可符香", "Hasegawa Tomoki");
+    row.artists.push("長谷川智樹".into());
+    row.duration_ms = Some(199_000);
+    assert_eq!(
+        choose_recording(&wanted, &[row.clone()]),
+        accepted("uqpIdRN2gtU")
+    );
+    row.artists = vec!["Hasegawa Kenji".into()];
+    review_both_orders(&wanted, vec![row]);
+}
+
+#[test]
+fn composer_prefix_is_not_part_of_the_title_or_proof_of_the_performer() {
+    let wanted = track(
+        "Violin Concerto in D Minor, Op. 47: I. Allegro moderato",
+        &["Jean Sibelius", "Hilary Hahn", "Esa-Pekka Salonen"],
+        Some(1_039_000),
+    );
+    let title = "Sibelius: Violin Concerto in D Minor, Op. 47 - I. Allegro moderato";
+    let mut row = candidate("06WmTl_d1FM", title, "Hilary Hahn");
+    row.duration_ms = Some(1_040_000);
+    assert_eq!(
+        choose_recording(&wanted, &[row.clone()]),
+        accepted("06WmTl_d1FM")
+    );
+
+    // Same work, but only the composer is shared.
+    row.artists = vec!["Maxim Vengerov".into(), "Jean Sibelius".into()];
+    review_both_orders(&wanted, vec![row.clone()]);
+    row.artists = vec!["Hilary Hahn".into()];
+    row.title = title.replace("I. Allegro moderato", "II. Adagio di molto");
+    review_both_orders(&wanted, vec![row]);
+
+    // The prefix can be on the Spotify side too.
+    let wanted = track("Sibelius: Finlandia", &["Jean Sibelius"], Some(210_000));
+    assert_eq!(
+        choose_recording(
+            &wanted,
+            &[candidate("ABCDEFGHIJK", "Finlandia", "Jean Sibelius")]
+        ),
+        accepted("ABCDEFGHIJK")
+    );
+}
+
+const MUSIC_SEARCH: &str = r#"
+$url = $args[-1]
+if ($url -like 'ytsearch5:*') { '{"id":"AAAAAAAAAAA","title":"Song & Go - Piano Tutorial","artist":"Lead","duration":210}' }
+elseif ($url -eq 'https://music.youtube.com/search?q=Song+%26+Go+Lead#songs' -and $args -contains '--playlist-items') { MUSIC }
+elseif ($url -eq 'https://www.youtube.com/watch?v=BBBBBBBBBBB') { '{"id":"BBBBBBBBBBB","title":"Song & Go","artist":"Lead","duration":210}' }
+else { exit 2 }
+"#;
+
+#[test]
+fn youtube_music_songs_are_searched_last() {
+    let (_dir, source) =
+        fixture(&MUSIC_SEARCH.replace("MUSIC", r#"'{"id":"BBBBBBBBBBB","title":"Song & Go"}'"#));
+    let wanted = track("Song & Go", &["Lead"], Some(210_000));
+    let rows = source
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(choose_recording(&wanted, &rows), accepted("BBBBBBBBBBB"));
+}
+
+#[test]
+fn a_broken_youtube_music_page_keeps_earlier_results_but_rate_limits_are_retryable() {
+    let wanted = track("Song & Go", &["Lead"], Some(210_000));
+    let (_dir, broken) = fixture(&MUSIC_SEARCH.replace("MUSIC", "exit 1"));
+    let rows = broken
+        .search_candidates(&wanted, &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (_dir, limited) = fixture(&MUSIC_SEARCH.replace(
+        "MUSIC",
+        "[Console]::Error.WriteLine('ERROR: HTTP Error 429: Too Many Requests'); exit 1",
+    ));
+    assert!(matches!(
+        limited.search_candidates(&wanted, &AtomicBool::new(false)),
+        Err(SourceError::Network(_))
+    ));
+}

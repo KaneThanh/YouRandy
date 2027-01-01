@@ -1,4 +1,4 @@
-"""Emit a Spotify playlist as UTF-8 JSON Lines."""
+"""Emit a Spotify playlist or album as UTF-8 JSON Lines."""
 
 import argparse
 import asyncio
@@ -141,9 +141,56 @@ def live_item(position, item):
     return row
 
 
+async def read_album(key, catalogue):
+    album_id = key.removeprefix("album:")
+    album = await catalogue.get_album(album_id)
+    tracks = album.tracks_v2
+    if (album.uri != f"spotify:album:{album_id}" or not isinstance(album.name, str)
+            or not album.name.strip() or tracks is None or type(tracks.total_count) is not int
+            or not 0 <= len(tracks.items) <= tracks.total_count <= MAX_U64):
+        raise IncompletePlaylist("Invalid Spotify album metadata.")
+
+    total = tracks.total_count
+    # Albums have no playlist revision. Use the embedded snapshot when complete.
+    revision = f"{key}:{total}"
+    emit({"type": "header", "id": key, "title": album.name,
+          "revision": revision, "total": total})
+    if len(tracks.items) == total:
+        for position, entry in enumerate(tracks.items, 1):
+            emit(live_item(position, entry.track))
+    else:
+        rows = 0
+        previous = None
+        pages = catalogue.get_album_tracks(album_id)
+        try:
+            async for page in pages:
+                if not page or rows + len(page) > total:
+                    raise IncompletePlaylist("Inconsistent Spotify album page.")
+                for track in page:
+                    order = (track.disc_number, track.track_number)
+                    if all(type(n) is int for n in order):
+                        if previous is not None and order <= previous:
+                            raise IncompletePlaylist("Repeated or unordered album tracks.")
+                        previous = order
+                    if rows < len(tracks.items):
+                        original = tracks.items[rows].track
+                        if original is None or original.uri != track.uri:
+                            raise IncompletePlaylist("Spotify album changed during import.")
+                    rows += 1
+                    emit(live_item(rows, track))
+        finally:
+            await pages.aclose()
+        if rows != total:
+            raise IncompletePlaylist("Missing Spotify album tracks.")
+    emit({"type": "end", "id": key, "revision": revision, "rows": total, "ended": True})
+    return 0
+
+
 async def read_live(playlist_id: str, catalogue) -> int:
     """Translate one signed-out catalogue read into the worker protocol."""
     try:
+        if playlist_id.startswith("album:"):
+            return await read_album(playlist_id, catalogue)
         first = await catalogue.get_playlist(playlist_id)
         revision, total = snapshot(first, playlist_id)
         emit({"type": "header", "id": playlist_id, "title": first.name,
@@ -242,7 +289,7 @@ async def run_live(playlist_id):
             return 0
     except Exception:
         pass
-    print("The complete public Spotify playlist could not be read.", file=sys.stderr)
+    print("The complete public Spotify playlist or album could not be read.", file=sys.stderr)
     return 1
 
 
@@ -255,14 +302,14 @@ def main():
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     if args.live:
-        if not SPOTIFY_ID.fullmatch(args.playlist_id):
+        if not SPOTIFY_ID.fullmatch(args.playlist_id.removeprefix("album:")):
             print("Invalid Spotify playlist ID.", file=sys.stderr)
             return 2
         return asyncio.run(run_live(args.playlist_id))
     try:
         fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
         size, fault = fixture["size"], fixture["fault"]
-        if (not SPOTIFY_ID.fullmatch(args.playlist_id)
+        if (not SPOTIFY_ID.fullmatch(args.playlist_id.removeprefix("album:"))
                 or type(size) is not int or size < 0 or not isinstance(fault, str)):
             raise ValueError
     except (OSError, ValueError, TypeError, KeyError):
